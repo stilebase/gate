@@ -269,6 +269,15 @@ impl Config {
             .map_err(|_| {
                 "STILEBASE_LISTEN must be an address and port, like 0.0.0.0:8080".to_string()
             })?;
+        let health_listen = match get("STILEBASE_HEALTH_LISTEN").filter(|v| !v.trim().is_empty()) {
+            None => SocketAddr::new(listen.ip(), health_port),
+            Some(v) => v.trim().parse::<std::net::IpAddr>().map(|ip| SocketAddr::new(ip, health_port)).map_err(|_| {
+                "STILEBASE_HEALTH_LISTEN must be an address, like 10.0.1.5 (the port is STILEBASE_HEALTH_PORT)".to_string()
+            })?,
+        };
+        if health_listen.port() == listen.port() {
+            return Err("STILEBASE_HEALTH_PORT must differ from STILEBASE_LISTEN's port".into());
+        }
         Ok(Config {
             key,
             key_problem,
@@ -292,7 +301,7 @@ impl Config {
             hold_budget_bytes,
             key_file,
             origin_secrets: OriginSecrets(origin_secrets),
-            health_listen: SocketAddr::new(listen.ip(), health_port),
+            health_listen,
             heartbeat_file: get("STILEBASE_HEARTBEAT_FILE")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())

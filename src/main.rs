@@ -27,14 +27,15 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // without its health port the gate still serves the site (the checks it can't answer fail, never the site)
     let health_listener = match std::net::TcpListener::bind(config.health_listen) {
-        Ok(listener) => listener,
+        Ok(listener) => Some(listener),
         Err(error) => {
             eprintln!(
-                "stilebase-gate: can't serve the health checks on {}: {error}",
+                "stilebase-gate: can't serve the health checks on {}: {error}; serving the site without them",
                 config.health_listen
             );
-            std::process::exit(2);
+            None
         }
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -30,9 +30,10 @@ pub const WATCHDOG: Duration = Duration::from_secs(10);
 pub const SELF_CHECK_HEADER: &str = "stilebase-gate-self-check";
 /// The upstream is connected to at most this often by the health thread.
 const UPSTREAM_EVERY: Duration = Duration::from_secs(5);
-/// Health connections open at once, at most; and how long each may take.
-const CHECKS_AT_ONCE: usize = 32;
-const CHECK_LIMIT: Duration = Duration::from_secs(5);
+/// Health connections open at once, at most, in all and from one address; and how long each may take to ask.
+const CHECKS_AT_ONCE: usize = 256;
+const CHECKS_PER_ADDRESS: usize = 4;
+const CHECK_LIMIT: Duration = Duration::from_secs(2);
 /// The upstream check fails after this many failures in a row.
 const UPSTREAM_FAILURES: u32 = 3;
 
@@ -149,12 +150,52 @@ pub async fn heartbeat(health: Arc<Health>, file: Option<PathBuf>) {
     }
 }
 
-/// Watches the heartbeat from outside the runtime: once it's `limit` old, calls `stalled` (ending the process) and
-/// returns.
+/// The watchdog's count of how long it has itself seen the heartbeat missing. A gap between its own checks far
+/// longer than its tick means the whole process was frozen (paused, the machine asleep): that time isn't the loop's,
+/// and the count starts again.
+struct Watch {
+    tick: Duration,
+    last: Instant,
+    missing: Duration,
+}
+
+/// A heartbeat older than this is missing (it beats every second).
+const MISSED: Duration = Duration::from_millis(1500);
+
+impl Watch {
+    fn new(tick: Duration, now: Instant) -> Watch {
+        Watch {
+            tick,
+            last: now,
+            missing: Duration::ZERO,
+        }
+    }
+
+    /// Whether the loop has now been stalled `limit`, by what the watchdog saw.
+    fn observe(&mut self, now: Instant, age: Duration, limit: Duration) -> bool {
+        let slept = now.saturating_duration_since(self.last);
+        self.last = now;
+        if slept > self.tick + Duration::from_secs(2) {
+            self.missing = Duration::ZERO;
+            return false;
+        }
+        if age > MISSED {
+            self.missing += slept;
+        } else {
+            self.missing = Duration::ZERO;
+        }
+        age > MISSED && self.missing + MISSED >= limit
+    }
+}
+
+/// Watches the heartbeat from outside the runtime: once the loop has been stalled `limit` (as the watchdog saw it),
+/// calls `stalled` (ending the process) and returns.
 pub fn watchdog(health: Arc<Health>, limit: Duration, stalled: impl FnOnce()) {
+    let tick = Duration::from_millis(250);
+    let mut watch = Watch::new(tick, Instant::now());
     loop {
-        std::thread::sleep(Duration::from_millis(250));
-        if health.age() >= limit {
+        std::thread::sleep(tick);
+        if watch.observe(Instant::now(), health.age(), limit) {
             stalled();
             return;
         }
@@ -354,6 +395,47 @@ async fn serve_check(checks: Arc<Checks>, request: Request<Incoming>) -> Respons
     response
 }
 
+/// A health connection's place: one of `CHECKS_AT_ONCE`, and of `CHECKS_PER_ADDRESS` for its address; given back
+/// when dropped.
+struct Admitted {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    per_address: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
+    from: IpAddr,
+}
+
+impl Admitted {
+    fn new(
+        open: &Arc<tokio::sync::Semaphore>,
+        per_address: &Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
+        from: IpAddr,
+    ) -> Option<Admitted> {
+        let permit = open.clone().try_acquire_owned().ok()?;
+        let mut counts = per_address.lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(from).or_insert(0);
+        if *count >= CHECKS_PER_ADDRESS {
+            return None;
+        }
+        *count += 1;
+        Some(Admitted {
+            _permit: permit,
+            per_address: per_address.clone(),
+            from,
+        })
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        let mut counts = self.per_address.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.from) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.from);
+            }
+        }
+    }
+}
+
 /// Serves the checks on `listener` from a thread and runtime of their own, so a busy or stalled proxy never stops
 /// them answering. A spare file descriptor is kept, freed to accept when the process has run out.
 pub fn start_checks(listener: std::net::TcpListener, checks: Checks) {
@@ -371,15 +453,17 @@ pub fn start_checks(listener: std::net::TcpListener, checks: Checks) {
                     return;
                 };
                 let open = Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE));
+                let per_address: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>> =
+                    Arc::default();
                 // a descriptor held back: freed when the process has run out, so the next check is still taken
                 let mut spare = std::fs::File::open("/").ok();
                 loop {
-                    let stream = match listener.accept().await {
-                        Ok((stream, _)) => {
+                    let (stream, from) = match listener.accept().await {
+                        Ok((stream, from)) => {
                             if spare.is_none() {
                                 spare = std::fs::File::open("/").ok();
                             }
-                            stream
+                            (stream, from.ip())
                         }
                         Err(_) => {
                             if spare.take().is_none() {
@@ -389,7 +473,8 @@ pub fn start_checks(listener: std::net::TcpListener, checks: Checks) {
                         }
                     };
                     // a few checks at a time, each with a short limit: the port never holds descriptors the proxy needs
-                    let Ok(permit) = open.clone().try_acquire_owned() else {
+                    // a few from each address: one client holding connections never keeps the others' checks out
+                    let Some(permit) = Admitted::new(&open, &per_address, from) else {
                         drop(stream);
                         continue;
                     };
@@ -432,11 +517,17 @@ pub fn cli(args: &[String]) -> i32 {
         .ok()
         .and_then(|p| p.trim().parse().ok())
         .unwrap_or(8081);
-    // the address the checks listen on: STILEBASE_LISTEN's, reached from this host
-    let ip = std::env::var("STILEBASE_LISTEN")
+    // the address the checks listen on: STILEBASE_HEALTH_LISTEN, else STILEBASE_LISTEN's; reached from this host
+    let ip = std::env::var("STILEBASE_HEALTH_LISTEN")
         .ok()
-        .and_then(|l| l.trim().parse::<SocketAddr>().ok())
-        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |l| l.ip());
+        .and_then(|l| l.trim().parse::<IpAddr>().ok())
+        .or_else(|| {
+            std::env::var("STILEBASE_LISTEN")
+                .ok()
+                .and_then(|l| l.trim().parse::<SocketAddr>().ok())
+                .map(|l| l.ip())
+        })
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     ask(local(SocketAddr::new(ip, port)), path)
 }
 
@@ -599,6 +690,38 @@ mod tests {
             ("origin.internal", 8443)
         );
         assert_eq!(target.tls_name.as_deref(), Some("origin.internal"));
+    }
+
+    #[test]
+    fn a_process_frozen_whole_isnt_a_stalled_loop() {
+        let tick = Duration::from_millis(250);
+        let start = Instant::now();
+        let mut watch = Watch::new(tick, start);
+        let limit = Duration::from_secs(10);
+        // frozen 30 s: on waking, the heartbeat is 30 s old, but the watchdog saw none of it
+        assert!(!watch.observe(
+            start + Duration::from_secs(30),
+            Duration::from_secs(30),
+            limit
+        ));
+        // the loop beats again at once
+        assert!(!watch.observe(start + Duration::from_millis(30_250), Duration::ZERO, limit));
+        // a loop that really stalls is still caught, after the watchdog has seen it stalled
+        let mut at = start + Duration::from_millis(30_250);
+        let mut age = Duration::ZERO;
+        let mut fired = false;
+        for _ in 0..60 {
+            at += tick;
+            age += tick;
+            fired = watch.observe(at, age, limit);
+            if fired {
+                break;
+            }
+        }
+        assert!(
+            fired && age >= Duration::from_millis(9_750) && age <= Duration::from_millis(10_250),
+            "{age:?}"
+        );
     }
 
     #[test]

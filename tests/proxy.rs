@@ -208,7 +208,7 @@ async fn gate_and_health(
     let addr = listener.local_addr().unwrap();
     let health = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let health_addr = health.local_addr().unwrap();
-    tokio::spawn(proxy::run(listener, health, config, shutdown));
+    tokio::spawn(proxy::run(listener, Some(health), config, shutdown));
     (addr, health_addr)
 }
 
@@ -1256,4 +1256,75 @@ async fn a_key_in_use_stays_through_a_failed_read_of_its_file() {
     assert!(gate.status().connected);
     std::fs::write(&file, KEY).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cloudfronts_headers_through_the_owners_own_proxy_count_only_with_the_secret() {
+    let site = site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let more = [
+        ("STILEBASE_ORIGIN_SECRETS", SECRET),
+        ("STILEBASE_TRUSTED_PROXIES", "127.0.0.1"),
+        ("STILEBASE_IP_HEADER", "CloudFront-Viewer-Address"),
+    ];
+    let gate = gate_with(KEY, &api.url(), &site.url(), &more, std::future::pending()).await;
+    let forged = ("cloudfront-viewer-address", "198.51.100.1:1");
+    get(
+        gate,
+        "/forged",
+        &[forged, ("cloudfront-forwarded-proto", "http")],
+    )
+    .await;
+    get(gate, "/cdn", &[forged, ("x-stilebase-origin", SECRET)]).await;
+    let ips: Vec<Value> = api
+        .calls("/decide")
+        .iter()
+        .map(|c| c.json()["client_ip"].clone())
+        .collect();
+    assert_eq!(
+        ips,
+        [Value::Null, json!("198.51.100.1")],
+        "a visitor's through the load balancer, CloudFront's with the secret"
+    );
+    let forged_sent = &site.calls("/forged")[0].headers;
+    assert!(
+        forged_sent.get("cloudfront-viewer-address").is_none()
+            && forged_sent.get("cloudfront-forwarded-proto").is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_client_holding_health_connections_never_keeps_the_checks_out_for_long() {
+    let site = site().await;
+    let (_gate, health) = gate_and_health(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[],
+        std::future::pending(),
+    )
+    .await;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(tokio::net::TcpStream::connect(health).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let refused = {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(health).await.unwrap();
+        let _ = stream
+            .write_all(b"GET /healthz/live HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n")
+            .await;
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer).await; // closed, or reset
+        String::from_utf8_lossy(&answer).into_owned()
+    };
+    assert!(
+        refused.is_empty(),
+        "a fifth from the same address is closed: {refused}"
+    );
+    // the idle ones are closed within the check's limit, and the checks answer again
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(get(health, "/healthz/live", &[]).await.status, 200);
+    drop(held);
 }

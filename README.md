@@ -35,6 +35,7 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | `STILEBASE_HOLD_BUDGET_BYTES` | a quarter of the memory | The most bytes of paid answers held at once, counted as they're read until each is sent; past it, a paid request gets `503` |
 | `STILEBASE_ORIGIN_SECRETS` | | For a CDN whose addresses are shared (CloudFront): a current and a next secret (32 to 256 characters, comma-separated) the CDN adds as `X-Stilebase-Origin`. A request carrying one is trusted like one from `STILEBASE_TRUSTED_PROXIES`; the header goes no further. Behind CloudFront, set `STILEBASE_IP_HEADER=CloudFront-Viewer-Address` |
 | `STILEBASE_HEALTH_PORT` | `8081` | The health checks' port (below), never your site's |
+| `STILEBASE_HEALTH_LISTEN` | `STILEBASE_LISTEN`'s | The address the health checks listen on: a private one, where only your load balancer or orchestrator reaches it |
 | `STILEBASE_HEARTBEAT_FILE` | | A file the gate writes every second, for a timer outside it |
 | `STILEBASE_IDLE_TIMEOUT_S` | `150` | A client connection idle this long is closed: keep it above the keep-alive of whatever is in front |
 | `STILEBASE_DRAIN_IDLE_S` | `0` | On `SIGTERM`, how long idle connections are left for the client to close. `0` (a single gate, or a stop that must be quick): no wait, and its checks stay `200`. Several gates behind a load balancer or CDN: the keep-alive in front plus 5 s (65 behind CloudFront), with a stop timeout to match (below) |
@@ -59,8 +60,14 @@ left `STILEBASE_DRAIN_IDLE_S` to close, then requests under way finish within th
 `STILEBASE_DRAIN_IDLE_S` + 35 s (Docker's `--stop-timeout`, Compose's `stop_grace_period`, Kubernetes'
 `terminationGracePeriodSeconds`): a gate killed mid-request can cut a paid answer after its payment settled.
 
-The health port listens on `STILEBASE_LISTEN`'s address; publish it only where your load balancer or orchestrator
-checks it. It answers at most 32 connections at once, each within 5 s.
+The health port listens on `STILEBASE_HEALTH_LISTEN` (else `STILEBASE_LISTEN`'s address); publish it only where your
+load balancer or orchestrator checks it. It takes at most 4 connections at once from one address (256 in all), each
+closed within 2 s. If the port can't be opened, the gate says so and serves the site without its checks.
+
+**Behind a CDN or proxy:** `CloudFront-Viewer-Address` and `CloudFront-Forwarded-Proto` count only on requests
+carrying the origin secret, even through a load balancer of yours in between. `X-Forwarded-Host`, `X-Forwarded-Port`
+and `Forwarded` reach your site only from `STILEBASE_TRUSTED_PROXIES`: a CDN passes on whatever a visitor wrote there.
+Behind CloudFront, forward the visitor's `Host` (the `AllViewer` origin request policy) instead.
 
 **What the gate answers itself** when something fails (SPEC.md section 12):
 - `502` with `Stilebase-Gate: unreachable`, only when your site couldn't be reached for a request without a payment.

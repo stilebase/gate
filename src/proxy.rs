@@ -39,6 +39,11 @@ type Upstream = Client<Timed, Sent>;
 
 /// The header carrying the origin secret (`STILEBASE_ORIGIN_SECRETS`), added by the owner's CDN.
 const ORIGIN_HEADER: &str = "x-stilebase-origin";
+/// CloudFront's own headers, honoured only from a connection carrying the origin secret.
+fn is_cdn_header(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("cloudfront-")
+}
+
 /// Where a connection's trust comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trust {
@@ -226,7 +231,7 @@ fn upstream_client(config: &Config) -> Upstream {
 /// the key file; until `shutdown` resolves, then the drain.
 pub async fn run(
     listener: TcpListener,
-    health_listener: std::net::TcpListener,
+    health_listener: Option<std::net::TcpListener>,
     config: Config,
     shutdown: impl Future<Output = ()>,
 ) {
@@ -236,7 +241,7 @@ pub async fn run(
 /// `run`, with the watchdog: a loop stalled 10 s ends the process (the binary's; never in tests).
 pub async fn run_watched(
     listener: TcpListener,
-    health_listener: std::net::TcpListener,
+    health_listener: Option<std::net::TcpListener>,
     config: Config,
     shutdown: impl Future<Output = ()>,
 ) {
@@ -245,7 +250,7 @@ pub async fn run_watched(
 
 async fn start(
     listener: TcpListener,
-    health_listener: std::net::TcpListener,
+    health_listener: Option<std::net::TcpListener>,
     config: Config,
     shutdown: impl Future<Output = ()>,
     watched: bool,
@@ -268,7 +273,7 @@ async fn start(
         health.clone(),
         config.heartbeat_file.clone(),
     ));
-    if let Ok(proxy) = listener.local_addr() {
+    if let (Ok(proxy), Some(health_listener)) = (listener.local_addr(), health_listener) {
         health::start_checks(
             health_listener,
             health::Checks {
@@ -513,7 +518,7 @@ impl Proxy {
         let trusted = self.trusted(peer, request.headers());
         // the origin secret goes no further, whatever it says
         request.headers_mut().remove(ORIGIN_HEADER);
-        let asked = self.gate_request(&request, peer, trusted != Trust::No);
+        let asked = self.gate_request(&request, peer, trusted);
         // whether it's paid as the gate reads it: the proxy and the gate never disagree
         let paying = asked.payment().is_some();
         let proxy = self.clone();
@@ -552,6 +557,21 @@ impl Proxy {
     /// Whether the connection is the owner's, and why: from one of their own proxies, or carrying the origin secret
     /// their CDN adds (compared in constant time). Only then are the IP header and the forwarding headers read.
     fn trusted(&self, peer: SocketAddr, headers: &HeaderMap) -> Trust {
+        let given: Vec<&[u8]> = headers
+            .get_all(ORIGIN_HEADER)
+            .iter()
+            .map(|v| v.as_bytes())
+            .collect();
+        // one line only: a visitor's own line next to the CDN's never counts
+        if let [given] = given.as_slice() {
+            let mut matched = false;
+            for secret in &self.config.origin_secrets.0 {
+                matched |= crate::signing::same_secret(given, secret.as_bytes());
+            }
+            if matched {
+                return Trust::Origin;
+            }
+        }
         let address = peer.ip().to_canonical();
         if self
             .config
@@ -561,31 +581,18 @@ impl Proxy {
         {
             return Trust::Proxy;
         }
-        let given: Vec<&[u8]> = headers
-            .get_all(ORIGIN_HEADER)
-            .iter()
-            .map(|v| v.as_bytes())
-            .collect();
-        // one line only: a visitor's own line next to the CDN's never counts
-        let [given] = given.as_slice() else {
-            return Trust::No;
-        };
-        let mut matched = false;
-        for secret in &self.config.origin_secrets.0 {
-            matched |= crate::signing::same_secret(given, secret.as_bytes());
-        }
-        if matched {
-            Trust::Origin
-        } else {
-            Trust::No
-        }
+        Trust::No
     }
 
     /// The visitor's address (section 4): the connection's, unless the connection is trusted; only then is the IP
     /// header read.
-    fn client_ip(&self, headers: &HeaderMap, peer: SocketAddr, trusted: bool) -> Option<String> {
-        if !trusted {
+    fn client_ip(&self, headers: &HeaderMap, peer: SocketAddr, trust: Trust) -> Option<String> {
+        if trust == Trust::No {
             return Some(peer.ip().to_canonical().to_string());
+        }
+        // CloudFront's headers are CloudFront's only with its secret: from a proxy of the owner's they're a visitor's
+        if is_cdn_header(&self.config.ip_header) && trust != Trust::Origin {
+            return None;
         }
         let lines: Vec<String> = headers
             .get_all(self.config.ip_header.as_str())
@@ -606,7 +613,7 @@ impl Proxy {
         &self,
         request: &Request<Incoming>,
         peer: SocketAddr,
-        trusted: bool,
+        trust: Trust,
     ) -> GateRequest {
         GateRequest {
             method: request.method().as_str().to_string(),
@@ -626,7 +633,7 @@ impl Proxy {
                     )
                 })
                 .collect(),
-            ip: self.client_ip(request.headers(), peer, trusted),
+            ip: self.client_ip(request.headers(), peer, trust),
         }
     }
 
@@ -831,8 +838,10 @@ impl Proxy {
         headers.insert("x-forwarded-proto", proto);
         let dropped: &[&str] = match trust {
             Trust::No => &FORWARDING,
-            Trust::Proxy => &[],
-            // a CDN sets its own CloudFront-* headers and passes on whatever else a visitor wrote
+            // the owner's proxy sets the forwarding headers itself; CloudFront-* ones through it are a visitor's
+            Trust::Proxy => &FORWARDING[3..],
+            // a CDN sets its own CloudFront-* headers and passes on whatever else a visitor wrote (with its usual
+            // policy it forwards the visitor's Host itself)
             Trust::Origin => &FORWARDING[..3],
         };
         for name in dropped {
