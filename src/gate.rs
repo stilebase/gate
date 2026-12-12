@@ -207,8 +207,11 @@ fn https_client() -> HttpsClient {
 }
 
 /// A call's outcome: the HTTP status and the body read as JSON (Null when it isn't), or None when there was no answer.
-async fn call(client: HttpsClient, request: http::Request<Full<Bytes>>) -> Option<(u16, Value)> {
-    let answer = client.request(request).await.ok()?;
+async fn call(
+    client: HttpsClient,
+    request: Option<http::Request<Full<Bytes>>>,
+) -> Option<(u16, Value)> {
+    let answer = client.request(request?).await.ok()?;
     let status = answer.status().as_u16();
     let body = Limited::new(answer.into_body(), MAX_ANSWER)
         .collect()
@@ -264,7 +267,7 @@ impl Gate {
         path: &str,
         body: Vec<u8>,
         settings_call: bool,
-    ) -> http::Request<Full<Bytes>> {
+    ) -> Option<http::Request<Full<Bytes>>> {
         let mut request = http::Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.config.api_url))
@@ -280,9 +283,7 @@ impl Gate {
                 format!("stilebase-gate/{} gate/proxy", crate::VERSION),
             );
         }
-        request
-            .body(Full::new(Bytes::from(body)))
-            .expect("a well-formed request")
+        request.body(Full::new(Bytes::from(body))).ok()
     }
 
     /// Fetches the settings, then again every `refresh_seconds` (section 3), while the gate lives.
@@ -435,9 +436,9 @@ impl Gate {
             if publish.is_some() {
                 state.asking.remove(&shared_key);
             }
-            if let (Some(seconds), false, Decision::Pass { .. }) =
-                (answer.remember_seconds, paying, &answer.decision)
-            {
+            // only a plain pass is remembered: one with headers to add or an answer to hold is asked about each time
+            let plain = matches!(&answer.decision, Decision::Pass { response_headers, hold: None } if response_headers.is_empty());
+            if let (Some(seconds), false, true) = (answer.remember_seconds, paying, plain) {
                 let until = Instant::now() + Duration::from_secs_f64(seconds.min(86_400.0));
                 state.remembered.put(key, until, settings.cache_max_entries);
             }

@@ -40,10 +40,12 @@ fn main() {
         tracing::info!(listen = %config.listen, upstream = %config.upstream, "stilebase-gate {VERSION} serving");
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler");
-        tokio::select! {
-            _ = proxy::serve(listener, config) => {}
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
-        }
+        let shutdown = async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+        };
+        proxy::serve(listener, config, shutdown).await;
     });
 }

@@ -13,7 +13,11 @@ pub fn normalize_ip(ip: Option<&str>) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("::ffff:") {
+    let mapped = trimmed.len() > 7
+        && trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("::ffff:"));
+    if mapped {
         let tail = &trimmed[7..];
         let parts: Vec<&str> = tail.split('.').collect();
         if parts.len() == 4
@@ -173,6 +177,19 @@ mod tests {
     use super::*;
     use crate::conformance::vectors;
     use serde_json::Value;
+
+    #[test]
+    fn text_that_isnt_ascii_is_never_an_address() {
+        assert_eq!(parse_ip(Some("123456é")), None);
+        assert_eq!(
+            normalize_ip(Some("::ffffé1.2.3.4")).as_deref(),
+            Some("::ffffé1.2.3.4")
+        );
+        assert_eq!(
+            header_address(Some("123456é, 10.0.0.1"), "x-forwarded-for", &[]),
+            Some("10.0.0.1".into())
+        );
+    }
 
     #[test]
     fn client_ips() {

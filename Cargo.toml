@@ -24,7 +24,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "ring", "webpki-tokio"] }
-hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "client-legacy"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "http1", "client-legacy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
@@ -33,6 +33,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["io-util"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "client-legacy"] }
 
 [profile.release]

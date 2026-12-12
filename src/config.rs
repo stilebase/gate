@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use http::Uri;
 
+use crate::address::{parse_networks, Network};
 use crate::signing::{parse_site_key, SiteKey};
 
 pub const DEFAULT_API_URL: &str = "https://stilebase.com";
@@ -25,6 +26,25 @@ pub struct Config {
     pub connect_timeout: Duration,
     pub upstream_timeout: Duration,
     pub assume_https: bool,
+    /// The owner's own proxies: only from them is `ip_header` read for the visitor's address.
+    pub trusted_proxies: Vec<Network>,
+    /// Entries of `STILEBASE_TRUSTED_PROXIES` left out (not an address, or a range too wide), for the warning at start.
+    pub ignored_proxies: Vec<String>,
+    pub ip_header: String,
+    /// The most time a request carrying a payment takes in all, from its arrival.
+    pub paid_budget: Duration,
+    /// The most bytes of paid answers held at once.
+    pub hold_budget_bytes: u64,
+    /// On SIGTERM, how long requests under way are given to finish.
+    pub drain: Duration,
+}
+
+/// `http(s)://host[:port]`, nothing after: the upstream's and the API's form.
+fn origin(text: &str) -> Option<Uri> {
+    let uri: Uri = text.trim().parse().ok()?;
+    let scheme_ok = matches!(uri.scheme_str(), Some("http" | "https"));
+    let path_ok = uri.path_and_query().is_none_or(|p| p.as_str() == "/");
+    (scheme_ok && uri.authority().is_some() && path_ok).then_some(uri)
 }
 
 fn switched_on(value: Option<&str>) -> bool {
@@ -58,20 +78,52 @@ impl Config {
             (None, true) => Some("STILEBASE_KEY isn't set: every request passes"),
             (None, false) => Some("STILEBASE_KEY isn't a site key (sbk_…): every request passes"),
         };
-        let api_url = get("STILEBASE_API_URL")
-            .map(|v| v.trim().trim_end_matches('/').to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_API_URL.to_string());
-        let upstream_text = get("STILEBASE_UPSTREAM").unwrap_or_default();
-        let upstream: Uri = upstream_text
-            .trim()
-            .parse()
-            .map_err(|_| "STILEBASE_UPSTREAM must be a URL like http://app:3000".to_string())?;
-        let scheme_ok = matches!(upstream.scheme_str(), Some("http" | "https"));
-        let path_ok = upstream.path_and_query().is_none_or(|p| p.as_str() == "/");
-        if !scheme_ok || upstream.authority().is_none() || !path_ok {
-            return Err("STILEBASE_UPSTREAM must be a URL like http://app:3000 (a scheme and a host, no path)".into());
+        let api_text = get("STILEBASE_API_URL").unwrap_or_default();
+        let api_url = if api_text.trim().is_empty() {
+            DEFAULT_API_URL.to_string()
+        } else {
+            origin(&api_text)
+                .ok_or("STILEBASE_API_URL must be a URL like https://stilebase.com (a scheme and a host, no path)")?;
+            api_text.trim().trim_end_matches('/').to_string()
+        };
+        let upstream = origin(&get("STILEBASE_UPSTREAM").unwrap_or_default()).ok_or(
+            "STILEBASE_UPSTREAM must be a URL like http://app:3000 (a scheme and a host, no path)",
+        )?;
+        let upstream_host = get("STILEBASE_UPSTREAM_HOST")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if upstream_host
+            .as_deref()
+            .is_some_and(|h| http::HeaderValue::from_str(h).is_err() || !h.is_ascii())
+        {
+            return Err(
+                "STILEBASE_UPSTREAM_HOST must be a host name in ASCII (punycode for others)".into(),
+            );
         }
+        let proxies_text = get("STILEBASE_TRUSTED_PROXIES").unwrap_or_default();
+        let entries: Vec<&str> = proxies_text
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|e| !e.is_empty())
+            .collect();
+        let mut ignored_proxies = Vec::new();
+        let trusted_proxies = parse_networks(&entries, &mut ignored_proxies);
+        let ip_header = get("STILEBASE_IP_HEADER")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "x-forwarded-for".into());
+        if http::HeaderName::from_bytes(ip_header.as_bytes()).is_err() {
+            return Err("STILEBASE_IP_HEADER must be a header name".into());
+        }
+        let hold_budget_bytes =
+            match get("STILEBASE_HOLD_BUDGET_BYTES").filter(|v| !v.trim().is_empty()) {
+                None => 64 * 1024 * 1024,
+                Some(v) => v
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|b| *b > 0)
+                    .ok_or("STILEBASE_HOLD_BUDGET_BYTES must be a positive number of bytes")?,
+            };
         let listen = get("STILEBASE_LISTEN")
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "0.0.0.0:8080".into())
@@ -86,9 +138,7 @@ impl Config {
             api_url,
             disabled: switched_on(get("STILEBASE_DISABLED").as_deref()),
             upstream,
-            upstream_host: get("STILEBASE_UPSTREAM_HOST")
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty()),
+            upstream_host,
             listen,
             connect_timeout: millis(&get, "STILEBASE_UPSTREAM_CONNECT_TIMEOUT_MS", 2_000)?,
             upstream_timeout: millis(&get, "STILEBASE_UPSTREAM_TIMEOUT_MS", 60_000)?,
@@ -98,6 +148,12 @@ impl Config {
                     .as_deref(),
                 Some("0" | "false" | "no" | "off")
             ),
+            trusted_proxies,
+            ignored_proxies,
+            ip_header,
+            paid_budget: millis(&get, "STILEBASE_PAID_BUDGET_MS", 25_000)?,
+            hold_budget_bytes,
+            drain: millis(&get, "STILEBASE_DRAIN_MS", 30_000)?,
         })
     }
 }
@@ -124,6 +180,30 @@ mod tests {
         assert_eq!(ok.upstream.authority().unwrap().as_str(), "app:3000");
         assert_eq!(ok.api_url, DEFAULT_API_URL);
         assert!(ok.key.is_none() && ok.key_problem.is_some() && ok.assume_https && !ok.disabled);
+    }
+
+    #[test]
+    fn a_bad_api_url_or_upstream_host_never_starts() {
+        let up = ("STILEBASE_UPSTREAM", "http://app:3000");
+        assert!(config(&[up, ("STILEBASE_API_URL", "stilebase.com")]).is_err());
+        assert!(config(&[up, ("STILEBASE_API_URL", "https://stilebase.com/v1")]).is_err());
+        assert!(config(&[up, ("STILEBASE_UPSTREAM_HOST", "bücher.de")]).is_err());
+        assert!(config(&[up, ("STILEBASE_UPSTREAM_HOST", "xn--bcher-kva.de")]).is_ok());
+    }
+
+    #[test]
+    fn trusted_proxies_leave_out_what_isnt_one() {
+        let c = config(&[
+            ("STILEBASE_UPSTREAM", "http://app:3000"),
+            (
+                "STILEBASE_TRUSTED_PROXIES",
+                "10.0.0.0/8, 0.0.0.0/0 nonsense fd00::/8",
+            ),
+        ])
+        .unwrap();
+        assert_eq!(c.trusted_proxies.len(), 2);
+        assert_eq!(c.ignored_proxies.len(), 2);
+        assert_eq!(c.ip_header, "x-forwarded-for");
     }
 
     #[test]
