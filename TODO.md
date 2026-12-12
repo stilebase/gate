@@ -24,3 +24,6 @@ with their SHA-256 on the GitHub release, on tags `v*`), and the install guide f
   `STILEBASE_UPSTREAM_HEADERS`.
 - **The idle timeout:** hyper's `header_read_timeout` (150 s) stands in for it; check it covers a kept-alive connection
   waiting for its next request.
+- **Forwarding headers a visitor writes:** `X-Forwarded-Host`, `X-Forwarded-Port` and `Forwarded` from a peer that
+  isn't a trusted proxy still reach the site as sent. Dropping them could break sites behind a CDN that sets them and
+  can't be trusted by range (CloudFront); it waits for the origin secret, which tells the CDN's connections apart.

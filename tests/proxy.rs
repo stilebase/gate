@@ -795,3 +795,18 @@ async fn a_paid_request_whose_agent_leaves_is_never_settled() {
         "nobody got the page: nothing settled"
     );
 }
+
+#[tokio::test]
+async fn a_named_ip_header_from_a_visitor_is_replaced_by_the_connections_address() {
+    let site = site().await;
+    let gate = gate_with(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[("STILEBASE_IP_HEADER", "x-real-ip")],
+        std::future::pending(),
+    )
+    .await;
+    get(gate, "/r", &[("x-real-ip", "1.2.3.4")]).await;
+    assert_eq!(site.calls("/r")[0].headers["x-real-ip"], "127.0.0.1");
+}

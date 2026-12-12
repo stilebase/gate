@@ -154,6 +154,23 @@ impl Remembered {
     }
 }
 
+/// A half-open breaker's probe, freed (counting nothing) when its request is dropped before the answer is recorded:
+/// a paid request aborted because its agent left or its budget passed never keeps the breaker shut.
+struct Probing<'a> {
+    gate: &'a Gate,
+    probe: Option<u64>,
+}
+
+impl Drop for Probing<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.probe else { return };
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.breaker.probe.map(|(p, _)| p) == Some(id) {
+            state.breaker.probe = None;
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Shared {
     since: Instant,
@@ -418,6 +435,7 @@ impl Gate {
             return self.obey(answer, &settings, body, paying);
         }
 
+        let mut probing = Probing { gate: self, probe };
         let path = format!("/v1/gate/sites/{}/decide", self.key().gateway_id);
         let call_request = self.signed("POST", &path, body.to_string().into_bytes(), false);
         let running = tokio::spawn(tokio::time::timeout(
@@ -430,9 +448,12 @@ impl Gate {
         };
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state
-                .breaker
-                .record(answer.usable, Instant::now(), probe, &settings);
+            state.breaker.record(
+                answer.usable,
+                Instant::now(),
+                probing.probe.take(),
+                &settings,
+            );
             if publish.is_some() {
                 state.asking.remove(&shared_key);
             }
@@ -545,6 +566,43 @@ mod tests {
             breaker.admit(later, budget),
             Admit::Yes { probe: None }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_probe_dropped_before_its_answer_frees_the_breaker() {
+        let gate = Gate::start(
+            Config::from(|name| (name == "STILEBASE_UPSTREAM").then(|| "http://app".into()))
+                .unwrap(),
+        );
+        let settings = Settings {
+            breaker_failures: 1,
+            breaker_open_seconds: 1,
+            ..Settings::default()
+        };
+        let now = Instant::now();
+        let budget = Duration::from_secs(65);
+        let later = now + Duration::from_secs(2);
+        {
+            let mut state = gate.state.lock().unwrap();
+            state.breaker.record(false, now, None, &settings);
+        }
+        let Admit::Yes { probe: Some(id) } =
+            gate.state.lock().unwrap().breaker.admit(later, budget)
+        else {
+            panic!("a probe")
+        };
+        drop(Probing {
+            gate: &gate,
+            probe: Some(id),
+        });
+        let mut state = gate.state.lock().unwrap();
+        assert!(
+            matches!(
+                state.breaker.admit(later, budget),
+                Admit::Yes { probe: Some(_) }
+            ),
+            "a new probe at once"
+        );
     }
 
     #[test]

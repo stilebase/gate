@@ -619,6 +619,14 @@ impl Proxy {
             .or_else(|_| HeaderValue::from_str(&connection))
             .ok()?;
         headers.insert("x-forwarded-for", forwarded);
+        // the IP header the owner named (X-Real-IP…): from anyone but a trusted proxy, the connection's address
+        if !trusted_peer && self.config.ip_header != "x-forwarded-for" {
+            if let Ok(value) = HeaderValue::from_str(&connection) {
+                if let Ok(name) = HeaderName::from_bytes(self.config.ip_header.as_bytes()) {
+                    headers.insert(name, value);
+                }
+            }
+        }
         // kept as a trusted proxy set it; otherwise the scheme Stilebase is told (https unless STILEBASE_ASSUME_HTTPS=0)
         if !trusted_peer || !headers.contains_key("x-forwarded-proto") {
             let proto = if self.config.assume_https {
