@@ -37,7 +37,7 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | `STILEBASE_HEALTH_PORT` | `8081` | The health checks' port (below), never your site's |
 | `STILEBASE_HEARTBEAT_FILE` | | A file the gate writes every second, for a timer outside it |
 | `STILEBASE_IDLE_TIMEOUT_S` | `150` | A client connection idle this long is closed: keep it above the keep-alive of whatever is in front |
-| `STILEBASE_DRAIN_IDLE_S` | `65` | On `SIGTERM`, how long idle connections are left for the client to close (the keep-alive in front plus 5 s). `0` for a single gate: no wait, and its checks stay `200` |
+| `STILEBASE_DRAIN_IDLE_S` | `0` | On `SIGTERM`, how long idle connections are left for the client to close. `0` (a single gate, or a stop that must be quick): no wait, and its checks stay `200`. Several gates behind a load balancer or CDN: the keep-alive in front plus 5 s (65 behind CloudFront), with a stop timeout to match (below) |
 | `STILEBASE_API_URL` | `https://stilebase.com` | Where Stilebase is |
 | `STILEBASE_DISABLED` | | `1`: every request passes, nothing is asked |
 | `STILEBASE_ASSUME_HTTPS` | on | `0`: tell Stilebase the scheme the gate sees, not `https` (your site gets `X-Forwarded-Proto` as a trusted proxy set it, else this same scheme) |
@@ -57,7 +57,10 @@ A gate whose loop stalls for 10 s exits, so whatever runs it restarts it. Under 
 **Stopping:** on `SIGTERM`, the readiness checks answer `503`, answers carry `Connection: close`, idle connections are
 left `STILEBASE_DRAIN_IDLE_S` to close, then requests under way finish within the paid budget. Give the stop at least
 `STILEBASE_DRAIN_IDLE_S` + 35 s (Docker's `--stop-timeout`, Compose's `stop_grace_period`, Kubernetes'
-`terminationGracePeriodSeconds`).
+`terminationGracePeriodSeconds`): a gate killed mid-request can cut a paid answer after its payment settled.
+
+The health port listens on `STILEBASE_LISTEN`'s address; publish it only where your load balancer or orchestrator
+checks it. It answers at most 32 connections at once, each within 5 s.
 
 **What the gate answers itself** when something fails (SPEC.md section 12):
 - `502` with `Stilebase-Gate: unreachable`, only when your site couldn't be reached for a request without a payment.

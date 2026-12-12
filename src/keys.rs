@@ -30,21 +30,45 @@ pub fn read_key(path: &Path) -> Result<SiteKey, &'static str> {
         .ok_or("STILEBASE_KEY_FILE doesn't hold a site key (sbk_…): every request passes")
 }
 
+/// A key in use is dropped only after this many failed reads in a row (a file rewritten in place can be read empty
+/// for a moment), each this long after the last.
+const FAILED_READS: u32 = 3;
+const RETRY_FAILED: Duration = Duration::from_secs(5);
+
 /// Follows the key file while the gate runs.
 pub async fn follow(gate: Arc<Gate>, path: PathBuf, without: Duration, with: Duration) {
+    let mut in_use = false;
+    let mut failed = 0;
     loop {
-        let key = match read_key(&path) {
-            Ok(key) => Some(key),
+        let read = read_key(&path);
+        let wait = match read {
+            Ok(key) => {
+                failed = 0;
+                if gate.set_key(Some(key)) {
+                    tracing::info!("the site key from STILEBASE_KEY_FILE is in use");
+                }
+                in_use = true;
+                if gate.status().key == KeyState::Refused {
+                    without
+                } else {
+                    with
+                }
+            }
+            Err(problem) if in_use && failed + 1 < FAILED_READS => {
+                failed += 1;
+                gate.report(&format!(
+                    "{problem} (read again soon; the key in use stays meanwhile)"
+                ));
+                RETRY_FAILED
+            }
             Err(problem) => {
                 gate.report(problem);
-                None
+                gate.set_key(None);
+                in_use = false;
+                failed = 0;
+                without
             }
         };
-        if gate.set_key(key.clone()) && key.is_some() {
-            tracing::info!("the site key from STILEBASE_KEY_FILE is in use");
-        }
-        let working = key.is_some() && gate.status().key != KeyState::Refused;
-        let wait = if working { with } else { without };
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             () = gate.refused.notified() => tokio::time::sleep(AFTER_REFUSAL.min(wait)).await,

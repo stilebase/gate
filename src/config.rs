@@ -39,7 +39,7 @@ pub struct Config {
     /// The most bytes of paid answers held at once.
     pub hold_budget_bytes: u64,
     /// `STILEBASE_ORIGIN_SECRETS`: a connection carrying one in `X-Stilebase-Origin` is a trusted peer.
-    pub origin_secrets: Vec<String>,
+    pub origin_secrets: OriginSecrets,
     /// Where the health checks are served.
     pub health_listen: SocketAddr,
     /// A file the event loop touches each heartbeat, for a timer outside the process.
@@ -51,25 +51,72 @@ pub struct Config {
     pub idle_timeout: Duration,
 }
 
+/// The origin secrets: never printed (`Debug` says only how many).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct OriginSecrets(pub Vec<String>);
+
+impl std::fmt::Debug for OriginSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OriginSecrets({} hidden)", self.0.len())
+    }
+}
+
 /// The longest an origin secret may be, and the shortest.
 const ORIGIN_SECRET_LENGTHS: std::ops::RangeInclusive<usize> = 32..=256;
 
-/// A quarter of the memory: the cgroup's limit under `root` (v2 `memory.max`, v1 `memory/memory.limit_in_bytes`) when
-/// there is one, else the host's (`/proc/meminfo`); 64 MiB where neither can be read.
-pub fn default_hold_budget(root: &Path, meminfo: &Path) -> u64 {
-    let read = |path: PathBuf| std::fs::read_to_string(path).ok();
-    let limit = read(root.join("memory.max"))
-        .or_else(|| read(root.join("memory/memory.limit_in_bytes")))
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        // v1 writes "no limit" as a number near 2^63
-        .filter(|bytes| *bytes < (1 << 62));
+/// A cgroup's memory limit in bytes, from its v2 `memory.max` or v1 `memory.limit_in_bytes`; None: no limit.
+fn cgroup_limit(dir: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(dir.join("memory.max"))
+        .or_else(|_| std::fs::read_to_string(dir.join("memory.limit_in_bytes")))
+        .ok()?;
+    // "max", or v1's "no limit" written as a number near 2^63
+    text.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|bytes| *bytes < (1 << 62))
+}
+
+/// The process's memory limit: the smallest set on its own cgroup or any above it (`self_cgroup` is
+/// `/proc/self/cgroup`, `root` the cgroup mount).
+fn memory_limit(root: &Path, self_cgroup: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(self_cgroup).unwrap_or_default();
+    let mut limits = Vec::new();
+    for line in text.lines() {
+        // v2: "0::/system.slice/gate.service"; v1: "4:memory:/docker/abc"
+        let mut parts = line.splitn(3, ':');
+        let (Some(_), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let base = match controllers {
+            "" => root.to_path_buf(),
+            c if c.split(',').any(|c| c == "memory") => root.join("memory"),
+            _ => continue,
+        };
+        let mut dir = base.join(path.trim_start_matches('/'));
+        loop {
+            limits.extend(cgroup_limit(&dir));
+            if dir == base || !dir.pop() || !dir.starts_with(&base) {
+                break;
+            }
+        }
+    }
+    // inside a container the process's own cgroup is the mount's root
+    limits.extend(cgroup_limit(root));
+    limits.extend(cgroup_limit(&root.join("memory")));
+    limits.into_iter().min()
+}
+
+/// A quarter of the memory: the process's cgroup limit (its own or any above it) when there is one, else the host's
+/// (`meminfo`); 64 MiB where neither can be read.
+pub fn default_hold_budget(root: &Path, self_cgroup: &Path, meminfo: &Path) -> u64 {
     let host = || {
         let text = std::fs::read_to_string(meminfo).ok()?;
         let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
         let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
         Some(kib * 1024)
     };
-    limit
+    memory_limit(root, self_cgroup)
         .or_else(host)
         .map_or(64 * 1024 * 1024, |bytes| (bytes / 4).max(1024 * 1024))
 }
@@ -200,17 +247,20 @@ impl Config {
         if http::HeaderName::from_bytes(ip_header.as_bytes()).is_err() {
             return Err("STILEBASE_IP_HEADER must be a header name".into());
         }
-        let hold_budget_bytes = match get("STILEBASE_HOLD_BUDGET_BYTES")
-            .filter(|v| !v.trim().is_empty())
-        {
-            None => default_hold_budget(Path::new("/sys/fs/cgroup"), Path::new("/proc/meminfo")),
-            Some(v) => v
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|b| *b > 0)
-                .ok_or("STILEBASE_HOLD_BUDGET_BYTES must be a positive number of bytes")?,
-        };
+        let hold_budget_bytes =
+            match get("STILEBASE_HOLD_BUDGET_BYTES").filter(|v| !v.trim().is_empty()) {
+                None => default_hold_budget(
+                    Path::new("/sys/fs/cgroup"),
+                    Path::new("/proc/self/cgroup"),
+                    Path::new("/proc/meminfo"),
+                ),
+                Some(v) => v
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|b| *b > 0)
+                    .ok_or("STILEBASE_HOLD_BUDGET_BYTES must be a positive number of bytes")?,
+            };
         let listen: SocketAddr = get("STILEBASE_LISTEN")
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "0.0.0.0:8080".into())
@@ -241,13 +291,13 @@ impl Config {
             paid_budget: millis(&get, "STILEBASE_PAID_BUDGET_MS", 25_000)?,
             hold_budget_bytes,
             key_file,
-            origin_secrets,
+            origin_secrets: OriginSecrets(origin_secrets),
             health_listen: SocketAddr::new(listen.ip(), health_port),
             heartbeat_file: get("STILEBASE_HEARTBEAT_FILE")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
-            drain_idle: seconds(&get, "STILEBASE_DRAIN_IDLE_S", 65, true)?,
+            drain_idle: seconds(&get, "STILEBASE_DRAIN_IDLE_S", 0, true)?,
             idle_timeout: seconds(&get, "STILEBASE_IDLE_TIMEOUT_S", 150, false)?,
         })
     }
@@ -304,41 +354,55 @@ mod tests {
     #[test]
     fn the_hold_budget_is_a_quarter_of_the_memory() {
         let dir = std::env::temp_dir().join(format!("stilebase-gate-mem-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("memory")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("cgroup");
+        std::fs::create_dir_all(root.join("system.slice/gate.service")).unwrap();
+        std::fs::create_dir_all(root.join("memory/docker/abc")).unwrap();
         let meminfo = dir.join("meminfo");
+        let own = dir.join("self");
         std::fs::write(&meminfo, "MemTotal:        8000000 kB\nMemFree: 1 kB\n").unwrap();
-        assert_eq!(
-            default_hold_budget(&dir, &meminfo),
-            8_000_000 * 1024 / 4,
-            "the host's"
-        );
+        let host = 8_000_000 * 1024 / 4;
+        let budget = || default_hold_budget(&root, &own, &meminfo);
+        assert_eq!(budget(), host, "the host's, without cgroups");
+        std::fs::write(&own, "0::/system.slice/gate.service\n").unwrap();
+        std::fs::write(root.join("memory.max"), "max\n").unwrap();
+        assert_eq!(budget(), host, "v2 without a limit");
         std::fs::write(
-            dir.join("memory/memory.limit_in_bytes"),
+            root.join("system.slice/gate.service/memory.max"),
+            "536870912\n",
+        )
+        .unwrap();
+        assert_eq!(budget(), 128 * 1024 * 1024, "a systemd unit's MemoryMax");
+        std::fs::write(root.join("system.slice/memory.max"), "268435456\n").unwrap();
+        assert_eq!(budget(), 64 * 1024 * 1024, "the smallest up the tree");
+        std::fs::write(&own, "4:cpu,memory:/docker/abc\n").unwrap();
+        std::fs::write(
+            root.join("memory/docker/abc/memory.limit_in_bytes"),
             "9223372036854771712\n",
         )
         .unwrap();
+        std::fs::write(root.join("memory.max"), "1073741824\n").unwrap();
         assert_eq!(
-            default_hold_budget(&dir, &meminfo),
-            8_000_000 * 1024 / 4,
-            "v1 without a limit"
-        );
-        std::fs::write(dir.join("memory.max"), "max\n").unwrap();
-        assert_eq!(
-            default_hold_budget(&dir, &meminfo),
-            8_000_000 * 1024 / 4,
-            "v2 without a limit"
-        );
-        std::fs::write(dir.join("memory.max"), "536870912\n").unwrap();
-        assert_eq!(
-            default_hold_budget(&dir, &meminfo),
-            128 * 1024 * 1024,
-            "the container's"
+            budget(),
+            256 * 1024 * 1024,
+            "v1 without a limit, the mount's root with one (a container's)"
         );
         assert_eq!(
-            default_hold_budget(&dir.join("none"), &dir.join("none")),
+            default_hold_budget(&dir.join("x"), &dir.join("x"), &dir.join("x")),
             64 * 1024 * 1024
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn origin_secrets_never_print() {
+        let secret = "q".repeat(40);
+        let c = config(&[
+            ("STILEBASE_UPSTREAM", "http://app:3000"),
+            ("STILEBASE_ORIGIN_SECRETS", &secret),
+        ])
+        .unwrap();
+        assert!(!format!("{c:?}").contains(&secret));
     }
 
     #[test]
@@ -351,7 +415,7 @@ mod tests {
             config(&[up, ("STILEBASE_ORIGIN_SECRETS", &both)])
                 .unwrap()
                 .origin_secrets,
-            vec![a.clone(), b]
+            OriginSecrets(vec![a.clone(), b])
         );
         assert!(config(&[up, ("STILEBASE_ORIGIN_SECRETS", "short")]).is_err());
         assert!(config(&[up, ("STILEBASE_ORIGIN_SECRETS", &format!("{a},{a},{a}"))]).is_err());

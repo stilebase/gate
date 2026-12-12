@@ -30,6 +30,9 @@ pub const WATCHDOG: Duration = Duration::from_secs(10);
 pub const SELF_CHECK_HEADER: &str = "stilebase-gate-self-check";
 /// The upstream is connected to at most this often by the health thread.
 const UPSTREAM_EVERY: Duration = Duration::from_secs(5);
+/// Health connections open at once, at most; and how long each may take.
+const CHECKS_AT_ONCE: usize = 32;
+const CHECK_LIMIT: Duration = Duration::from_secs(5);
 /// The upstream check fails after this many failures in a row.
 const UPSTREAM_FAILURES: u32 = 3;
 
@@ -223,13 +226,8 @@ impl UpstreamTarget {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-        let tls_name = https.then(|| {
-            config
-                .upstream_host
-                .as_deref()
-                .map(|h| h.rsplit_once(':').map_or(h, |(name, _)| name).to_string())
-                .unwrap_or_else(|| host.clone())
-        });
+        // the name the proxy's own connections check the certificate against: the upstream URL's host
+        let tls_name = https.then(|| host.clone());
         UpstreamTarget {
             port: authority.port_u16().unwrap_or(if https { 443 } else { 80 }),
             host,
@@ -372,6 +370,7 @@ pub fn start_checks(listener: std::net::TcpListener, checks: Checks) {
                 let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
                     return;
                 };
+                let open = Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE));
                 // a descriptor held back: freed when the process has run out, so the next check is still taken
                 let mut spare = std::fs::File::open("/").ok();
                 loop {
@@ -389,15 +388,24 @@ pub fn start_checks(listener: std::net::TcpListener, checks: Checks) {
                             continue;
                         }
                     };
+                    // a few checks at a time, each with a short limit: the port never holds descriptors the proxy needs
+                    let Ok(permit) = open.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let checks = checks.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let service = service_fn(move |request| {
                             let checks = checks.clone();
                             async move { Ok::<_, Infallible>(serve_check(checks, request).await) }
                         });
-                        let _ = http1::Builder::new()
-                            .serve_connection(TokioIo::new(stream), service)
-                            .await;
+                        let serving = http1::Builder::new()
+                            .timer(hyper_util::rt::TokioTimer::new())
+                            .header_read_timeout(CHECK_LIMIT)
+                            .keep_alive(false)
+                            .serve_connection(TokioIo::new(stream), service);
+                        let _ = tokio::time::timeout(CHECK_LIMIT * 2, serving).await;
                     });
                 }
             });
@@ -424,13 +432,17 @@ pub fn cli(args: &[String]) -> i32 {
         .ok()
         .and_then(|p| p.trim().parse().ok())
         .unwrap_or(8081);
-    ask(port, path)
+    // the address the checks listen on: STILEBASE_LISTEN's, reached from this host
+    let ip = std::env::var("STILEBASE_LISTEN")
+        .ok()
+        .and_then(|l| l.trim().parse::<SocketAddr>().ok())
+        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |l| l.ip());
+    ask(local(SocketAddr::new(ip, port)), path)
 }
 
-/// Asks the health port on this host for `path`: 0 when it answers `200`, 1 otherwise.
-pub fn ask(port: u16, path: &str) -> i32 {
+/// Asks the health checks at `address` for `path`: 0 when they answer `200`, 1 otherwise.
+pub fn ask(address: SocketAddr, path: &str) -> i32 {
     let ask = || -> Option<bool> {
-        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         let mut stream =
             std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
@@ -571,6 +583,22 @@ mod tests {
             checks.answer("/healthz/upstream").await.unwrap().0,
             StatusCode::OK
         );
+    }
+
+    #[test]
+    fn the_upstream_check_names_the_certificate_as_the_proxy_does() {
+        let config = crate::config::Config::from(|name| match name {
+            "STILEBASE_UPSTREAM" => Some("https://origin.internal:8443".into()),
+            "STILEBASE_UPSTREAM_HOST" => Some("www.shop.example".into()),
+            _ => None,
+        })
+        .unwrap();
+        let target = UpstreamTarget::of(&config);
+        assert_eq!(
+            (target.host.as_str(), target.port),
+            ("origin.internal", 8443)
+        );
+        assert_eq!(target.tls_name.as_deref(), Some("origin.internal"));
     }
 
     #[test]
