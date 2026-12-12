@@ -37,7 +37,7 @@ type Upstream = Client<Timed, Sent>;
 /// A client connection idle this long is closed: above the keep-alive of anything in front (section 12's setups).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(150);
 /// Hop-by-hop headers: never passed on, either way.
-const HOP_BY_HOP: [&str; 8] = [
+const HOP_BY_HOP: [&str; 9] = [
     "connection",
     "keep-alive",
     "proxy-connection",
@@ -46,6 +46,7 @@ const HOP_BY_HOP: [&str; 8] = [
     "transfer-encoding",
     "upgrade",
     "proxy-authenticate",
+    "proxy-authorization",
 ];
 /// The payment headers: the gate holds and settles a payment; the site never sees one (section 12).
 const PAYMENT_HEADERS: [&str; 2] = ["payment-signature", "x-payment"];
@@ -191,7 +192,9 @@ fn upstream_client(config: &Config) -> Upstream {
     // hyper retries a request only when it was never written to the connection (one the site closed as it was
     // picked): never twice to the site
     Client::builder(TokioExecutor::new())
-        .pool_idle_timeout(Duration::from_secs(50))
+        // below the keep-alive of common app servers (Node, uvicorn: 5 s), so the gate rarely picks a connection the
+        // site is closing
+        .pool_idle_timeout(Duration::from_secs(4))
         .pool_timer(TokioTimer::new())
         .build(https)
 }
@@ -254,11 +257,20 @@ pub async fn serve(listener: TcpListener, config: Config, shutdown: impl Future<
     }
 }
 
-fn has_payment(headers: &HeaderMap) -> bool {
-    PAYMENT_HEADERS
-        .iter()
-        .flat_map(|name| headers.get_all(*name))
-        .any(|v| !String::from_utf8_lossy(v.as_bytes()).trim().is_empty())
+/// A payment header, also as spelled with underscores (`X_Payment`), which many servers read as the same header.
+fn payment_header(name: &str) -> bool {
+    let name = name.replace('_', "-");
+    PAYMENT_HEADERS.iter().any(|p| name.eq_ignore_ascii_case(p))
+}
+
+/// An abort of a paid request's handling when the request is dropped (its visitor gone) or its budget passes:
+/// nothing is settled for an answer nobody will get.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// The site's `502` and `504`, and Stilebase's, go out as `503`, so they never send a request around the gate
@@ -352,14 +364,16 @@ impl Proxy {
         request: Request<Incoming>,
         peer: SocketAddr,
     ) -> Response<Body> {
-        let paying = has_payment(request.headers());
+        let asked = self.gate_request(&request, peer);
+        // whether it's paid as the gate reads it: the proxy and the gate never disagree
+        let paying = asked.payment().is_some();
         let proxy = self.clone();
         // A panic while handling one request is caught here and answered, never left to end the connection.
-        let running = tokio::spawn(async move { proxy.flow(request, peer).await });
+        let running = tokio::spawn(async move { proxy.flow(request, asked, paying, peer).await });
         if paying {
             // A paid request is answered within its budget, before anything in front gives up on it and goes around;
-            // past it, its handling stops, so nothing is settled after the agent was told 503
-            let stop = running.abort_handle();
+            // past it, or when its visitor goes, its handling stops: nothing is settled after the agent was told 503
+            let _stop = AbortOnDrop(running.abort_handle());
             return match tokio::time::timeout(self.config.paid_budget, running).await {
                 Ok(Ok(response)) => response,
                 Ok(Err(_)) => {
@@ -368,7 +382,6 @@ impl Proxy {
                     failed(true)
                 }
                 Err(_) => {
-                    stop.abort();
                     self.gate.report(
                         "a paid request passed its time limit: 503, the payment's outcome unknown",
                     );
@@ -435,9 +448,13 @@ impl Proxy {
         }
     }
 
-    async fn flow(&self, request: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
-        let paying = has_payment(request.headers());
-        let asked = self.gate_request(&request, peer);
+    async fn flow(
+        &self,
+        request: Request<Incoming>,
+        asked: GateRequest,
+        paying: bool,
+        peer: SocketAddr,
+    ) -> Response<Body> {
         let (response_headers, hold) = match self.gate.check(&asked).await {
             Check::Respond(answer) => return answered(answer),
             Check::Pass {
@@ -554,8 +571,8 @@ impl Proxy {
     }
 
     /// The visitor's request as the site gets it: its raw target, hop-by-hop and payment headers dropped, the
-    /// connection's address added to `X-Forwarded-For`, `X-Forwarded-Proto` kept as a trusted proxy set it (else `http`,
-    /// what the gate was spoken to in). None: it couldn't be built (it never reaches the site).
+    /// connection's address added to `X-Forwarded-For`, `X-Forwarded-Proto` kept as a trusted proxy set it (else the
+    /// scheme Stilebase is told). None: it couldn't be built (it never reaches the site).
     fn upstream_request(
         &self,
         request: Request<Incoming>,
@@ -579,25 +596,37 @@ impl Proxy {
         parts.version = Version::HTTP_11;
         let headers = &mut parts.headers;
         drop_hop_by_hop(headers);
-        for name in PAYMENT_HEADERS {
+        let payments: Vec<HeaderName> = headers
+            .keys()
+            .filter(|name| payment_header(name.as_str()))
+            .cloned()
+            .collect();
+        for name in payments {
             headers.remove(name);
         }
         if let Some(host) = &self.config.upstream_host {
             headers.insert(header::HOST, HeaderValue::from_str(host).ok()?);
         }
         let connection = peer.ip().to_canonical().to_string();
-        let forwarded: Vec<String> = headers
-            .get_all("x-forwarded-for")
-            .iter()
-            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-            .chain(std::iter::once(connection))
-            .collect();
-        headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_str(&forwarded.join(", ")).ok()?,
-        );
+        // the lines as they came, bytes unchanged, then the connection's address; lines that can't be kept: only it
+        let mut forwarded: Vec<u8> = Vec::new();
+        for line in headers.get_all("x-forwarded-for") {
+            forwarded.extend_from_slice(line.as_bytes());
+            forwarded.extend_from_slice(b", ");
+        }
+        forwarded.extend_from_slice(connection.as_bytes());
+        let forwarded = HeaderValue::from_bytes(&forwarded)
+            .or_else(|_| HeaderValue::from_str(&connection))
+            .ok()?;
+        headers.insert("x-forwarded-for", forwarded);
+        // kept as a trusted proxy set it; otherwise the scheme Stilebase is told (https unless STILEBASE_ASSUME_HTTPS=0)
         if !trusted_peer || !headers.contains_key("x-forwarded-proto") {
-            headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+            let proto = if self.config.assume_https {
+                "https"
+            } else {
+                "http"
+            };
+            headers.insert("x-forwarded-proto", HeaderValue::from_static(proto));
         }
         Some(Request::from_parts(
             parts,

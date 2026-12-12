@@ -244,11 +244,14 @@ async fn without_a_key_everyone_passes_and_payments_never_reach_the_site() {
     let sent = &site.calls("/listings/2?x=1")[0];
     assert!(sent.headers.get("payment-signature").is_none());
     assert_eq!(sent.headers["x-forwarded-for"], "198.51.100.9, 127.0.0.1");
-    assert_eq!(sent.headers["x-forwarded-proto"], "http");
-    get(gate, "/proto", &[("x-forwarded-proto", "https")]).await;
+    assert_eq!(
+        sent.headers["x-forwarded-proto"], "https",
+        "the scheme Stilebase is told"
+    );
+    get(gate, "/proto", &[("x-forwarded-proto", "ftp")]).await;
     assert_eq!(
         site.calls("/proto")[0].headers["x-forwarded-proto"],
-        "http",
+        "https",
         "a visitor's own never reaches the site"
     );
     assert_eq!(sent.headers["host"], "shop.example.com");
@@ -722,5 +725,73 @@ async fn x_forwarded_proto_is_kept_from_a_trusted_proxy() {
     assert_eq!(
         site.calls("/proto")[0].headers["x-forwarded-proto"],
         "https"
+    );
+}
+
+/// Sends raw bytes to the gate and reads its answer (the connection closed by `connection: close`).
+async fn raw(gate: SocketAddr, request: &[u8]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[tokio::test]
+async fn payment_headers_spelled_with_underscores_and_proxy_credentials_never_reach_the_site() {
+    let site = site().await;
+    let gate = gate("", &closed_port().await, &site.url()).await;
+    let answer = raw(
+        gate,
+        b"GET /u HTTP/1.1\r\nhost: a\r\nX_Payment: p\r\nPayment_Signature: p\r\nProxy-Authorization: Basic x\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let sent = &site.calls("/u")[0].headers;
+    assert!(sent.get("x_payment").is_none() && sent.get("payment_signature").is_none());
+    assert!(sent.get("proxy-authorization").is_none());
+}
+
+#[tokio::test]
+async fn an_x_forwarded_for_with_bytes_outside_ascii_still_reaches_the_site() {
+    let site = site().await;
+    let gate = gate("", &closed_port().await, &site.url()).await;
+    let answer = raw(gate, b"GET /x HTTP/1.1\r\nhost: a\r\nX-Forwarded-For: 203.0.113.9, \xff\r\nconnection: close\r\n\r\n").await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(
+        site.calls("/x")[0].headers["x-forwarded-for"].as_bytes(),
+        b"203.0.113.9, \xff, 127.0.0.1"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paid_request_whose_agent_leaves_is_never_settled() {
+    use tokio::io::AsyncWriteExt;
+    let site = Fake::start(|_| {
+        std::thread::sleep(Duration::from_millis(800));
+        (200, vec![], b"late page".to_vec())
+    })
+    .await;
+    let api = stilebase(
+        json!({"action": "pass", "settle_after": {"max_bytes": 1000}}),
+        json!({"action": "pass"}),
+    )
+    .await;
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
+    stream
+        .write_all(
+            format!("GET /p HTTP/1.1\r\nhost: a\r\npayment-signature: {PAYMENT}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        api.calls("/settle").is_empty(),
+        "nobody got the page: nothing settled"
     );
 }

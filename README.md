@@ -35,7 +35,7 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | `STILEBASE_DRAIN_MS` | `30000` | On `SIGTERM`, how long requests under way are given to finish |
 | `STILEBASE_API_URL` | `https://stilebase.com` | Where Stilebase is |
 | `STILEBASE_DISABLED` | | `1`: every request passes, nothing is asked |
-| `STILEBASE_ASSUME_HTTPS` | on | `0`: tell Stilebase the scheme the gate sees, not `https` (your site gets `X-Forwarded-Proto` as a trusted proxy set it, else `http`) |
+| `STILEBASE_ASSUME_HTTPS` | on | `0`: tell Stilebase the scheme the gate sees, not `https` (your site gets `X-Forwarded-Proto` as a trusted proxy set it, else this same scheme) |
 | `STILEBASE_LOG` | `info` | Log level |
 
 **What the gate answers itself** when something fails (SPEC.md section 12):
