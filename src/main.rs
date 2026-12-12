@@ -1,22 +1,49 @@
 //! stilebase-gate: Stilebase's gate as a reverse proxy in front of a whole site (spec/SPEC.md, section 12).
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+use stilebase_gate::config::Config;
+use stilebase_gate::{proxy, VERSION};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("--version" | "version") => println!("stilebase-gate {VERSION}"),
-        _ => {
-            eprintln!("stilebase-gate {VERSION}: not built yet (see README.md)");
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--version" | "version")
+    ) {
+        println!("stilebase-gate {VERSION}");
+        return;
+    }
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("STILEBASE_LOG")
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let config = match Config::from(|name| std::env::var(name).ok()) {
+        Ok(config) => config,
+        Err(problem) => {
+            eprintln!("stilebase-gate: {problem}");
             std::process::exit(2);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_version_is_the_packages() {
-        assert!(!super::VERSION.is_empty());
-    }
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async move {
+        let listener = match tokio::net::TcpListener::bind(config.listen).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("stilebase-gate: can't listen on {}: {error}", config.listen);
+                std::process::exit(2);
+            }
+        };
+        tracing::info!(listen = %config.listen, upstream = %config.upstream, "stilebase-gate {VERSION} serving");
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler");
+        tokio::select! {
+            _ = proxy::serve(listener, config) => {}
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    });
 }
