@@ -5,6 +5,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -25,6 +26,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::address::header_address;
 use crate::config::Config;
 use crate::gate::{Check, Gate};
+use crate::health::{self, Health, SELF_CHECK_HEADER};
+use crate::keys;
 use crate::protocol::{
     body_allowed, gate_failed, not_payable, unknown_payment, unreachable, GateRequest, Headers,
     Respond, UNKNOWN_RETRY,
@@ -34,8 +37,16 @@ type Body = BoxBody<Bytes, hyper::Error>;
 type Connector = hyper_rustls::HttpsConnector<HttpConnector>;
 type Upstream = Client<Timed, Sent>;
 
-/// A client connection idle this long is closed: above the keep-alive of anything in front (section 12's setups).
-const IDLE_TIMEOUT: Duration = Duration::from_secs(150);
+/// The header carrying the origin secret (`STILEBASE_ORIGIN_SECRETS`), added by the owner's CDN.
+const ORIGIN_HEADER: &str = "x-stilebase-origin";
+/// Headers about the original request a visitor could write: kept only from a trusted peer.
+const FORWARDING: [&str; 5] = [
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "forwarded",
+    "cloudfront-viewer-address",
+    "cloudfront-forwarded-proto",
+];
 /// Hop-by-hop headers: never passed on, either way.
 const HOP_BY_HOP: [&str; 9] = [
     "connection",
@@ -54,6 +65,7 @@ const PAYMENT_HEADERS: [&str; 2] = ["payment-signature", "x-payment"];
 pub struct Proxy {
     config: Config,
     gate: Arc<Gate>,
+    health: Arc<Health>,
     upstream: Upstream,
     /// The bytes of paid answers held at once, counted as they're read.
     holding: Arc<Semaphore>,
@@ -199,10 +211,77 @@ fn upstream_client(config: &Config) -> Upstream {
         .build(https)
 }
 
-/// Serves the proxy on `listener` until `shutdown` resolves, then gives the requests under way `config.drain` to
-/// finish.
-pub async fn serve(listener: TcpListener, config: Config, shutdown: impl Future<Output = ()>) {
+/// Runs the gate: the proxy on `listener`, the health checks on `health_listener` (their own thread), the heartbeat,
+/// the key file; until `shutdown` resolves, then the drain.
+pub async fn run(
+    listener: TcpListener,
+    health_listener: std::net::TcpListener,
+    config: Config,
+    shutdown: impl Future<Output = ()>,
+) {
+    start(listener, health_listener, config, shutdown, false).await;
+}
+
+/// `run`, with the watchdog: a loop stalled 10 s ends the process (the binary's; never in tests).
+pub async fn run_watched(
+    listener: TcpListener,
+    health_listener: std::net::TcpListener,
+    config: Config,
+    shutdown: impl Future<Output = ()>,
+) {
+    start(listener, health_listener, config, shutdown, true).await;
+}
+
+async fn start(
+    listener: TcpListener,
+    health_listener: std::net::TcpListener,
+    config: Config,
+    shutdown: impl Future<Output = ()>,
+    watched: bool,
+) {
+    let health = Health::new();
+    health.beat();
+    if watched {
+        health::start_watchdog(health.clone());
+    }
     let gate = Gate::start(config.clone());
+    if let Some(path) = config.key_file.clone() {
+        tokio::spawn(keys::follow(
+            gate.clone(),
+            path,
+            keys::WITHOUT_KEY,
+            keys::WITH_KEY,
+        ));
+    }
+    tokio::spawn(health::heartbeat(
+        health.clone(),
+        config.heartbeat_file.clone(),
+    ));
+    if let Ok(proxy) = listener.local_addr() {
+        health::start_checks(
+            health_listener,
+            health::Checks {
+                health: health.clone(),
+                gate: gate.clone(),
+                proxy,
+                upstream: health::UpstreamTarget::of(&config),
+            },
+        );
+    }
+    health::sd_notify("READY=1");
+    serve(listener, config, gate, health, shutdown).await;
+}
+
+/// Serves the proxy on `listener` until `shutdown` resolves; then drains (the plan's section 2): the readiness checks
+/// `503` (unless `drain_idle` is zero: a single gate), answers carry `Connection: close`, idle connections are left
+/// `drain_idle` for the client to close, then the listener stops and requests under way finish within the paid budget.
+async fn serve(
+    listener: TcpListener,
+    config: Config,
+    gate: Arc<Gate>,
+    health: Arc<Health>,
+    shutdown: impl Future<Output = ()>,
+) {
     if !config.ignored_proxies.is_empty() {
         gate.report(&format!(
             "STILEBASE_TRUSTED_PROXIES: left out (not an address, or a range too wide): {}",
@@ -217,21 +296,10 @@ pub async fn serve(listener: TcpListener, config: Config, shutdown: impl Future<
         holding: Arc::new(Semaphore::new(units as usize)),
         config,
         gate,
+        health,
     });
     let graceful = GracefulShutdown::new();
-    tokio::pin!(shutdown);
-    loop {
-        let (stream, peer) = tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    proxy.gate.report(&format!("accepting a connection failed: {error}"));
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            },
-            () = &mut shutdown => break,
-        };
+    let accept = |stream: tokio::net::TcpStream, peer: SocketAddr| {
         let _ = stream.set_nodelay(true);
         let serving = proxy.clone();
         let service = service_fn(move |request| {
@@ -240,16 +308,50 @@ pub async fn serve(listener: TcpListener, config: Config, shutdown: impl Future<
         });
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
-            .header_read_timeout(IDLE_TIMEOUT)
+            .header_read_timeout(proxy.config.idle_timeout)
             .serve_connection(TokioIo::new(stream), service);
         let watched = graceful.watch(connection);
         tokio::spawn(async move {
             let _ = watched.await;
         });
+    };
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, peer)) => accept(stream, peer),
+                Err(error) => {
+                    proxy.gate.report(&format!("accepting a connection failed: {error}"));
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+            () = &mut shutdown => break,
+        }
+    }
+    health::sd_notify("STOPPING=1");
+    let idle = proxy.config.drain_idle;
+    proxy.health.closing.store(true, Ordering::Relaxed);
+    if !idle.is_zero() {
+        proxy.health.draining.store(true, Ordering::Relaxed);
+        tracing::info!(
+            "draining: idle connections are left {} s to close",
+            idle.as_secs()
+        );
+        let until = tokio::time::sleep(idle);
+        tokio::pin!(until);
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => if let Ok((stream, peer)) = accepted {
+                    accept(stream, peer);
+                },
+                () = &mut until => break,
+            }
+        }
     }
     drop(listener);
     tracing::info!("stopping: requests under way finish first");
-    if tokio::time::timeout(proxy.config.drain, graceful.shutdown())
+    let last = proxy.config.paid_budget + Duration::from_secs(5);
+    if tokio::time::timeout(last, graceful.shutdown())
         .await
         .is_err()
     {
@@ -364,12 +466,45 @@ impl Proxy {
         request: Request<Incoming>,
         peer: SocketAddr,
     ) -> Response<Body> {
-        let asked = self.gate_request(&request, peer);
+        let mut response = self.clone().handle_one(request, peer).await;
+        if self.health.closing.load(Ordering::Relaxed) {
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        response
+    }
+
+    async fn handle_one(
+        self: Arc<Self>,
+        mut request: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> Response<Body> {
+        // the health checks' own request, answered here: the loop answers and the listener accepts
+        let self_check = request
+            .headers()
+            .get(SELF_CHECK_HEADER)
+            .map(|v| v.as_bytes().to_vec());
+        request.headers_mut().remove(SELF_CHECK_HEADER);
+        if self_check.is_some_and(|token| self.health.is_self_check(&token)) {
+            let mut response = Response::new(
+                Full::new(Bytes::new())
+                    .map_err(|never| match never {})
+                    .boxed(),
+            );
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            return response;
+        }
+        let trusted = self.trusted(peer, request.headers());
+        // the origin secret goes no further, whatever it says
+        request.headers_mut().remove(ORIGIN_HEADER);
+        let asked = self.gate_request(&request, peer, trusted);
         // whether it's paid as the gate reads it: the proxy and the gate never disagree
         let paying = asked.payment().is_some();
         let proxy = self.clone();
         // A panic while handling one request is caught here and answered, never left to end the connection.
-        let running = tokio::spawn(async move { proxy.flow(request, asked, paying, peer).await });
+        let running =
+            tokio::spawn(async move { proxy.flow(request, asked, paying, peer, trusted).await });
         if paying {
             // A paid request is answered within its budget, before anything in front gives up on it and goes around;
             // past it, or when its visitor goes, its handling stops: nothing is settled after the agent was told 503
@@ -399,15 +534,38 @@ impl Proxy {
         }
     }
 
-    /// The visitor's address (section 4): the connection's, unless it comes from one of the owner's own proxies; only
-    /// then is the IP header read.
-    fn trusted(&self, peer: SocketAddr) -> bool {
-        let peer = peer.ip().to_canonical();
-        self.config.trusted_proxies.iter().any(|n| n.contains(peer))
+    /// Whether the connection is the owner's: from one of their own proxies, or carrying the origin secret their CDN
+    /// adds (compared in constant time). Only then are the IP header and the forwarding headers read.
+    fn trusted(&self, peer: SocketAddr, headers: &HeaderMap) -> bool {
+        let address = peer.ip().to_canonical();
+        if self
+            .config
+            .trusted_proxies
+            .iter()
+            .any(|n| n.contains(address))
+        {
+            return true;
+        }
+        let given: Vec<&[u8]> = headers
+            .get_all(ORIGIN_HEADER)
+            .iter()
+            .map(|v| v.as_bytes())
+            .collect();
+        // one line only: a visitor's own line next to the CDN's never counts
+        let [given] = given.as_slice() else {
+            return false;
+        };
+        let mut matched = false;
+        for secret in &self.config.origin_secrets {
+            matched |= crate::signing::same_secret(given, secret.as_bytes());
+        }
+        matched
     }
 
-    fn client_ip(&self, headers: &HeaderMap, peer: SocketAddr) -> Option<String> {
-        if !self.trusted(peer) {
+    /// The visitor's address (section 4): the connection's, unless the connection is trusted; only then is the IP
+    /// header read.
+    fn client_ip(&self, headers: &HeaderMap, peer: SocketAddr, trusted: bool) -> Option<String> {
+        if !trusted {
             return Some(peer.ip().to_canonical().to_string());
         }
         let lines: Vec<String> = headers
@@ -425,7 +583,12 @@ impl Proxy {
         )
     }
 
-    fn gate_request(&self, request: &Request<Incoming>, peer: SocketAddr) -> GateRequest {
+    fn gate_request(
+        &self,
+        request: &Request<Incoming>,
+        peer: SocketAddr,
+        trusted: bool,
+    ) -> GateRequest {
         GateRequest {
             method: request.method().as_str().to_string(),
             path: request
@@ -444,7 +607,7 @@ impl Proxy {
                     )
                 })
                 .collect(),
-            ip: self.client_ip(request.headers(), peer),
+            ip: self.client_ip(request.headers(), peer, trusted),
         }
     }
 
@@ -454,6 +617,7 @@ impl Proxy {
         asked: GateRequest,
         paying: bool,
         peer: SocketAddr,
+        trusted_peer: bool,
     ) -> Response<Body> {
         let (response_headers, hold) = match self.gate.check(&asked).await {
             Check::Respond(answer) => return answered(answer),
@@ -463,7 +627,6 @@ impl Proxy {
             } => (response_headers, hold),
         };
         let progress = Progress::now();
-        let trusted_peer = self.trusted(peer);
         let Some(sent) = self.upstream_request(request, peer, trusted_peer, progress.clone())
         else {
             return not_sent(paying);
@@ -627,14 +790,28 @@ impl Proxy {
                 }
             }
         }
-        // kept as a trusted proxy set it; otherwise the scheme Stilebase is told (https unless STILEBASE_ASSUME_HTTPS=0)
-        if !trusted_peer || !headers.contains_key("x-forwarded-proto") {
-            let proto = if self.config.assume_https {
+        // the scheme as a trusted peer said (CloudFront's own header first); otherwise the scheme Stilebase is told
+        // (https unless STILEBASE_ASSUME_HTTPS=0), never the gate's own listener's http
+        let said = trusted_peer
+            .then(|| {
+                headers
+                    .get("cloudfront-forwarded-proto")
+                    .or_else(|| headers.get("x-forwarded-proto"))
+                    .cloned()
+            })
+            .flatten();
+        let proto = said.unwrap_or_else(|| {
+            HeaderValue::from_static(if self.config.assume_https {
                 "https"
             } else {
                 "http"
-            };
-            headers.insert("x-forwarded-proto", HeaderValue::from_static(proto));
+            })
+        });
+        headers.insert("x-forwarded-proto", proto);
+        if !trusted_peer {
+            for name in FORWARDING {
+                headers.remove(name);
+            }
         }
         Some(Request::from_parts(
             parts,

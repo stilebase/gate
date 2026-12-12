@@ -3,6 +3,8 @@
 pub mod address;
 pub mod config;
 pub mod gate;
+pub mod health;
+pub mod keys;
 pub mod protocol;
 pub mod proxy;
 pub mod signing;

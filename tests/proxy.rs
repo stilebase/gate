@@ -77,7 +77,11 @@ impl Fake {
                             };
                             fake.calls.lock().unwrap().push(call.clone());
                             let handler = fake.handler.lock().unwrap().clone();
-                            let (status, headers, body) = handler(&call);
+                            // off the runtime: a slow fake never holds up the gate's own tasks
+                            let (status, headers, body) =
+                                tokio::task::spawn_blocking(move || handler(&call))
+                                    .await
+                                    .unwrap();
                             let mut response = Response::builder().status(status);
                             for (name, value) in headers {
                                 response = response.header(name, value);
@@ -178,11 +182,23 @@ async fn gate_with(
     more: &[(&'static str, &str)],
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> SocketAddr {
+    gate_and_health(key, api, upstream, more, shutdown).await.0
+}
+
+/// The gate and its health port.
+async fn gate_and_health(
+    key: &str,
+    api: &str,
+    upstream: &str,
+    more: &[(&'static str, &str)],
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> (SocketAddr, SocketAddr) {
     let mut env: HashMap<&str, String> = HashMap::from([
         ("STILEBASE_KEY", key.to_string()),
         ("STILEBASE_API_URL", api.to_string()),
         ("STILEBASE_UPSTREAM", upstream.to_string()),
         ("STILEBASE_UPSTREAM_TIMEOUT_MS", "2000".to_string()),
+        ("STILEBASE_DRAIN_IDLE_S", "0".to_string()),
     ]);
     for (name, value) in more {
         env.insert(name, value.to_string());
@@ -190,8 +206,10 @@ async fn gate_with(
     let config = Config::from(|name| env.get(name).cloned()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(proxy::serve(listener, config, shutdown));
-    addr
+    let health = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let health_addr = health.local_addr().unwrap();
+    tokio::spawn(proxy::run(listener, health, config, shutdown));
+    (addr, health_addr)
 }
 
 struct Got {
@@ -809,4 +827,348 @@ async fn a_named_ip_header_from_a_visitor_is_replaced_by_the_connections_address
     .await;
     get(gate, "/r", &[("x-real-ip", "1.2.3.4")]).await;
     assert_eq!(site.calls("/r")[0].headers["x-real-ip"], "127.0.0.1");
+}
+
+const SECRET: &str = "s3cret-s3cret-s3cret-s3cret-s3cret-1";
+const NEXT: &str = "n3xt-n3xt-n3xt-n3xt-n3xt-n3xt-n3xt-2";
+
+#[tokio::test]
+async fn the_origin_secret_makes_a_cdn_trusted_and_goes_no_further() {
+    let site = site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let both = format!("{SECRET},{NEXT}");
+    let more = [
+        ("STILEBASE_ORIGIN_SECRETS", both.as_str()),
+        ("STILEBASE_IP_HEADER", "CloudFront-Viewer-Address"),
+    ];
+    let gate = gate_with(KEY, &api.url(), &site.url(), &more, std::future::pending()).await;
+    let viewer = ("cloudfront-viewer-address", "203.0.113.7:46532");
+    get(
+        gate,
+        "/a",
+        &[
+            ("x-stilebase-origin", SECRET),
+            viewer,
+            ("cloudfront-forwarded-proto", "http"),
+        ],
+    )
+    .await;
+    get(gate, "/b", &[("x-stilebase-origin", NEXT), viewer]).await;
+    get(
+        gate,
+        "/c",
+        &[
+            (
+                "x-stilebase-origin",
+                "wrong-wrong-wrong-wrong-wrong-wrong-0",
+            ),
+            viewer,
+        ],
+    )
+    .await;
+    get(gate, "/d", &[viewer]).await;
+    let decided: Vec<Value> = api.calls("/decide").iter().map(|c| c.json()).collect();
+    let ips: Vec<&Value> = decided.iter().map(|d| &d["client_ip"]).collect();
+    assert_eq!(
+        ips,
+        [
+            &json!("203.0.113.7"),
+            &json!("203.0.113.7"),
+            &json!("127.0.0.1"),
+            &json!("127.0.0.1")
+        ]
+    );
+    for d in &decided {
+        let names: Vec<&str> = d["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h[0].as_str().unwrap())
+            .collect();
+        assert!(
+            !names.contains(&"x-stilebase-origin"),
+            "never sent to Stilebase"
+        );
+    }
+    let a = &site.calls("/a")[0].headers;
+    assert!(
+        a.get("x-stilebase-origin").is_none(),
+        "never sent to the site"
+    );
+    assert_eq!(
+        a["x-forwarded-proto"], "http",
+        "CloudFront's own header from a trusted peer"
+    );
+    assert_eq!(a["cloudfront-viewer-address"], "203.0.113.7:46532");
+    let c = &site.calls("/c")[0].headers;
+    assert!(
+        c.get("cloudfront-viewer-address").is_none(),
+        "a visitor's own, from an untrusted peer, is dropped"
+    );
+}
+
+#[tokio::test]
+async fn two_origin_secret_lines_never_count() {
+    let site = site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let more = [
+        ("STILEBASE_ORIGIN_SECRETS", SECRET),
+        ("STILEBASE_IP_HEADER", "x-forwarded-for"),
+    ];
+    let gate = gate_with(KEY, &api.url(), &site.url(), &more, std::future::pending()).await;
+    let answer = raw(
+        gate,
+        format!(
+            "GET /two HTTP/1.1\r\nhost: a\r\nx-stilebase-origin: {SECRET}\r\nx-stilebase-origin: x\r\nx-forwarded-for: 203.0.113.7\r\nconnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(api.calls("/decide")[0].json()["client_ip"], "127.0.0.1");
+}
+
+#[tokio::test]
+async fn forwarding_headers_a_visitor_writes_never_reach_the_site() {
+    let site = site().await;
+    let gate = gate("", &closed_port().await, &site.url()).await;
+    get(
+        gate,
+        "/f",
+        &[
+            ("x-forwarded-host", "evil.example"),
+            ("forwarded", "host=evil.example"),
+            ("x-forwarded-port", "1"),
+        ],
+    )
+    .await;
+    let sent = &site.calls("/f")[0].headers;
+    assert!(
+        sent.get("x-forwarded-host").is_none()
+            && sent.get("forwarded").is_none()
+            && sent.get("x-forwarded-port").is_none()
+    );
+    let trusting = gate_with(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[("STILEBASE_TRUSTED_PROXIES", "127.0.0.1")],
+        std::future::pending(),
+    )
+    .await;
+    get(trusting, "/g", &[("x-forwarded-host", "shop.example.com")]).await;
+    assert_eq!(
+        site.calls("/g")[0].headers["x-forwarded-host"],
+        "shop.example.com",
+        "kept from the owner's proxy"
+    );
+}
+
+#[tokio::test]
+async fn the_health_port_answers_and_a_visitors_self_check_reaches_the_site() {
+    let site = site().await;
+    let (gate, health) = gate_and_health(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[],
+        std::future::pending(),
+    )
+    .await;
+    for path in [
+        "/healthz/live",
+        "/healthz/ready",
+        "/healthz",
+        "/healthz/upstream",
+    ] {
+        let got = get(health, path, &[]).await;
+        assert_eq!(got.status, 200, "{path}");
+        let body: Value = serde_json::from_slice(&got.body).unwrap();
+        assert_eq!(body["key"], "missing");
+    }
+    assert_eq!(get(health, "/other", &[]).await.status, 404);
+    // the site's own /healthz stays the site's
+    let got = get(gate, "/healthz", &[("stilebase-gate-self-check", "guess")]).await;
+    assert_eq!((got.status, &got.body[..]), (200, &b"the page"[..]));
+    assert!(site.calls("/healthz")[0]
+        .headers
+        .get("stilebase-gate-self-check")
+        .is_none());
+
+    std::env::set_var("STILEBASE_HEALTH_PORT", health.port().to_string());
+    let codes = tokio::task::spawn_blocking(|| {
+        let live = stilebase_gate::health::cli(&["--live".to_string()]);
+        let upstream = stilebase_gate::health::cli(&["--upstream".to_string()]);
+        let unknown = stilebase_gate::health::cli(&["--nonsense".to_string()]);
+        (live, upstream, unknown)
+    })
+    .await
+    .unwrap();
+    std::env::remove_var("STILEBASE_HEALTH_PORT");
+    assert_eq!(codes, (0, 0, 2));
+}
+
+#[tokio::test]
+async fn the_health_cli_fails_without_a_gate() {
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let code =
+        tokio::task::spawn_blocking(move || stilebase_gate::health::ask(port, "/healthz/live"))
+            .await
+            .unwrap();
+    assert_eq!(code, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn draining_closes_connections_and_fails_readiness_only() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let site = site().await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (gate, health) = gate_and_health(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[("STILEBASE_DRAIN_IDLE_S", "1")],
+        async move {
+            let _ = stopped.await;
+        },
+    )
+    .await;
+    // a kept-alive connection, idle when the drain starts
+    let mut idle = tokio::net::TcpStream::connect(gate).await.unwrap();
+    idle.write_all(b"GET /k HTTP/1.1\r\nhost: a\r\n\r\n")
+        .await
+        .unwrap();
+    let mut first = [0u8; 15];
+    idle.read_exact(&mut first).await.unwrap();
+    assert_eq!(&first, b"HTTP/1.1 200 OK");
+    stop.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(get(health, "/healthz/ready", &[]).await.status, 503);
+    assert_eq!(get(health, "/healthz/live", &[]).await.status, 200);
+    let during = get(gate, "/during", &[]).await;
+    assert_eq!(
+        (during.status, header(&during, "connection")),
+        (200, Some("close"))
+    );
+    // after the idle wait, the idle connection is closed and no new one is taken
+    let mut rest = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(4), idle.read_to_end(&mut rest)).await;
+    assert!(closed.is_ok(), "the idle connection was closed");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(tokio::net::TcpStream::connect(gate).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_gate_drains_without_failing_its_checks() {
+    let site = Fake::start(|_| {
+        std::thread::sleep(Duration::from_millis(800));
+        (200, vec![], b"done".to_vec())
+    })
+    .await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (gate, health) = gate_and_health("", &closed_port().await, &site.url(), &[], async move {
+        let _ = stopped.await;
+    })
+    .await;
+    let asking = tokio::spawn(async move { get(gate, "/slow", &[]).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(get(health, "/healthz/ready", &[]).await.status, 200);
+    let got = asking.await.unwrap();
+    assert_eq!(
+        (got.status, header(&got, "connection")),
+        (200, Some("close"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_kept_alive_connection_is_closed_after_the_idle_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let site = site().await;
+    let gate = gate_with(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[("STILEBASE_IDLE_TIMEOUT_S", "1")],
+        std::future::pending(),
+    )
+    .await;
+    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
+    stream
+        .write_all(b"GET /k HTTP/1.1\r\nhost: a\r\n\r\n")
+        .await
+        .unwrap();
+    let mut first = [0u8; 15];
+    stream.read_exact(&mut first).await.unwrap();
+    let started = std::time::Instant::now();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(4), stream.read_to_end(&mut rest))
+        .await
+        .expect("closed")
+        .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(800),
+        "kept for the idle timeout"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_file_filled_in_later_and_rotated_is_followed() {
+    let other = "sbk_0123456789abcdef0123456789abcdef_".to_string() + &"c".repeat(64);
+    let other_gateway = "01234567-89ab-cdef-0123-456789abcdef";
+    let api = Fake::start(move |call| {
+        if call.path.contains(other_gateway) {
+            (401, vec![], b"{}".to_vec()) // the old key, rotated
+        } else if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else {
+            json_answer(json!({"action": "pass"}))
+        }
+    })
+    .await;
+    let dir = std::env::temp_dir().join(format!("stilebase-gate-key-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("key");
+    let _ = std::fs::remove_file(&file);
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_KEY_FILE", file.display().to_string()),
+        ("STILEBASE_API_URL", api.url()),
+        ("STILEBASE_UPSTREAM", "http://127.0.0.1:9".to_string()),
+    ]);
+    let config = Config::from(|name| env.get(name).cloned()).unwrap();
+    let gate = stilebase_gate::gate::Gate::start(config);
+    let followed = Duration::from_millis(300);
+    tokio::spawn(stilebase_gate::keys::follow(
+        gate.clone(),
+        file.clone(),
+        followed,
+        followed * 2,
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        gate.status().key,
+        stilebase_gate::gate::KeyState::Missing,
+        "no file yet"
+    );
+
+    std::fs::write(&file, format!("{other}\n")).unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        gate.status().key,
+        stilebase_gate::gate::KeyState::Refused,
+        "Stilebase refused it"
+    );
+
+    std::fs::write(&file, KEY).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let status = gate.status();
+    assert_eq!(status.key, stilebase_gate::gate::KeyState::Ok);
+    assert!(status.connected, "settings loaded with the new key");
+    assert!(!api
+        .calls(&format!("/v1/gate/sites/{GATEWAY}/settings"))
+        .is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
 }

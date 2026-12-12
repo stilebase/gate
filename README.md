@@ -24,6 +24,7 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | --- | --- | --- |
 | `STILEBASE_UPSTREAM` | (required) | Where your site is: `http://app:3000`, `https://origin.example.com` (a scheme and a host, no path) |
 | `STILEBASE_KEY` | | Your site key (`sbk_…`). Without one, every request passes |
+| `STILEBASE_KEY_FILE` | | A file holding the site key, read again every 30 s while no key works, every 60 s otherwise, and at once when Stilebase refuses the key: a key filled in later, or rotated, is used within a minute without a restart. `STILEBASE_KEY` wins when both are set |
 | `STILEBASE_LISTEN` | `0.0.0.0:8080` | Where the gate listens |
 | `STILEBASE_UPSTREAM_HOST` | the visitor's | The `Host` sent to your site |
 | `STILEBASE_UPSTREAM_CONNECT_TIMEOUT_MS` | `2000` | How long to wait for a connection to your site (name, TCP and TLS); past it, the site is unreachable |
@@ -31,12 +32,32 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | `STILEBASE_TRUSTED_PROXIES` | | Your own proxies in front of the gate (`10.0.0.0/8`, `fd00::/8`, separated by commas or spaces). Only from them is the IP header read; never a cloud's or CDN's shared ranges |
 | `STILEBASE_IP_HEADER` | `x-forwarded-for` | The header your proxy puts the visitor's address in |
 | `STILEBASE_PAID_BUDGET_MS` | `25000` | The most time a request carrying a payment takes in all: below your CDN's origin timeout |
-| `STILEBASE_HOLD_BUDGET_BYTES` | `67108864` | The most bytes of paid answers held at once, counted as they're read until each is sent; past it, a paid request gets `503` |
-| `STILEBASE_DRAIN_MS` | `30000` | On `SIGTERM`, how long requests under way are given to finish |
+| `STILEBASE_HOLD_BUDGET_BYTES` | a quarter of the memory | The most bytes of paid answers held at once, counted as they're read until each is sent; past it, a paid request gets `503` |
+| `STILEBASE_ORIGIN_SECRETS` | | For a CDN whose addresses are shared (CloudFront): a current and a next secret (32 to 256 characters, comma-separated) the CDN adds as `X-Stilebase-Origin`. A request carrying one is trusted like one from `STILEBASE_TRUSTED_PROXIES`; the header goes no further. Behind CloudFront, set `STILEBASE_IP_HEADER=CloudFront-Viewer-Address` |
+| `STILEBASE_HEALTH_PORT` | `8081` | The health checks' port (below), never your site's |
+| `STILEBASE_HEARTBEAT_FILE` | | A file the gate writes every second, for a timer outside it |
+| `STILEBASE_IDLE_TIMEOUT_S` | `150` | A client connection idle this long is closed: keep it above the keep-alive of whatever is in front |
+| `STILEBASE_DRAIN_IDLE_S` | `65` | On `SIGTERM`, how long idle connections are left for the client to close (the keep-alive in front plus 5 s). `0` for a single gate: no wait, and its checks stay `200` |
 | `STILEBASE_API_URL` | `https://stilebase.com` | Where Stilebase is |
 | `STILEBASE_DISABLED` | | `1`: every request passes, nothing is asked |
 | `STILEBASE_ASSUME_HTTPS` | on | `0`: tell Stilebase the scheme the gate sees, not `https` (your site gets `X-Forwarded-Proto` as a trusted proxy set it, else this same scheme) |
 | `STILEBASE_LOG` | `info` | Log level |
+
+**Health checks**, on `STILEBASE_HEALTH_PORT`; none fails because Stilebase is down or the key isn't in yet (their
+JSON body says `key`, `stilebase` and `connected`):
+- `/healthz/live`: the gate's loop is running. The one to restart or replace a gate on (the image's `HEALTHCHECK`
+  runs `stilebase-gate health --live`).
+- `/healthz/ready`: also not draining.
+- `/healthz`: also the proxy's own port answering (for nginx and Caddy).
+- `/healthz/upstream`: also your site reachable (TCP and TLS, at most every 5 s; failing after 3 failures in a row).
+
+A gate whose loop stalls for 10 s exits, so whatever runs it restarts it. Under systemd it sends `READY=1`,
+`WATCHDOG=1` and `STOPPING=1` (`Type=notify`, `WatchdogSec=15`).
+
+**Stopping:** on `SIGTERM`, the readiness checks answer `503`, answers carry `Connection: close`, idle connections are
+left `STILEBASE_DRAIN_IDLE_S` to close, then requests under way finish within the paid budget. Give the stop at least
+`STILEBASE_DRAIN_IDLE_S` + 35 s (Docker's `--stop-timeout`, Compose's `stop_grace_period`, Kubernetes'
+`terminationGracePeriodSeconds`).
 
 **What the gate answers itself** when something fails (SPEC.md section 12):
 - `502` with `Stilebase-Gate: unreachable`, only when your site couldn't be reached for a request without a payment.

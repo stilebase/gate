@@ -1,0 +1,612 @@
+//! Health (the plan's section 2): the event loop's heartbeat, the four checks on their own port and thread, the
+//! watchdog that ends a stalled process, systemd's `sd_notify`, and `stilebase-gate health` for a container's check.
+
+use std::convert::Infallible;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::gate::{Gate, KeyState, Reach};
+
+/// A heartbeat older than this: the loop is stalled (`/healthz/live` and the readiness checks `503`).
+const STALE: Duration = Duration::from_secs(5);
+/// A heartbeat older than this: the watchdog ends the process.
+pub const WATCHDOG: Duration = Duration::from_secs(10);
+/// The header a self-check request carries, with the process's own token: answered by the proxy itself.
+pub const SELF_CHECK_HEADER: &str = "stilebase-gate-self-check";
+/// The upstream is connected to at most this often by the health thread.
+const UPSTREAM_EVERY: Duration = Duration::from_secs(5);
+/// The upstream check fails after this many failures in a row.
+const UPSTREAM_FAILURES: u32 = 3;
+
+#[derive(Default)]
+struct UpstreamCheck {
+    at: Option<Instant>,
+    failures: u32,
+}
+
+/// What the health checks read, shared by the proxy's runtime and the health thread.
+pub struct Health {
+    base: Instant,
+    beat: AtomicU64,
+    /// The readiness checks answer `503`: draining with an idle wait (several gates).
+    pub draining: AtomicBool,
+    /// Every answer carries `Connection: close`: draining.
+    pub closing: AtomicBool,
+    /// The self-check's token, random for each process.
+    pub token: String,
+    upstream: tokio::sync::Mutex<UpstreamCheck>,
+}
+
+impl Health {
+    pub fn new() -> Arc<Health> {
+        let mut bytes = [0u8; 16];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+            .expect("the system's random numbers");
+        let health = Health {
+            base: Instant::now(),
+            beat: AtomicU64::new(0),
+            draining: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            token: hex::encode(bytes),
+            upstream: tokio::sync::Mutex::default(),
+        };
+        Arc::new(health)
+    }
+
+    /// A heartbeat `age` old (tests).
+    #[cfg(test)]
+    fn aged(age: Duration) -> Arc<Health> {
+        let health = Health::new();
+        let base = Instant::now().checked_sub(age).expect("a past instant");
+        Arc::new(Health {
+            base,
+            beat: AtomicU64::new(0),
+            draining: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            token: health.token.clone(),
+            upstream: tokio::sync::Mutex::default(),
+        })
+    }
+
+    /// The event loop is alive now.
+    pub fn beat(&self) {
+        let now = self.base.elapsed().as_millis() as u64;
+        self.beat.store(now, Ordering::Relaxed);
+    }
+
+    /// How long since the last heartbeat.
+    pub fn age(&self) -> Duration {
+        let last = Duration::from_millis(self.beat.load(Ordering::Relaxed));
+        self.base.elapsed().saturating_sub(last)
+    }
+
+    fn fresh(&self) -> bool {
+        self.age() < STALE
+    }
+
+    /// Whether `value` is this process's self-check token (compared in constant time).
+    pub fn is_self_check(&self, value: &[u8]) -> bool {
+        crate::signing::same_secret(value, self.token.as_bytes())
+    }
+}
+
+/// Sends a message to systemd (`NOTIFY_SOCKET`): `READY=1`, `WATCHDOG=1`, `STOPPING=1`. Nothing without it.
+pub fn sd_notify(message: &str) {
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() else {
+        return;
+    };
+    let path = path.to_string_lossy().into_owned();
+    if let Some(name) = path.strip_prefix('@') {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            if let Ok(address) = std::os::unix::net::SocketAddr::from_abstract_name(name) {
+                let _ = socket.send_to_addr(message.as_bytes(), &address);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = name;
+        return;
+    }
+    let _ = socket.send_to(message.as_bytes(), path);
+}
+
+/// The event loop's heartbeat, every second while the runtime runs: the health checks' and the watchdog's, systemd's
+/// `WATCHDOG=1`, and the heartbeat file's time.
+pub async fn heartbeat(health: Arc<Health>, file: Option<PathBuf>) {
+    let mut every = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        every.tick().await;
+        health.beat();
+        sd_notify("WATCHDOG=1");
+        if let Some(file) = &file {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let _ = std::fs::write(file, format!("{now}\n"));
+        }
+    }
+}
+
+/// Watches the heartbeat from outside the runtime: once it's `limit` old, calls `stalled` (ending the process) and
+/// returns.
+pub fn watchdog(health: Arc<Health>, limit: Duration, stalled: impl FnOnce()) {
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        if health.age() >= limit {
+            stalled();
+            return;
+        }
+    }
+}
+
+/// Starts the watchdog thread: a loop stalled `WATCHDOG` ends the process, so whatever restarts it does.
+pub fn start_watchdog(health: Arc<Health>) {
+    std::thread::Builder::new()
+        .name("watchdog".into())
+        .spawn(move || {
+            watchdog(health, WATCHDOG, || {
+                eprintln!(
+                    "stilebase-gate: the event loop stalled for 10 s: exiting to be restarted"
+                );
+                std::process::exit(70);
+            })
+        })
+        .expect("the watchdog thread");
+}
+
+/// The address to reach a listener bound to `address` from the same host.
+fn local(address: SocketAddr) -> SocketAddr {
+    let ip = match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, address.port())
+}
+
+/// The proxy's own listener answers a self-check within 1 s: it can accept and its loop answers.
+async fn self_check(proxy: SocketAddr, token: &str) -> bool {
+    let attempt = async {
+        let mut stream = TcpStream::connect(local(proxy)).await.ok()?;
+        let request = format!(
+            "GET / HTTP/1.1\r\nhost: localhost\r\n{SELF_CHECK_HEADER}: {token}\r\nconnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut answer = [0u8; 12];
+        stream.read_exact(&mut answer).await.ok()?;
+        Some(&answer == b"HTTP/1.1 204")
+    };
+    tokio::time::timeout(Duration::from_secs(1), attempt)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+/// What the health checks need of the upstream: where it is, and the name its TLS is checked against.
+#[derive(Clone)]
+pub struct UpstreamTarget {
+    pub host: String,
+    pub port: u16,
+    pub tls_name: Option<String>,
+    pub timeout: Duration,
+    /// How often it's connected to, at most.
+    pub every: Duration,
+}
+
+impl UpstreamTarget {
+    pub fn of(config: &crate::config::Config) -> UpstreamTarget {
+        let upstream = &config.upstream;
+        let https = upstream.scheme_str() == Some("https");
+        let authority = upstream.authority().expect("checked at start");
+        let host = authority
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let tls_name = https.then(|| {
+            config
+                .upstream_host
+                .as_deref()
+                .map(|h| h.rsplit_once(':').map_or(h, |(name, _)| name).to_string())
+                .unwrap_or_else(|| host.clone())
+        });
+        UpstreamTarget {
+            port: authority.port_u16().unwrap_or(if https { 443 } else { 80 }),
+            host,
+            tls_name,
+            timeout: config.connect_timeout,
+            every: UPSTREAM_EVERY,
+        }
+    }
+
+    /// Connects to the upstream (TCP, and TLS when it's https) within the connect timeout.
+    async fn reachable(&self) -> bool {
+        let attempt = async {
+            let stream = TcpStream::connect((self.host.as_str(), self.port))
+                .await
+                .ok()?;
+            let Some(name) = &self.tls_name else {
+                return Some(());
+            };
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            // ring's provider, as the proxy's own connections use (rustls marks it deprecated for lacking
+            // post-quantum key exchange; the site's TLS is checked the way the proxy reaches it)
+            #[allow(deprecated)]
+            let tls = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let name = rustls::pki_types::ServerName::try_from(name.clone()).ok()?;
+            tokio_rustls::TlsConnector::from(Arc::new(tls))
+                .connect(name, stream)
+                .await
+                .ok()?;
+            Some(())
+        };
+        tokio::time::timeout(self.timeout, attempt)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    }
+}
+
+/// The health service's answers.
+pub struct Checks {
+    pub health: Arc<Health>,
+    pub gate: Arc<Gate>,
+    pub proxy: SocketAddr,
+    pub upstream: UpstreamTarget,
+}
+
+impl Checks {
+    async fn upstream_ok(&self) -> bool {
+        let mut check = self.health.upstream.lock().await;
+        if check
+            .at
+            .is_none_or(|at| at.elapsed() >= self.upstream.every)
+        {
+            check.at = Some(Instant::now());
+            if self.upstream.reachable().await {
+                check.failures = 0;
+            } else {
+                check.failures = check.failures.saturating_add(1);
+            }
+        }
+        check.failures < UPSTREAM_FAILURES
+    }
+
+    /// The status and body for `path`; None: not a check.
+    pub async fn answer(&self, path: &str) -> Option<(StatusCode, serde_json::Value)> {
+        let fresh = self.health.fresh();
+        let draining = self.health.draining.load(Ordering::Relaxed);
+        let ok = match path {
+            "/healthz/live" => fresh,
+            "/healthz/ready" => fresh && !draining,
+            "/healthz" => fresh && !draining && self_check(self.proxy, &self.health.token).await,
+            "/healthz/upstream" => {
+                fresh
+                    && !draining
+                    && self_check(self.proxy, &self.health.token).await
+                    && self.upstream_ok().await
+            }
+            _ => return None,
+        };
+        let status = self.gate.status();
+        let body = json!({
+            "status": if ok { "ok" } else { "failing" },
+            "draining": draining,
+            "key": match status.key {
+                KeyState::Missing => "missing",
+                KeyState::Ok => "ok",
+                KeyState::Refused => "refused",
+            },
+            "stilebase": match status.stilebase {
+                Reach::Unknown => "unknown",
+                Reach::Ok => "ok",
+                Reach::Failing => "failing",
+            },
+            "connected": status.connected,
+            "version": crate::VERSION,
+        });
+        let code = if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        Some((code, body))
+    }
+}
+
+async fn serve_check(checks: Arc<Checks>, request: Request<Incoming>) -> Response<Full<Bytes>> {
+    let (status, body) = checks
+        .answer(request.uri().path())
+        .await
+        .unwrap_or((StatusCode::NOT_FOUND, json!({"error": "not_found"})));
+    let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// Serves the checks on `listener` from a thread and runtime of their own, so a busy or stalled proxy never stops
+/// them answering. A spare file descriptor is kept, freed to accept when the process has run out.
+pub fn start_checks(listener: std::net::TcpListener, checks: Checks) {
+    let checks = Arc::new(checks);
+    std::thread::Builder::new()
+        .name("health".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the health runtime");
+            runtime.block_on(async move {
+                let _ = listener.set_nonblocking(true);
+                let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+                    return;
+                };
+                // a descriptor held back: freed when the process has run out, so the next check is still taken
+                let mut spare = std::fs::File::open("/").ok();
+                loop {
+                    let stream = match listener.accept().await {
+                        Ok((stream, _)) => {
+                            if spare.is_none() {
+                                spare = std::fs::File::open("/").ok();
+                            }
+                            stream
+                        }
+                        Err(_) => {
+                            if spare.take().is_none() {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                            continue;
+                        }
+                    };
+                    let checks = checks.clone();
+                    tokio::spawn(async move {
+                        let service = service_fn(move |request| {
+                            let checks = checks.clone();
+                            async move { Ok::<_, Infallible>(serve_check(checks, request).await) }
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+        })
+        .expect("the health thread");
+}
+
+/// `stilebase-gate health [--live|--ready|--upstream]`: asks the running gate's health port on this host; exit code
+/// 0 when it answers `200`.
+pub fn cli(args: &[String]) -> i32 {
+    let path = match args.first().map(String::as_str) {
+        None | Some("--live") => "/healthz/live",
+        Some("--ready") => "/healthz/ready",
+        Some("--upstream") => "/healthz/upstream",
+        Some("--all") => "/healthz",
+        Some(other) => {
+            eprintln!(
+                "stilebase-gate health: unknown check {other} (--live, --ready, --all, --upstream)"
+            );
+            return 2;
+        }
+    };
+    let port: u16 = std::env::var("STILEBASE_HEALTH_PORT")
+        .ok()
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap_or(8081);
+    ask(port, path)
+}
+
+/// Asks the health port on this host for `path`: 0 when it answers `200`, 1 otherwise.
+pub fn ask(port: u16, path: &str) -> i32 {
+    let ask = || -> Option<bool> {
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let mut stream =
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+        let request =
+            format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).ok()?;
+        let mut answer = [0u8; 12];
+        stream.read_exact(&mut answer).ok()?;
+        Some(&answer == b"HTTP/1.1 200")
+    };
+    match ask() {
+        Some(true) => 0,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gate() -> Arc<Gate> {
+        Gate::start(
+            crate::config::Config::from(|name| {
+                (name == "STILEBASE_UPSTREAM").then(|| "http://app".into())
+            })
+            .unwrap(),
+        )
+    }
+
+    async fn checks(health: Arc<Health>, upstream_port: u16) -> Checks {
+        // a proxy listener that answers the self-check as the proxy would
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = proxy.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = proxy.accept().await.unwrap();
+                let mut read = [0u8; 512];
+                let _ = stream.read(&mut read).await;
+                let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+            }
+        });
+        Checks {
+            health,
+            gate: gate(),
+            proxy: address,
+            upstream: UpstreamTarget {
+                host: "127.0.0.1".into(),
+                port: upstream_port,
+                tls_name: None,
+                timeout: Duration::from_millis(300),
+                every: Duration::ZERO,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn checks_answer_200_without_a_key_and_report_it_in_the_body() {
+        let health = Health::new();
+        health.beat();
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let checks = checks(health, site.local_addr().unwrap().port()).await;
+        for path in [
+            "/healthz/live",
+            "/healthz/ready",
+            "/healthz",
+            "/healthz/upstream",
+        ] {
+            let (status, body) = checks.answer(path).await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(body["key"], "missing");
+            assert_eq!(body["connected"], false);
+        }
+        assert!(checks.answer("/other").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stale_heartbeat_fails_every_check() {
+        let checks = checks(Health::aged(Duration::from_secs(6)), 1).await;
+        for path in ["/healthz/live", "/healthz/ready", "/healthz"] {
+            assert_eq!(
+                checks.answer(path).await.unwrap().0,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn draining_fails_readiness_but_never_liveness() {
+        let health = Health::new();
+        health.beat();
+        health.draining.store(true, Ordering::Relaxed);
+        let checks = checks(health, 1).await;
+        assert_eq!(
+            checks.answer("/healthz/live").await.unwrap().0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            checks.answer("/healthz/ready").await.unwrap().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            checks.answer("/healthz").await.unwrap().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn the_upstream_check_fails_after_three_failures_and_recovers_by_itself() {
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = site.local_addr().unwrap().port();
+        drop(site);
+        let health = Health::new();
+        health.beat();
+        let checks = checks(health, port).await;
+        let statuses = [
+            checks.answer("/healthz/upstream").await.unwrap().0,
+            checks.answer("/healthz/upstream").await.unwrap().0,
+            checks.answer("/healthz/upstream").await.unwrap().0,
+        ];
+        assert_eq!(
+            statuses,
+            [
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::SERVICE_UNAVAILABLE
+            ]
+        );
+        assert_eq!(
+            checks.answer("/healthz").await.unwrap().0,
+            StatusCode::OK,
+            "only the upstream check"
+        );
+        let _back = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        assert_eq!(
+            checks.answer("/healthz/upstream").await.unwrap().0,
+            StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn the_watchdog_calls_out_a_stalled_heartbeat() {
+        let health = Health::new();
+        health.beat();
+        let started = Instant::now();
+        let (tell, told) = std::sync::mpsc::channel();
+        watchdog(health.clone(), Duration::from_millis(600), move || {
+            tell.send(()).unwrap()
+        });
+        told.recv().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(600));
+    }
+
+    #[test]
+    fn the_self_check_token_is_this_processs() {
+        let health = Health::new();
+        assert!(health.is_self_check(health.token.as_bytes()));
+        assert!(!health.is_self_check(b"guess"));
+        assert_ne!(health.token, Health::new().token);
+    }
+
+    #[test]
+    fn sd_notify_writes_to_the_socket() {
+        let path =
+            std::env::temp_dir().join(format!("stilebase-gate-notify-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let socket = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        // only this test sets NOTIFY_SOCKET
+        std::env::set_var("NOTIFY_SOCKET", &path);
+        sd_notify("READY=1");
+        std::env::remove_var("NOTIFY_SOCKET");
+        let mut got = [0u8; 16];
+        let read = socket.recv(&mut got).unwrap();
+        assert_eq!(&got[..read], b"READY=1");
+        let _ = std::fs::remove_file(&path);
+    }
+}
