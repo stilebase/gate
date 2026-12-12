@@ -5,22 +5,22 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Request, Response, StatusCode, Uri, Version};
 use http_body_util::{combinators::BoxBody, BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::{Body as _, Frame, Incoming, SizeHint};
+use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::address::header_address;
 use crate::config::Config;
@@ -31,7 +31,8 @@ use crate::protocol::{
 };
 
 type Body = BoxBody<Bytes, hyper::Error>;
-type Upstream = Client<hyper_rustls::HttpsConnector<HttpConnector>, Sent>;
+type Connector = hyper_rustls::HttpsConnector<HttpConnector>;
+type Upstream = Client<Timed, Sent>;
 
 /// A client connection idle this long is closed: above the keep-alive of anything in front (section 12's setups).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(150);
@@ -48,22 +49,38 @@ const HOP_BY_HOP: [&str; 8] = [
 ];
 /// The payment headers: the gate holds and settles a payment; the site never sees one (section 12).
 const PAYMENT_HEADERS: [&str; 2] = ["payment-signature", "x-payment"];
-/// The hold budget is counted in these.
-const HOLD_UNIT: u64 = 1024;
 
 pub struct Proxy {
     config: Config,
     gate: Arc<Gate>,
     upstream: Upstream,
-    /// The bytes of paid answers held at once, in `HOLD_UNIT`s.
+    /// The bytes of paid answers held at once, counted as they're read.
     holding: Arc<Semaphore>,
 }
 
-/// The visitor's request body on its way to the site: says when it's all been sent, so the upstream timeout counts
-/// the site's time, never the visitor's upload.
+/// When the request last made progress towards the site: sent, or a piece of its body sent.
+#[derive(Clone)]
+struct Progress(Arc<Mutex<Instant>>);
+
+impl Progress {
+    fn now() -> Progress {
+        Progress(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn touch(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn last(&self) -> Instant {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The visitor's request body on its way to the site, its progress noted: the upstream timeout runs from the last
+/// piece sent, so a long upload that keeps moving never times out, and one stalled on either side does.
 pub struct Sent {
     inner: Incoming,
-    done: Option<oneshot::Sender<()>>,
+    progress: Progress,
 }
 
 impl hyper::body::Body for Sent {
@@ -75,13 +92,8 @@ impl hyper::body::Body for Sent {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
         let polled = Pin::new(&mut self.inner).poll_frame(cx);
-        let finished = match &polled {
-            Poll::Ready(None | Some(Err(_))) => true,
-            Poll::Ready(Some(Ok(_))) => self.inner.is_end_stream(),
-            Poll::Pending => false,
-        };
-        if finished {
-            self.done.take(); // dropping it tells the waiting side
+        if polled.is_ready() {
+            self.progress.touch();
         }
         polled
     }
@@ -95,16 +107,87 @@ impl hyper::body::Body for Sent {
     }
 }
 
+/// A paid answer's body, keeping its room in the hold budget until it's sent or dropped.
+struct Held {
+    inner: Full<Bytes>,
+    _room: Option<OwnedSemaphorePermit>,
+}
+
+impl hyper::body::Body for Held {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        Pin::new(&mut self.inner)
+            .poll_frame(cx)
+            .map_err(|never| match never {})
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// The connector with one limit on the whole connection (name, TCP and TLS): a site that never finishes connecting
+/// is unreachable.
+#[derive(Clone)]
+pub struct Timed {
+    inner: Connector,
+    limit: Duration,
+}
+
+type Connecting = Pin<
+    Box<
+        dyn Future<
+                Output = Result<
+                    hyper_rustls::MaybeHttpsStream<TokioIo<tokio::net::TcpStream>>,
+                    Box<dyn std::error::Error + Send + Sync>,
+                >,
+            > + Send,
+    >,
+>;
+
+impl tower_service::Service<Uri> for Timed {
+    type Response = hyper_rustls::MaybeHttpsStream<TokioIo<tokio::net::TcpStream>>;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Future = Connecting;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let connecting = self.inner.call(uri);
+        let limit = self.limit;
+        Box::pin(async move {
+            match tokio::time::timeout(limit, connecting).await {
+                Ok(connected) => connected,
+                Err(_) => Err("connecting to the site took too long".into()),
+            }
+        })
+    }
+}
+
 fn upstream_client(config: &Config) -> Upstream {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
     http.set_connect_timeout(Some(config.connect_timeout));
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .wrap_connector(http);
+    let https = Timed {
+        inner: hyper_rustls::HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http),
+        limit: config.connect_timeout,
+    };
     // hyper retries a request only when it was never written to the connection (one the site closed as it was
     // picked): never twice to the site
     Client::builder(TokioExecutor::new())
@@ -123,7 +206,9 @@ pub async fn serve(listener: TcpListener, config: Config, shutdown: impl Future<
             config.ignored_proxies.join(", ")
         ));
     }
-    let units = (config.hold_budget_bytes / HOLD_UNIT).clamp(1, Semaphore::MAX_PERMITS as u64);
+    let units = config
+        .hold_budget_bytes
+        .clamp(1, Semaphore::MAX_PERMITS as u64);
     let proxy = Arc::new(Proxy {
         upstream: upstream_client(&config),
         holding: Arc::new(Semaphore::new(units as usize)),
@@ -272,7 +357,9 @@ impl Proxy {
         // A panic while handling one request is caught here and answered, never left to end the connection.
         let running = tokio::spawn(async move { proxy.flow(request, peer).await });
         if paying {
-            // A paid request is answered within its budget, before anything in front gives up on it and goes around.
+            // A paid request is answered within its budget, before anything in front gives up on it and goes around;
+            // past it, its handling stops, so nothing is settled after the agent was told 503
+            let stop = running.abort_handle();
             return match tokio::time::timeout(self.config.paid_budget, running).await {
                 Ok(Ok(response)) => response,
                 Ok(Err(_)) => {
@@ -281,6 +368,7 @@ impl Proxy {
                     failed(true)
                 }
                 Err(_) => {
+                    stop.abort();
                     self.gate.report(
                         "a paid request passed its time limit: 503, the payment's outcome unknown",
                     );
@@ -300,10 +388,14 @@ impl Proxy {
 
     /// The visitor's address (section 4): the connection's, unless it comes from one of the owner's own proxies; only
     /// then is the IP header read.
-    fn client_ip(&self, headers: &HeaderMap, peer: SocketAddr) -> Option<String> {
+    fn trusted(&self, peer: SocketAddr) -> bool {
         let peer = peer.ip().to_canonical();
-        if !self.config.trusted_proxies.iter().any(|n| n.contains(peer)) {
-            return Some(peer.to_string());
+        self.config.trusted_proxies.iter().any(|n| n.contains(peer))
+    }
+
+    fn client_ip(&self, headers: &HeaderMap, peer: SocketAddr) -> Option<String> {
+        if !self.trusted(peer) {
+            return Some(peer.ip().to_canonical().to_string());
         }
         let lines: Vec<String> = headers
             .get_all(self.config.ip_header.as_str())
@@ -353,37 +445,26 @@ impl Proxy {
                 hold,
             } => (response_headers, hold),
         };
-        // Room for the paid answer is taken before the site is asked: never a page served that can't be held.
-        let held_room = match &hold {
-            None => None,
-            Some(hold) => {
-                let units = hold.max_bytes.div_ceil(HOLD_UNIT).max(1);
-                let units = u32::try_from(units).unwrap_or(u32::MAX);
-                match self.holding.clone().try_acquire_many_owned(units) {
-                    Ok(permit) => Some(permit),
-                    Err(_) => {
-                        self.gate
-                            .report("the hold budget is in use: a paid request answered 503");
-                        return own(unknown_payment(UNKNOWN_RETRY));
-                    }
-                }
-            }
-        };
-        let (done, sent_all) = oneshot::channel();
-        let Some(sent) = self.upstream_request(request, peer, done) else {
+        let progress = Progress::now();
+        let trusted_peer = self.trusted(peer);
+        let Some(sent) = self.upstream_request(request, peer, trusted_peer, progress.clone())
+        else {
             return not_sent(paying);
         };
         let asking = self.upstream.request(sent);
         tokio::pin!(asking);
         let timeout = self.config.upstream_timeout;
-        let answer = tokio::select! {
-            answer = &mut asking => answer,
-            () = async {
-                let _ = sent_all.await;
-                tokio::time::sleep(timeout).await;
-            } => {
-                self.gate.report("the site took the request but didn't answer in time");
-                return failed(paying);
+        // the site has `timeout` from the request's last progress (its last piece sent) to begin its answer
+        let answer = loop {
+            let until = progress.last() + timeout;
+            tokio::select! {
+                answer = &mut asking => break answer,
+                () = tokio::time::sleep_until(until.into()) => {
+                    if progress.last() + timeout <= Instant::now() {
+                        self.gate.report("the site took the request but didn't answer in time");
+                        return failed(paying);
+                    }
+                }
             }
         };
         let answer = match answer {
@@ -408,12 +489,38 @@ impl Proxy {
         if parts.status == StatusCode::SWITCHING_PROTOCOLS {
             return own(not_payable());
         }
+        // the bytes held are counted against the hold budget as they're read, and kept until the answer is sent
         let limit = usize::try_from(hold.max_bytes).unwrap_or(usize::MAX);
-        let held = match Limited::new(body, limit).collect().await {
-            Ok(collected) => collected.to_bytes(),
-            Err(error) if error.is::<LengthLimitError>() => return own(not_payable()),
-            Err(_) => return own(unknown_payment(UNKNOWN_RETRY)),
-        };
+        let mut reading = Limited::new(body, limit);
+        let mut held = bytes::BytesMut::new();
+        let mut room: Option<OwnedSemaphorePermit> = None;
+        while let Some(frame) = reading.frame().await {
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(error) if error.is::<LengthLimitError>() => return own(not_payable()),
+                Err(_) => return own(unknown_payment(UNKNOWN_RETRY)),
+            };
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            if data.is_empty() {
+                continue;
+            }
+            let more = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            match self.holding.clone().try_acquire_many_owned(more) {
+                Ok(permit) => match room.as_mut() {
+                    Some(room) => room.merge(permit),
+                    None => room = Some(permit),
+                },
+                Err(_) => {
+                    self.gate
+                        .report("the hold budget is in use: a paid request answered 503");
+                    return own(unknown_payment(UNKNOWN_RETRY));
+                }
+            }
+            held.extend_from_slice(&data);
+        }
+        let held = held.freeze();
         let settled = match self.gate.settle(hold, parts.status.as_u16(), &held).await {
             Check::Respond(answer) => return answered(answer),
             Check::Pass {
@@ -436,21 +543,25 @@ impl Proxy {
         } else {
             Bytes::new()
         };
-        drop(held_room);
         Response::from_parts(
             parts,
-            Full::new(body).map_err(|never| match never {}).boxed(),
+            Held {
+                inner: Full::new(body),
+                _room: room,
+            }
+            .boxed(),
         )
     }
 
     /// The visitor's request as the site gets it: its raw target, hop-by-hop and payment headers dropped, the
-    /// connection's address added to `X-Forwarded-For`, `X-Forwarded-Proto` kept as it came (else `http`, what the gate
-    /// was spoken to in). None: it couldn't be built (it never reaches the site).
+    /// connection's address added to `X-Forwarded-For`, `X-Forwarded-Proto` kept as a trusted proxy set it (else `http`,
+    /// what the gate was spoken to in). None: it couldn't be built (it never reaches the site).
     fn upstream_request(
         &self,
         request: Request<Incoming>,
         peer: SocketAddr,
-        done: oneshot::Sender<()>,
+        trusted_peer: bool,
+        progress: Progress,
     ) -> Option<Request<Sent>> {
         let (mut parts, body) = request.into_parts();
         let target = parts
@@ -485,10 +596,15 @@ impl Proxy {
             "x-forwarded-for",
             HeaderValue::from_str(&forwarded.join(", ")).ok()?,
         );
-        if !headers.contains_key("x-forwarded-proto") {
+        if !trusted_peer || !headers.contains_key("x-forwarded-proto") {
             headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
         }
-        let done = (!body.is_end_stream()).then_some(done);
-        Some(Request::from_parts(parts, Sent { inner: body, done }))
+        Some(Request::from_parts(
+            parts,
+            Sent {
+                inner: body,
+                progress,
+            },
+        ))
     }
 }

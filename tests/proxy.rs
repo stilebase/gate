@@ -248,8 +248,8 @@ async fn without_a_key_everyone_passes_and_payments_never_reach_the_site() {
     get(gate, "/proto", &[("x-forwarded-proto", "https")]).await;
     assert_eq!(
         site.calls("/proto")[0].headers["x-forwarded-proto"],
-        "https",
-        "kept as the front proxy set it"
+        "http",
+        "a visitor's own never reaches the site"
     );
     assert_eq!(sent.headers["host"], "shop.example.com");
 }
@@ -534,9 +534,9 @@ async fn a_paid_request_past_its_time_limit_is_503() {
         if call.path.ends_with("/settings") {
             json_answer(settings())
         } else if call.path.ends_with("/decide") {
+            std::thread::sleep(Duration::from_millis(1500));
             json_answer(json!({"action": "pass", "settle_after": {"max_bytes": 1000}}))
         } else {
-            std::thread::sleep(Duration::from_millis(1500));
             json_answer(json!({"action": "pass"}))
         }
     })
@@ -551,17 +551,23 @@ async fn a_paid_request_past_its_time_limit_is_503() {
     .await;
     let got = get(gate, "/listings/2", &[("payment-signature", PAYMENT)]).await;
     assert_eq!((got.status, header(&got, "retry-after")), (503, Some("5")));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(site.calls("/listings").is_empty(), "its handling stopped");
+    assert!(
+        api.calls("/settle").is_empty(),
+        "never settled after the 503"
+    );
 }
 
 #[tokio::test]
-async fn a_paid_answer_beyond_the_hold_budget_is_503_and_the_site_never_asked() {
+async fn the_hold_budget_counts_the_bytes_held() {
     let site = site().await;
     let api = stilebase(
         json!({"action": "pass", "settle_after": {"max_bytes": 5000}}),
         json!({"action": "pass"}),
     )
     .await;
-    let gate = gate_with(
+    let roomy = gate_with(
         KEY,
         &api.url(),
         &site.url(),
@@ -569,9 +575,26 @@ async fn a_paid_answer_beyond_the_hold_budget_is_503_and_the_site_never_asked() 
         std::future::pending(),
     )
     .await;
-    let got = get(gate, "/listings/2", &[("payment-signature", PAYMENT)]).await;
+    let got = get(roomy, "/listings/2", &[("payment-signature", PAYMENT)]).await;
+    assert_eq!(
+        got.status, 200,
+        "a small page fits though max_bytes doesn't"
+    );
+    let tight = gate_with(
+        KEY,
+        &api.url(),
+        &site.url(),
+        &[("STILEBASE_HOLD_BUDGET_BYTES", "4")],
+        std::future::pending(),
+    )
+    .await;
+    let got = get(tight, "/listings/3", &[("payment-signature", PAYMENT)]).await;
     assert_eq!((got.status, header(&got, "retry-after")), (503, Some("5")));
-    assert!(site.calls("/listings").is_empty());
+    assert_eq!(
+        api.calls("/settle").len(),
+        1,
+        "only the page that fit was settled"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -592,8 +615,11 @@ async fn a_slow_upload_doesnt_count_against_the_upstream_timeout() {
         .write_all(b"POST /upload HTTP/1.1\r\nhost: shop.example.com\r\ncontent-length: 10\r\nconnection: close\r\n\r\nhello")
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    stream.write_all(b"world").await.unwrap();
+    // an upload that keeps moving, longer in all than the timeout
+    for piece in [b"w", b"o", b"r", b"l", b"d"] {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stream.write_all(piece).await.unwrap();
+    }
     let mut answer = String::new();
     stream.read_to_string(&mut answer).await.unwrap();
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
@@ -621,5 +647,80 @@ async fn on_shutdown_requests_under_way_finish() {
     assert!(
         tokio::net::TcpStream::connect(gate).await.is_err(),
         "no new connections"
+    );
+}
+
+#[tokio::test]
+async fn a_site_that_never_finishes_connecting_is_unreachable() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut kept = vec![];
+        loop {
+            kept.push(silent.accept().await.unwrap()); // takes the connection, never answers the TLS handshake
+        }
+    });
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let gate = gate_with(
+        KEY,
+        &api.url(),
+        &format!("https://{addr}"),
+        &[("STILEBASE_UPSTREAM_CONNECT_TIMEOUT_MS", "300")],
+        std::future::pending(),
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let got = get(gate, "/listings/2", &[]).await;
+    assert_eq!(
+        (got.status, header(&got, "stilebase-gate")),
+        (502, Some("unreachable"))
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_stalls_times_out_as_503() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let site = site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let gate = gate_with(
+        KEY,
+        &api.url(),
+        &site.url(),
+        &[("STILEBASE_UPSTREAM_TIMEOUT_MS", "400")],
+        std::future::pending(),
+    )
+    .await;
+    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
+    stream
+        .write_all(
+            b"POST /upload HTTP/1.1\r\nhost: shop.example.com\r\ncontent-length: 10\r\n\r\nhello",
+        )
+        .await
+        .unwrap();
+    let mut answer = vec![0; 1024];
+    let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    let answer = String::from_utf8_lossy(&answer[..read]);
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+}
+
+#[tokio::test]
+async fn x_forwarded_proto_is_kept_from_a_trusted_proxy() {
+    let site = site().await;
+    let gate = gate_with(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[("STILEBASE_TRUSTED_PROXIES", "127.0.0.1")],
+        std::future::pending(),
+    )
+    .await;
+    get(gate, "/proto", &[("x-forwarded-proto", "https")]).await;
+    assert_eq!(
+        site.calls("/proto")[0].headers["x-forwarded-proto"],
+        "https"
     );
 }

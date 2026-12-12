@@ -141,7 +141,7 @@ impl Config {
             upstream_host,
             listen,
             connect_timeout: millis(&get, "STILEBASE_UPSTREAM_CONNECT_TIMEOUT_MS", 2_000)?,
-            upstream_timeout: millis(&get, "STILEBASE_UPSTREAM_TIMEOUT_MS", 60_000)?,
+            upstream_timeout: millis(&get, "STILEBASE_UPSTREAM_TIMEOUT_MS", 25_000)?,
             assume_https: !matches!(
                 get("STILEBASE_ASSUME_HTTPS")
                     .map(|v| v.trim().to_ascii_lowercase())

@@ -28,6 +28,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+tower-service = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }

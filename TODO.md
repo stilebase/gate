@@ -18,8 +18,6 @@ with their SHA-256 on the GitHub release, on tags `v*`), and the install guide f
   watchdog; `sd_notify`; `stilebase-gate health --live` and the image's `HEALTHCHECK`.
 - **Section 12 in full:** failures before `pass` other than reading the request pass; WebSocket upgrades (a paid one
   `503`).
-- **An idle limit on uploads:** the upstream timeout starts once the upload is sent; a visitor who stops mid-upload
-  holds the connection until the site gives up.
 - **Install keys** (`sbi_…`, SPEC section 11), `STILEBASE_DOMAIN`, `STILEBASE_KEY_FILE` re-read, Secrets Manager.
 - **Capture** (SPEC section 9, AgentView): ignored until then, as SPEC allows.
 - **Upstream TLS:** the server name and certificate name from the site's host (`STILEBASE_UPSTREAM_TLS_NAME`);
