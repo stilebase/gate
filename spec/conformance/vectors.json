@@ -1,0 +1,2276 @@
+{
+  "about": "Shared test vectors (SPEC.md): Stilebase's server, its Cloudflare Worker, @stilebase/sdk and stilebase-sdk must all agree with every case here.",
+  "signing": [
+    {
+      "secret": "sbsec_test_secret",
+      "method": "POST",
+      "path": "/v1/gate/sites/8f14e45f-ceea-467a-9575-1e2a5e4c8a01/decide",
+      "body": "{\"request\":{\"method\":\"GET\",\"scheme\":\"https\",\"path\":\"/\"}}",
+      "timestamp": 1792756800,
+      "canonical": "v2\n1792756800\nPOST\n/v1/gate/sites/8f14e45f-ceea-467a-9575-1e2a5e4c8a01/decide\n2c8b64d9e11aa248b0ec4e408b8ab88ab482ea98e375f1a5e5ea9f4dd9dbcaaa",
+      "headers": {
+        "Stilebase-Timestamp": "1792756800",
+        "Stilebase-Signature": "v2=b626c277a616a66d8ce8d7cf413b7a44468226a9431e62fb089f16784e7c13cf"
+      }
+    },
+    {
+      "secret": "sbsec_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b",
+      "method": "GET",
+      "path": "/v1/gate/sites/8f14e45f-ceea-467a-9575-1e2a5e4c8a01/settings",
+      "body": "",
+      "timestamp": 1792756800,
+      "canonical": "v2\n1792756800\nGET\n/v1/gate/sites/8f14e45f-ceea-467a-9575-1e2a5e4c8a01/settings\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "headers": {
+        "Stilebase-Timestamp": "1792756800",
+        "Stilebase-Signature": "v2=d2b9c7bdbcda09596b5f72845f2caeba3669060c665cd918cad13248120590e1"
+      }
+    },
+    {
+      "secret": "sbsec_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b",
+      "method": "POST",
+      "path": "/v1/gate/sites/8f14e45f-ceea-467a-9575-1e2a5e4c8a01/settle",
+      "body": "{}",
+      "timestamp": 1792756800,
+      "canonical": "v2\n1792756800\nPOST\n/v1/gate/sites/8f14e45f-ceea-467a-9575-1e2a5e4c8a01/settle\n44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "headers": {
+        "Stilebase-Timestamp": "1792756800",
+        "Stilebase-Signature": "v2=a38e4556f8bb9dd6ad770360967e05baa4a7bad33dcc424fe92a01caff516a16"
+      }
+    }
+  ],
+  "site_keys": {
+    "valid": [
+      {
+        "key": "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b",
+        "gateway_id": "8f14e45f-ceea-467a-9575-1e2a5e4c8a01",
+        "secret": "sbsec_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b"
+      },
+      {
+        "key": "  sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b\n",
+        "gateway_id": "8f14e45f-ceea-467a-9575-1e2a5e4c8a01",
+        "secret": "sbsec_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b"
+      }
+    ],
+    "invalid": [
+      "",
+      "sbsec_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b",
+      "sbk_8f14e45f-ceea-467a-9575-1e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b",
+      "sbk_8f14e45fceea467a95751e2a5e4c8a01",
+      "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7",
+      "sbk_8F14E45FCEEA467A95751E2A5E4C8A01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b",
+      "SBK_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b"
+    ]
+  },
+  "client_ips": {
+    "about": "How a gate normalizes the address an adapter gives it before using or reporting it: IPv4-mapped IPv6 (dual-stack servers report IPv4 visitors so) becomes plain IPv4; surrounding space is trimmed.",
+    "cases": [
+      {
+        "ip": "::ffff:8.8.8.8",
+        "normalized": "8.8.8.8"
+      },
+      {
+        "ip": "::FFFF:20.15.240.70",
+        "normalized": "20.15.240.70"
+      },
+      {
+        "ip": " 198.51.100.4 ",
+        "normalized": "198.51.100.4"
+      },
+      {
+        "ip": "2600:1f28:365:80bf::1",
+        "normalized": "2600:1f28:365:80bf::1"
+      },
+      {
+        "ip": "",
+        "normalized": null
+      }
+    ]
+  },
+  "header_addresses": {
+    "about": "The visitor's address from the header the owner names (SPEC.md section 4: ipHeader / ip_header). `lines` are the header's lines as received (none: the header is missing); a gate joins them with \", \" in order. `trusted_proxies` (absent: none) is the option as given: a list, or one string. `address` is what the gate sends as client_ip.",
+    "cases": [
+      {
+        "why": "one address",
+        "header": "x-forwarded-for",
+        "lines": [
+          "203.0.113.7"
+        ],
+        "address": "203.0.113.7"
+      },
+      {
+        "why": "no trusted proxies: the last entry, the one the owner's proxy added",
+        "header": "x-forwarded-for",
+        "lines": [
+          "198.51.100.9, 203.0.113.7"
+        ],
+        "address": "203.0.113.7"
+      },
+      {
+        "why": "the owner's proxy skipped",
+        "header": "x-forwarded-for",
+        "lines": [
+          "198.51.100.9, 203.0.113.7, 10.0.0.5"
+        ],
+        "trusted_proxies": [
+          "10.0.0.0/8"
+        ],
+        "address": "203.0.113.7"
+      },
+      {
+        "why": "a chain of two trusted proxies (a load balancer, then nginx on the same host)",
+        "header": "x-forwarded-for",
+        "lines": [
+          "198.51.100.9, 203.0.113.7, 172.31.4.2, 127.0.0.1"
+        ],
+        "trusted_proxies": [
+          "172.16.0.0/12",
+          "127.0.0.1"
+        ],
+        "address": "203.0.113.7"
+      },
+      {
+        "why": "two header lines are one list, in order (the gate joins them with \", \")",
+        "header": "x-forwarded-for",
+        "lines": [
+          "198.51.100.9, 203.0.113.7",
+          "10.0.0.5"
+        ],
+        "trusted_proxies": [
+          "10.0.0.0/8"
+        ],
+        "address": "203.0.113.7"
+      },
+      {
+        "why": "a visitor's own entry inside a trusted range is never reached: the walk stops at the first untrusted entry",
+        "header": "x-forwarded-for",
+        "lines": [
+          "10.0.0.9, 203.0.113.7, 10.0.0.5"
+        ],
+        "trusted_proxies": [
+          "10.0.0.0/8"
+        ],
+        "address": "203.0.113.7"
+      },
+      {
+        "why": "every entry trusted: the leftmost",
+        "header": "x-forwarded-for",
+        "lines": [
+          "10.0.0.1, 10.0.0.2"
+        ],
+        "trusted_proxies": [
+          "10.0.0.0/8"
+        ],
+        "address": "10.0.0.1"
+      },
+      {
+        "why": "IPv6: a chain through a trusted range",
+        "header": "x-forwarded-for",
+        "lines": [
+          "2001:db8::9, 2600:1f18:abcd::7, fd00::1"
+        ],
+        "trusted_proxies": [
+          "fd00::/8"
+        ],
+        "address": "2600:1f18:abcd::7"
+      },
+      {
+        "why": "an IPv6 range never covers an IPv4 entry (::a00:0/104 holds the same numbers as 10.0.0.0/8)",
+        "header": "x-forwarded-for",
+        "lines": [
+          "203.0.113.7, 10.0.0.5"
+        ],
+        "trusted_proxies": [
+          "::a00:0/104"
+        ],
+        "address": "10.0.0.5"
+      },
+      {
+        "why": "IPv4-mapped IPv6 entries and ranges are IPv4",
+        "header": "x-forwarded-for",
+        "lines": [
+          "203.0.113.7, ::ffff:10.0.0.5"
+        ],
+        "trusted_proxies": [
+          "::ffff:10.0.0.0/104"
+        ],
+        "address": "203.0.113.7"
+      },
+      {
+        "why": "an IPv4-mapped range shorter than ::ffff:0.0.0.0/96 isn't an IPv4 range: left out",
+        "header": "x-forwarded-for",
+        "lines": [
+          "203.0.113.7, 10.0.0.5"
+        ],
+        "trusted_proxies": [
+          "::ffff:10.0.0.0/95"
+        ],
+        "address": "10.0.0.5"
+      },
+      {
+        "why": "an IPv4-mapped address alone is the IPv4 address",
+        "header": "x-forwarded-for",
+        "lines": [
+          "203.0.113.7, 10.0.0.5"
+        ],
+        "trusted_proxies": [
+          "::ffff:10.0.0.5"
+        ],
+        "address": "203.0.113.7"
+      },
+      {
+        "why": "a range wider than /8 is left out: it would trust what the visitor writes",
+        "header": "x-forwarded-for",
+        "lines": [
+          "20.15.240.70, 198.51.100.9, 10.0.0.5"
+        ],
+        "trusted_proxies": [
+          "0.0.0.0/0",
+          "::/0",
+          "10.0.0.0/7"
+        ],
+        "address": "10.0.0.5"
+      },
+      {
+        "why": "a public IPv6 range wider than /32 is left out; a private one (inside fc00::/7) may be as wide as /8",
+        "header": "x-forwarded-for",
+        "lines": [
+          "20.15.240.70, 2600:1f18:abcd::7, fd00::1"
+        ],
+        "trusted_proxies": [
+          "2600::/8",
+          "fd00::/8"
+        ],
+        "address": "2600:1f18:abcd::7"
+      },
+      {
+        "why": "an IPv6 range of /32 is accepted",
+        "header": "x-forwarded-for",
+        "lines": [
+          "20.15.240.70, 2001:db8::7"
+        ],
+        "trusted_proxies": [
+          "2001:db8::/32"
+        ],
+        "address": "20.15.240.70"
+      },
+      {
+        "why": "text longer than any address isn't one",
+        "header": "x-forwarded-for",
+        "lines": [
+          "a:............................................................:"
+        ],
+        "address": null
+      },
+      {
+        "why": "an IPv6 address with an IPv4 tail",
+        "header": "x-forwarded-for",
+        "lines": [
+          "203.0.113.7, 64:ff9b::10.0.0.1"
+        ],
+        "trusted_proxies": [
+          "64:ff9b::/96"
+        ],
+        "address": "203.0.113.7"
+      },
+      {
+        "why": "ranges that aren't ranges are left out",
+        "header": "x-forwarded-for",
+        "lines": [
+          "203.0.113.7, 10.0.0.5"
+        ],
+        "trusted_proxies": [
+          "10.0.0.0/33",
+          "nonsense",
+          "10.0.0.5/08",
+          "10.0.0.5/8/8",
+          "010.0.0.5"
+        ],
+        "address": "10.0.0.5"
+      },
+      {
+        "why": "trusted proxies as one string, separated by commas or spaces",
+        "header": "x-forwarded-for",
+        "lines": [
+          "203.0.113.7, 10.0.0.5, 192.168.1.1"
+        ],
+        "trusted_proxies": "10.0.0.0/8, 192.168.0.0/16",
+        "address": "203.0.113.7"
+      },
+      {
+        "why": "an entry that isn't an address: no address",
+        "header": "x-forwarded-for",
+        "lines": [
+          "203.0.113.7, unknown"
+        ],
+        "address": null
+      },
+      {
+        "why": "the walk stops at an entry that isn't an address",
+        "header": "x-forwarded-for",
+        "lines": [
+          "203.0.113.7, unknown, 10.0.0.5"
+        ],
+        "trusted_proxies": [
+          "10.0.0.0/8"
+        ],
+        "address": null
+      },
+      {
+        "why": "an IPv4 address with a leading zero isn't one",
+        "header": "x-forwarded-for",
+        "lines": [
+          "203.0.113.07"
+        ],
+        "address": null
+      },
+      {
+        "why": "surrounding space is trimmed",
+        "header": "x-forwarded-for",
+        "lines": [
+          "  203.0.113.7  "
+        ],
+        "address": "203.0.113.7"
+      },
+      {
+        "why": "an empty header: no address",
+        "header": "x-forwarded-for",
+        "lines": [
+          ""
+        ],
+        "address": null
+      },
+      {
+        "why": "no such header: no address",
+        "header": "x-forwarded-for",
+        "lines": [],
+        "address": null
+      },
+      {
+        "why": "a header with one address (no list)",
+        "header": "cf-connecting-ip",
+        "lines": [
+          " 2001:db8::1 "
+        ],
+        "address": "2001:db8::1"
+      },
+      {
+        "why": "CloudFront: ip:port, the port dropped",
+        "header": "cloudfront-viewer-address",
+        "lines": [
+          "198.51.100.10:46532"
+        ],
+        "address": "198.51.100.10"
+      },
+      {
+        "why": "CloudFront: IPv6 without brackets, the last :port dropped",
+        "header": "cloudfront-viewer-address",
+        "lines": [
+          "2600:1f18:abcd::7:443"
+        ],
+        "address": "2600:1f18:abcd::7"
+      },
+      {
+        "why": "CloudFront: [IPv6]:port accepted",
+        "header": "cloudfront-viewer-address",
+        "lines": [
+          "[2600:1f18:abcd::7]:443"
+        ],
+        "address": "2600:1f18:abcd::7"
+      },
+      {
+        "why": "CloudFront: IPv4-mapped IPv6 is IPv4",
+        "header": "cloudfront-viewer-address",
+        "lines": [
+          "::ffff:198.51.100.10:443"
+        ],
+        "address": "198.51.100.10"
+      },
+      {
+        "why": "CloudFront: the header's name in any case",
+        "header": "CloudFront-Viewer-Address",
+        "lines": [
+          "198.51.100.10:46532"
+        ],
+        "address": "198.51.100.10"
+      },
+      {
+        "why": "CloudFront: without a port, not CloudFront's form: no address",
+        "header": "cloudfront-viewer-address",
+        "lines": [
+          "198.51.100.10"
+        ],
+        "address": null
+      },
+      {
+        "why": "CloudFront: two values (a second line) are never one visitor: no address",
+        "header": "cloudfront-viewer-address",
+        "lines": [
+          "198.51.100.10:46532",
+          "203.0.113.7:1234"
+        ],
+        "address": null
+      },
+      {
+        "why": "CloudFront: trusted proxies don't apply (one value, no list)",
+        "header": "cloudfront-viewer-address",
+        "lines": [
+          "10.0.0.5:443"
+        ],
+        "trusted_proxies": [
+          "10.0.0.0/8"
+        ],
+        "address": "10.0.0.5"
+      }
+    ]
+  },
+  "remember_keys": {
+    "about": "SPEC.md section 6 step 3: remember_by = client_ip, user-agent, path; a missing value is empty.",
+    "cases": [
+      {
+        "client_ip": "203.0.113.7",
+        "user_agent": "Mozilla/5.0 Chrome/131",
+        "path": "/listings/2?x=1",
+        "key": "0ceffa98c944a99767f92a0ddc17a1efa329baa6eb5d25cd91e2694face3a2a6"
+      },
+      {
+        "client_ip": null,
+        "user_agent": null,
+        "path": "/",
+        "key": "22553c8f81149024a7753a459faa00f69553023a55b6db04efe78303e54a952c"
+      },
+      {
+        "client_ip": "2600:1f28::1",
+        "user_agent": "curl/8.4.0",
+        "path": "/a?b=c&d",
+        "key": "54022158518e86751d42c2317ee643cefa9c5ad6149e8657bf69ef63b30c882c"
+      },
+      {
+        "client_ip": null,
+        "user_agent": null,
+        "path": "listings?x=1",
+        "key": "7349b1639e7efe6a03d7bbb28e46c37f0175ae93fdb0f2d1c13353f9dcbbdf55"
+      }
+    ]
+  },
+  "skip_paths": {
+    "about": "SPEC.md section 5, against skip_paths below. path is as the framework gives it (with the query).",
+    "skip_paths": {
+      "prefixes": [
+        "/static/"
+      ],
+      "extensions": [
+        ".css",
+        ".js",
+        ".png",
+        ".woff2"
+      ]
+    },
+    "cases": [
+      {
+        "path": "/styles/site.css",
+        "skip": true,
+        "why": "a file by its extension"
+      },
+      {
+        "path": "/IMG/Logo.PNG",
+        "skip": true,
+        "why": "extensions match whatever the case"
+      },
+      {
+        "path": "/static/anything",
+        "skip": true,
+        "why": "a prefix"
+      },
+      {
+        "path": "/static",
+        "skip": false,
+        "why": "the prefix needs its slash"
+      },
+      {
+        "path": "/premium/article",
+        "skip": false,
+        "why": "a page"
+      },
+      {
+        "path": "/premium/article;.css",
+        "skip": false,
+        "why": "matrix parameters: some servers route this to /premium/article"
+      },
+      {
+        "path": "/premium/article%3B.css",
+        "skip": false,
+        "why": "an encoded ; is no better"
+      },
+      {
+        "path": "/premium/article.css?x=1",
+        "skip": true,
+        "why": "the query isn't part of the path"
+      },
+      {
+        "path": "/premium/article?file=x.css",
+        "skip": false,
+        "why": "an extension in the query doesn't count"
+      },
+      {
+        "path": "/premium/..%2fx.css",
+        "skip": false,
+        "why": "an encoded slash after dot segments"
+      },
+      {
+        "path": "/.css",
+        "skip": false,
+        "why": "nothing but the extension"
+      },
+      {
+        "path": "/premium\\x.css",
+        "skip": false,
+        "why": "a backslash"
+      },
+      {
+        "path": "/premium/article.css#frag",
+        "skip": true,
+        "why": "the fragment isn't part of the path"
+      },
+      {
+        "path": "/a%2fb.css",
+        "skip": false,
+        "why": "any percent-encoding: a router may decode it into another page"
+      },
+      {
+        "path": "/premium/%2e%2e/x.css",
+        "skip": false,
+        "why": "encoded dot segments"
+      },
+      {
+        "path": "/premium/../x.css",
+        "skip": false,
+        "why": "dot segments"
+      },
+      {
+        "path": "/images/my%20photo.png",
+        "skip": false,
+        "why": "encoded, so asked (a file with a space is still served, after a decision)"
+      }
+    ]
+  },
+  "decide_bodies": {
+    "about": "SPEC.md section 6 step 4: the decide body a gate sends for a request, with settings.example.json's strip_headers and forward_cookies.",
+    "cases": [
+      {
+        "name": "a browser behind a TLS proxy",
+        "request": {
+          "method": "get",
+          "scheme": "http",
+          "path": "/listings/2?x=1",
+          "assume_https": true,
+          "client_ip": "203.0.113.7",
+          "headers": [
+            [
+              "Host",
+              "shop.example.com"
+            ],
+            [
+              "User-Agent",
+              "Mozilla/5.0"
+            ],
+            [
+              "Accept",
+              "text/html"
+            ],
+            [
+              "Cookie",
+              "session=abc; stilebase_pass=1.ab; other=x"
+            ],
+            [
+              "Authorization",
+              "Bearer t"
+            ]
+          ]
+        },
+        "body": {
+          "request": {
+            "method": "GET",
+            "scheme": "https",
+            "path": "/listings/2?x=1"
+          },
+          "client_ip": "203.0.113.7",
+          "headers": [
+            [
+              "host",
+              "shop.example.com"
+            ],
+            [
+              "user-agent",
+              "Mozilla/5.0"
+            ],
+            [
+              "accept",
+              "text/html"
+            ]
+          ],
+          "cookies": {
+            "stilebase_pass": "1.ab"
+          },
+          "credentials": true
+        }
+      },
+      {
+        "name": "an agent with a payment, no cookies, on Cloudflare",
+        "request": {
+          "method": "GET",
+          "scheme": "https",
+          "path": "/",
+          "assume_https": true,
+          "client_ip": null,
+          "headers": [
+            [
+              "User-Agent",
+              "GPTBot/1.4"
+            ],
+            [
+              "PAYMENT-SIGNATURE",
+              "eyJ4NDAyVmVyc2lvbiI6Mn0="
+            ]
+          ],
+          "edge": {
+            "asn": 16509,
+            "http_protocol": "HTTP/2"
+          }
+        },
+        "body": {
+          "request": {
+            "method": "GET",
+            "scheme": "https",
+            "path": "/"
+          },
+          "client_ip": null,
+          "headers": [
+            [
+              "user-agent",
+              "GPTBot/1.4"
+            ],
+            [
+              "payment-signature",
+              "eyJ4NDAyVmVyc2lvbiI6Mn0="
+            ]
+          ],
+          "cookies": {},
+          "credentials": false,
+          "edge": {
+            "asn": 16509,
+            "http_protocol": "HTTP/2"
+          }
+        }
+      },
+      {
+        "name": "plain http kept when the owner turns assume https off",
+        "request": {
+          "method": "HEAD",
+          "scheme": "http",
+          "path": "/",
+          "assume_https": false,
+          "client_ip": "198.51.100.4",
+          "headers": []
+        },
+        "body": {
+          "request": {
+            "method": "HEAD",
+            "scheme": "http",
+            "path": "/"
+          },
+          "client_ip": "198.51.100.4",
+          "headers": [],
+          "cookies": {},
+          "credentials": false
+        }
+      },
+      {
+        "name": "a path without its slash, an edge with one field",
+        "request": {
+          "method": "GET",
+          "scheme": "https",
+          "path": "listings?x=1",
+          "assume_https": true,
+          "client_ip": null,
+          "headers": [],
+          "edge": {
+            "asn": 13335
+          }
+        },
+        "body": {
+          "request": {
+            "method": "GET",
+            "scheme": "https",
+            "path": "/listings?x=1"
+          },
+          "client_ip": null,
+          "headers": [],
+          "cookies": {},
+          "credentials": false,
+          "edge": {
+            "asn": 13335
+          }
+        }
+      }
+    ]
+  },
+  "answers": {
+    "about": "SPEC.md section 6 step 5: what a gate does with decide's answer (http_status, body as sent). outcome: pass | respond | settle_after | unknown_payment, for a request without a payment (no_payment) and with one (with_payment); respond/response_headers/retry_after/remember_seconds: what the gate then sends or keeps.",
+    "cases": [
+      {
+        "name": "pass",
+        "http_status": 200,
+        "body": {
+          "action": "pass"
+        },
+        "no_payment": "pass",
+        "with_payment": "pass",
+        "remember_seconds": null
+      },
+      {
+        "name": "pass, remembered",
+        "http_status": 200,
+        "body": {
+          "action": "pass",
+          "remember": {
+            "seconds": 600
+          }
+        },
+        "no_payment": "pass",
+        "with_payment": "pass",
+        "remember_seconds": 600
+      },
+      {
+        "name": "pass with headers",
+        "http_status": 200,
+        "body": {
+          "action": "pass",
+          "response_headers": {
+            "payment-response": "eyJzIjoxfQ=="
+          }
+        },
+        "no_payment": "pass",
+        "with_payment": "pass",
+        "response_headers": {
+          "payment-response": "eyJzIjoxfQ=="
+        }
+      },
+      {
+        "name": "a 402",
+        "http_status": 200,
+        "body": {
+          "action": "respond",
+          "status": 402,
+          "headers": {
+            "content-type": "application/json",
+            "payment-required": "e30="
+          },
+          "body": "{}"
+        },
+        "no_payment": "respond",
+        "with_payment": "respond"
+      },
+      {
+        "name": "settle after",
+        "http_status": 200,
+        "body": {
+          "action": "pass",
+          "settle_after": {
+            "max_bytes": 10485760
+          }
+        },
+        "no_payment": "settle_after",
+        "with_payment": "settle_after"
+      },
+      {
+        "name": "unknown payment",
+        "http_status": 200,
+        "body": {
+          "action": "unknown_payment",
+          "retry_after": 5
+        },
+        "no_payment": "unknown_payment",
+        "with_payment": "unknown_payment"
+      },
+      {
+        "name": "an unknown action",
+        "http_status": 200,
+        "body": {
+          "action": "teleport"
+        },
+        "no_payment": "pass",
+        "with_payment": "unknown_payment"
+      },
+      {
+        "name": "remember that isn't a number",
+        "http_status": 200,
+        "body": {
+          "action": "pass",
+          "remember": {
+            "seconds": "600"
+          }
+        },
+        "no_payment": "pass",
+        "with_payment": "pass",
+        "remember_seconds": null
+      },
+      {
+        "name": "a list, not an object",
+        "http_status": 200,
+        "body": [
+          "pass"
+        ],
+        "no_payment": "pass",
+        "with_payment": "unknown_payment"
+      },
+      {
+        "name": "an error status",
+        "http_status": 500,
+        "body": {
+          "action": "pass"
+        },
+        "no_payment": "pass",
+        "with_payment": "unknown_payment"
+      },
+      {
+        "name": "a bad signature",
+        "http_status": 401,
+        "body": {
+          "error": "Invalid site signature"
+        },
+        "no_payment": "pass",
+        "with_payment": "unknown_payment"
+      },
+      {
+        "name": "unknown fields are ignored",
+        "http_status": 200,
+        "body": {
+          "action": "pass",
+          "future": {
+            "x": 1
+          },
+          "capture": {
+            "token": "t",
+            "max_bytes": 200000
+          }
+        },
+        "no_payment": "pass",
+        "with_payment": "pass"
+      },
+      {
+        "name": "settle_after that isn't an object",
+        "http_status": 200,
+        "body": {
+          "action": "pass",
+          "settle_after": null
+        },
+        "no_payment": "pass",
+        "with_payment": "unknown_payment"
+      },
+      {
+        "name": "respond without a status",
+        "http_status": 200,
+        "body": {
+          "action": "respond",
+          "headers": {},
+          "body": ""
+        },
+        "no_payment": "pass",
+        "with_payment": "unknown_payment"
+      },
+      {
+        "name": "respond with a 1xx status",
+        "http_status": 200,
+        "body": {
+          "action": "respond",
+          "status": 101,
+          "headers": {},
+          "body": ""
+        },
+        "no_payment": "pass",
+        "with_payment": "unknown_payment"
+      },
+      {
+        "name": "respond with a status out of range",
+        "http_status": 200,
+        "body": {
+          "action": "respond",
+          "status": 600,
+          "headers": {},
+          "body": ""
+        },
+        "no_payment": "pass",
+        "with_payment": "unknown_payment"
+      },
+      {
+        "name": "respond without a body or headers",
+        "http_status": 200,
+        "body": {
+          "action": "respond",
+          "status": 402
+        },
+        "no_payment": "respond",
+        "with_payment": "respond",
+        "respond": {
+          "status": 402,
+          "body": ""
+        }
+      },
+      {
+        "name": "respond with null headers",
+        "http_status": 200,
+        "body": {
+          "action": "respond",
+          "status": 402,
+          "headers": null,
+          "body": "x"
+        },
+        "no_payment": "respond",
+        "with_payment": "respond",
+        "respond": {
+          "status": 402,
+          "body": "x"
+        }
+      },
+      {
+        "name": "respond with a header that isn't a string",
+        "http_status": 200,
+        "body": {
+          "action": "respond",
+          "status": 402,
+          "headers": {
+            "a": 1
+          },
+          "body": ""
+        },
+        "no_payment": "pass",
+        "with_payment": "unknown_payment"
+      },
+      {
+        "name": "settle_after with max_bytes 0",
+        "http_status": 200,
+        "body": {
+          "action": "pass",
+          "settle_after": {
+            "max_bytes": 0
+          }
+        },
+        "no_payment": "pass",
+        "with_payment": "unknown_payment"
+      },
+      {
+        "name": "settle_after with a fraction",
+        "http_status": 200,
+        "body": {
+          "action": "pass",
+          "settle_after": {
+            "max_bytes": 10.5
+          }
+        },
+        "no_payment": "pass",
+        "with_payment": "unknown_payment"
+      },
+      {
+        "name": "settle_after keeps response_headers",
+        "http_status": 200,
+        "body": {
+          "action": "pass",
+          "settle_after": {
+            "max_bytes": 1000
+          },
+          "response_headers": {
+            "x-a": "1"
+          }
+        },
+        "no_payment": "settle_after",
+        "with_payment": "settle_after",
+        "response_headers": {
+          "x-a": "1"
+        }
+      },
+      {
+        "name": "retry_after that isn't an integer",
+        "http_status": 200,
+        "body": {
+          "action": "unknown_payment",
+          "retry_after": 2.5
+        },
+        "no_payment": "unknown_payment",
+        "with_payment": "unknown_payment",
+        "retry_after": 5
+      },
+      {
+        "name": "retry_after too large",
+        "http_status": 200,
+        "body": {
+          "action": "unknown_payment",
+          "retry_after": 100000
+        },
+        "no_payment": "unknown_payment",
+        "with_payment": "unknown_payment",
+        "retry_after": 5
+      },
+      {
+        "name": "retry_after in range",
+        "http_status": 200,
+        "body": {
+          "action": "unknown_payment",
+          "retry_after": 30
+        },
+        "no_payment": "unknown_payment",
+        "with_payment": "unknown_payment",
+        "retry_after": 30
+      },
+      {
+        "name": "remember with a fraction",
+        "http_status": 200,
+        "body": {
+          "action": "pass",
+          "remember": {
+            "seconds": 1.5
+          }
+        },
+        "no_payment": "pass",
+        "with_payment": "pass",
+        "remember_seconds": null
+      },
+      {
+        "name": "a capture with max_bytes 0 is ignored",
+        "http_status": 200,
+        "body": {
+          "action": "pass",
+          "capture": {
+            "token": "t",
+            "max_bytes": 0
+          }
+        },
+        "no_payment": "pass",
+        "with_payment": "pass",
+        "capture": null
+      },
+      {
+        "name": "a capture is kept",
+        "http_status": 200,
+        "body": {
+          "action": "pass",
+          "capture": {
+            "token": "t",
+            "max_bytes": 100
+          }
+        },
+        "no_payment": "pass",
+        "with_payment": "pass",
+        "capture": {
+          "token": "t",
+          "max_bytes": 100
+        }
+      },
+      {
+        "name": "an invalid header is left out",
+        "http_status": 200,
+        "body": {
+          "action": "respond",
+          "status": 402,
+          "headers": {
+            "x-ok": "1",
+            "x-bad": "a\nb",
+            "bad name": "x"
+          },
+          "body": "pay"
+        },
+        "no_payment": "respond",
+        "with_payment": "respond",
+        "respond": {
+          "status": 402,
+          "body": "pay"
+        },
+        "headers": {
+          "x-ok": "1",
+          "cache-control": "no-store"
+        }
+      },
+      {
+        "name": "an invalid response header is left out",
+        "http_status": 200,
+        "body": {
+          "action": "pass",
+          "response_headers": {
+            "x-ok": "1",
+            "x-bad": "a\r\nset-cookie: x"
+          }
+        },
+        "no_payment": "pass",
+        "with_payment": "pass",
+        "response_headers": {
+          "x-ok": "1"
+        }
+      },
+      {
+        "name": "only headers every server accepts",
+        "http_status": 200,
+        "body": {
+          "action": "respond",
+          "status": 402,
+          "headers": {
+            "x-ok": "a b",
+            "x-euro": "pay \u20ac1",
+            "x-ctl": "a\u0001b",
+            "x-del": "a\u007fb",
+            "x-space": " lead",
+            "x-tab": "a\tb",
+            "connection": "close",
+            "proxy-authenticate": "Basic",
+            "trailers": "x",
+            "Content-Length": "2",
+            "transfer-encoding": "chunked",
+            "set-cookie\n": "x"
+          },
+          "body": "pay"
+        },
+        "no_payment": "respond",
+        "with_payment": "respond",
+        "respond": {
+          "status": 402,
+          "body": "pay"
+        },
+        "headers": {
+          "x-ok": "a b",
+          "cache-control": "no-store"
+        }
+      }
+    ]
+  },
+  "settings": {
+    "about": "SPEC.md section 3, reading settings: read is null (everyone passes) or the settings a gate runs on, every default filled in.",
+    "cases": [
+      {
+        "name": "only what's required",
+        "body": {
+          "settings_version": 1,
+          "enabled": true
+        },
+        "read": {
+          "settings_version": 1,
+          "enabled": true,
+          "refresh_seconds": 300,
+          "timeout_ms": 1000,
+          "settle_timeout_ms": 65000,
+          "breaker": {
+            "failures": 5,
+            "open_seconds": 30
+          },
+          "remember_by": [
+            "client_ip",
+            "user-agent",
+            "path"
+          ],
+          "cache_max_entries": 10000,
+          "strip_headers": [],
+          "forward_cookies": [],
+          "skip_paths": {
+            "prefixes": [],
+            "extensions": []
+          },
+          "settle_after": {
+            "max_bytes": 10485760
+          }
+        }
+      },
+      {
+        "name": "switched off",
+        "body": {
+          "settings_version": 1,
+          "enabled": false
+        },
+        "read": {
+          "settings_version": 1,
+          "enabled": false,
+          "refresh_seconds": 300,
+          "timeout_ms": 1000,
+          "settle_timeout_ms": 65000,
+          "breaker": {
+            "failures": 5,
+            "open_seconds": 30
+          },
+          "remember_by": [
+            "client_ip",
+            "user-agent",
+            "path"
+          ],
+          "cache_max_entries": 10000,
+          "strip_headers": [],
+          "forward_cookies": [],
+          "skip_paths": {
+            "prefixes": [],
+            "extensions": []
+          },
+          "settle_after": {
+            "max_bytes": 10485760
+          }
+        }
+      },
+      {
+        "name": "another version",
+        "body": {
+          "settings_version": 2,
+          "enabled": true
+        },
+        "read": null
+      },
+      {
+        "name": "enabled isn't a boolean",
+        "body": {
+          "settings_version": 1,
+          "enabled": "yes"
+        },
+        "read": null
+      },
+      {
+        "name": "not an object",
+        "body": [
+          1
+        ],
+        "read": null
+      },
+      {
+        "name": "zero, negative and fractional numbers take defaults",
+        "body": {
+          "settings_version": 1,
+          "enabled": true,
+          "timeout_ms": 0,
+          "refresh_seconds": -5,
+          "settle_after": {
+            "max_bytes": 1.5
+          },
+          "breaker": {
+            "failures": 0,
+            "open_seconds": 10
+          }
+        },
+        "read": {
+          "settings_version": 1,
+          "enabled": true,
+          "refresh_seconds": 300,
+          "timeout_ms": 1000,
+          "settle_timeout_ms": 65000,
+          "breaker": {
+            "failures": 5,
+            "open_seconds": 10
+          },
+          "remember_by": [
+            "client_ip",
+            "user-agent",
+            "path"
+          ],
+          "cache_max_entries": 10000,
+          "strip_headers": [],
+          "forward_cookies": [],
+          "skip_paths": {
+            "prefixes": [],
+            "extensions": []
+          },
+          "settle_after": {
+            "max_bytes": 10485760
+          }
+        }
+      },
+      {
+        "name": "lists of the wrong type take defaults",
+        "body": {
+          "settings_version": 1,
+          "enabled": true,
+          "strip_headers": "cookie",
+          "forward_cookies": [
+            1
+          ],
+          "skip_paths": {
+            "prefixes": [
+              "/s/"
+            ],
+            "extensions": null
+          }
+        },
+        "read": {
+          "settings_version": 1,
+          "enabled": true,
+          "refresh_seconds": 300,
+          "timeout_ms": 1000,
+          "settle_timeout_ms": 65000,
+          "breaker": {
+            "failures": 5,
+            "open_seconds": 30
+          },
+          "remember_by": [
+            "client_ip",
+            "user-agent",
+            "path"
+          ],
+          "cache_max_entries": 10000,
+          "strip_headers": [],
+          "forward_cookies": [],
+          "skip_paths": {
+            "prefixes": [
+              "/s/"
+            ],
+            "extensions": []
+          },
+          "settle_after": {
+            "max_bytes": 10485760
+          }
+        }
+      },
+      {
+        "name": "given values kept",
+        "body": {
+          "settings_version": 1,
+          "enabled": true,
+          "timeout_ms": 250,
+          "forward_cookies": [
+            "stilebase_pass"
+          ],
+          "remember_by": [
+            "client_ip",
+            "path"
+          ]
+        },
+        "read": {
+          "settings_version": 1,
+          "enabled": true,
+          "refresh_seconds": 300,
+          "timeout_ms": 250,
+          "settle_timeout_ms": 65000,
+          "breaker": {
+            "failures": 5,
+            "open_seconds": 30
+          },
+          "remember_by": [
+            "client_ip",
+            "path"
+          ],
+          "cache_max_entries": 10000,
+          "strip_headers": [],
+          "forward_cookies": [
+            "stilebase_pass"
+          ],
+          "skip_paths": {
+            "prefixes": [],
+            "extensions": []
+          },
+          "settle_after": {
+            "max_bytes": 10485760
+          }
+        }
+      },
+      {
+        "name": "a boolean isn't version 1",
+        "body": {
+          "settings_version": true,
+          "enabled": true
+        },
+        "read": null
+      },
+      {
+        "name": "an empty remember_by takes the default",
+        "body": {
+          "settings_version": 1,
+          "enabled": true,
+          "remember_by": []
+        },
+        "read": {
+          "settings_version": 1,
+          "enabled": true,
+          "refresh_seconds": 300,
+          "timeout_ms": 1000,
+          "settle_timeout_ms": 65000,
+          "breaker": {
+            "failures": 5,
+            "open_seconds": 30
+          },
+          "remember_by": [
+            "client_ip",
+            "user-agent",
+            "path"
+          ],
+          "cache_max_entries": 10000,
+          "strip_headers": [],
+          "forward_cookies": [],
+          "skip_paths": {
+            "prefixes": [],
+            "extensions": []
+          },
+          "settle_after": {
+            "max_bytes": 10485760
+          }
+        }
+      }
+    ]
+  },
+  "answers_sent": {
+    "about": "SPEC.md section 10: what a gate sends. merge: the site's headers, then each overlay replacing same-name headers (case-insensitive); names compared lowercased, order of first appearance kept. body_allowed per status. capture_headers: what a capture copy keeps. gate bodies: the exact JSON.",
+    "merges": [
+      {
+        "site": [
+          [
+            "Content-Type",
+            "text/html"
+          ],
+          [
+            "Cache-Control",
+            "max-age=60"
+          ]
+        ],
+        "overlays": [
+          {
+            "cache-control": "no-store"
+          }
+        ],
+        "sent": [
+          [
+            "content-type",
+            "text/html"
+          ],
+          [
+            "cache-control",
+            "no-store"
+          ]
+        ]
+      },
+      {
+        "site": [
+          [
+            "content-type",
+            "text/html"
+          ],
+          [
+            "payment-response",
+            "old"
+          ]
+        ],
+        "overlays": [
+          {
+            "payment-response": "from-decide",
+            "x-a": "1"
+          },
+          {
+            "Payment-Response": "from-settle"
+          }
+        ],
+        "sent": [
+          [
+            "content-type",
+            "text/html"
+          ],
+          [
+            "payment-response",
+            "from-settle"
+          ],
+          [
+            "x-a",
+            "1"
+          ]
+        ]
+      },
+      {
+        "site": [
+          [
+            "set-cookie",
+            "a=1"
+          ],
+          [
+            "set-cookie",
+            "b=2"
+          ]
+        ],
+        "overlays": [
+          {}
+        ],
+        "sent": [
+          [
+            "set-cookie",
+            "a=1"
+          ],
+          [
+            "set-cookie",
+            "b=2"
+          ]
+        ]
+      }
+    ],
+    "body_allowed": [
+      {
+        "status": 200,
+        "allowed": true
+      },
+      {
+        "status": 204,
+        "allowed": false
+      },
+      {
+        "status": 205,
+        "allowed": false
+      },
+      {
+        "status": 304,
+        "allowed": false
+      },
+      {
+        "status": 402,
+        "allowed": true
+      },
+      {
+        "status": 500,
+        "allowed": true
+      }
+    ],
+    "capture_headers": [
+      {
+        "headers": [
+          [
+            "Content-Type",
+            "text/html"
+          ],
+          [
+            "Set-Cookie",
+            "session=x"
+          ],
+          [
+            "set-cookie2",
+            "y"
+          ],
+          [
+            "X-A",
+            "1"
+          ]
+        ],
+        "kept": [
+          [
+            "content-type",
+            "text/html"
+          ],
+          [
+            "x-a",
+            "1"
+          ]
+        ]
+      }
+    ],
+    "gate_answers": {
+      "unknown_payment": {
+        "status": 503,
+        "retry_after": 5,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "retry-after": "5"
+        },
+        "body": "{\"error\":\"payment_outcome_unknown\"}"
+      },
+      "not_payable": {
+        "status": 502,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"answer_not_payable\"}"
+      }
+    }
+  },
+  "install_keys": {
+    "valid": [
+      {
+        "key": "sbi_6f1c2b3a4d5e4f608a7b9c0d1e2f3a4b_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2b",
+        "key_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
+        "secret": "sbisec_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2b"
+      },
+      {
+        "key": "  sbi_6f1c2b3a4d5e4f608a7b9c0d1e2f3a4b_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2b\n",
+        "key_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
+        "secret": "sbisec_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2b"
+      }
+    ],
+    "invalid": [
+      "sbi_6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2b",
+      "sbi_6f1c2b3a4d5e4f608a7b9c0d1e2f3a4b",
+      "sbi_6f1c2b3a4d5e4f608a7b9c0d1e2f3a4b_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2",
+      "sbi_6F1C2B3A4D5E4F608A7B9C0D1E2F3A4B_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2b",
+      "SBI_6f1c2b3a4d5e4f608a7b9c0d1e2f3a4b_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2b",
+      "sbisec_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2b"
+    ]
+  },
+  "install_hosts": {
+    "from_request": [
+      {
+        "host": "example.com",
+        "reported": "example.com"
+      },
+      {
+        "host": "Example.COM",
+        "reported": "example.com"
+      },
+      {
+        "host": "  shop.example.com  ",
+        "reported": "shop.example.com"
+      },
+      {
+        "host": "example.com.",
+        "reported": "example.com"
+      },
+      {
+        "host": "example.com:443",
+        "reported": "example.com"
+      },
+      {
+        "host": "example.com:80",
+        "reported": "example.com"
+      },
+      {
+        "host": "example.com.:443",
+        "reported": "example.com"
+      },
+      {
+        "host": "example.com:8080",
+        "reported": "example.com:8080"
+      },
+      {
+        "host": "example.com.:8080",
+        "reported": "example.com:8080"
+      },
+      {
+        "host": "localhost:3000",
+        "reported": "localhost:3000"
+      },
+      {
+        "host": "[2001:db8::1]:443",
+        "reported": "[2001:db8::1]"
+      },
+      {
+        "host": "203.0.113.7",
+        "reported": "203.0.113.7"
+      }
+    ],
+    "domain_setting": {
+      "valid": [
+        {
+          "value": "example.com",
+          "reported": "example.com"
+        },
+        {
+          "value": " Shop.Example.com ",
+          "reported": "shop.example.com"
+        }
+      ],
+      "invalid": [
+        "https://example.com",
+        "example.com/",
+        "example.com:443",
+        "exa mple.com",
+        "",
+        "example.com/path"
+      ]
+    },
+    "domains_setting": [
+      {
+        "value": "a.com,b.com",
+        "domains": [
+          "a.com",
+          "b.com"
+        ],
+        "ignored": 0
+      },
+      {
+        "value": " A.com ,  shop.b.com\nc.co.uk ",
+        "domains": [
+          "a.com",
+          "shop.b.com",
+          "c.co.uk"
+        ],
+        "ignored": 0
+      },
+      {
+        "value": [
+          "a.com",
+          "B.com"
+        ],
+        "domains": [
+          "a.com",
+          "b.com"
+        ],
+        "ignored": 0
+      },
+      {
+        "value": "a.com a.com,A.COM",
+        "domains": [
+          "a.com"
+        ],
+        "ignored": 0
+      },
+      {
+        "value": "a.com,https://b.com,c.com:443,,d.com",
+        "domains": [
+          "a.com",
+          "d.com"
+        ],
+        "ignored": 2
+      },
+      {
+        "value": "",
+        "domains": [],
+        "ignored": 0
+      },
+      {
+        "value": ",, ,",
+        "domains": [],
+        "ignored": 0
+      },
+      {
+        "value": "s0.com,s1.com,s2.com,s3.com,s4.com,s5.com,s6.com,s7.com,s8.com,s9.com,s10.com,s11.com,s12.com,s13.com,s14.com,s15.com,s16.com,s17.com,s18.com,s19.com,s20.com,s21.com,s22.com,s23.com,s24.com,s25.com,s26.com,s27.com,s28.com,s29.com,s30.com,s31.com,s32.com,s33.com,s34.com,s35.com,s36.com,s37.com,s38.com,s39.com,s40.com,s41.com,s42.com,s43.com,s44.com,s45.com,s46.com,s47.com,s48.com,s49.com,s50.com,s51.com,s52.com,s53.com,s54.com",
+        "domains": [
+          "s0.com",
+          "s1.com",
+          "s2.com",
+          "s3.com",
+          "s4.com",
+          "s5.com",
+          "s6.com",
+          "s7.com",
+          "s8.com",
+          "s9.com",
+          "s10.com",
+          "s11.com",
+          "s12.com",
+          "s13.com",
+          "s14.com",
+          "s15.com",
+          "s16.com",
+          "s17.com",
+          "s18.com",
+          "s19.com",
+          "s20.com",
+          "s21.com",
+          "s22.com",
+          "s23.com",
+          "s24.com",
+          "s25.com",
+          "s26.com",
+          "s27.com",
+          "s28.com",
+          "s29.com",
+          "s30.com",
+          "s31.com",
+          "s32.com",
+          "s33.com",
+          "s34.com",
+          "s35.com",
+          "s36.com",
+          "s37.com",
+          "s38.com",
+          "s39.com",
+          "s40.com",
+          "s41.com",
+          "s42.com",
+          "s43.com",
+          "s44.com",
+          "s45.com",
+          "s46.com",
+          "s47.com",
+          "s48.com",
+          "s49.com"
+        ],
+        "ignored": 5
+      }
+    ],
+    "listed": {
+      "domains": [
+        "a.com",
+        "www.b.com",
+        "shop.c.com",
+        "d.com",
+        "www.d.com"
+      ],
+      "cases": [
+        {
+          "host": "a.com",
+          "listed": "a.com"
+        },
+        {
+          "host": "A.COM.:443",
+          "listed": "a.com"
+        },
+        {
+          "host": "www.a.com",
+          "listed": "a.com"
+        },
+        {
+          "host": "b.com",
+          "listed": "www.b.com"
+        },
+        {
+          "host": "www.b.com",
+          "listed": "www.b.com"
+        },
+        {
+          "host": "shop.c.com",
+          "listed": "shop.c.com"
+        },
+        {
+          "host": "www.shop.c.com",
+          "listed": "shop.c.com"
+        },
+        {
+          "host": "c.com",
+          "listed": null
+        },
+        {
+          "host": "d.com",
+          "listed": "d.com"
+        },
+        {
+          "host": "www.d.com",
+          "listed": "www.d.com"
+        },
+        {
+          "host": "a.com:8080",
+          "listed": "a.com"
+        },
+        {
+          "host": "www.b.com.:",
+          "listed": "www.b.com"
+        },
+        {
+          "host": "evil-a.com",
+          "listed": null
+        },
+        {
+          "host": "",
+          "listed": null
+        }
+      ]
+    }
+  },
+  "challenges": {
+    "answered": [
+      {
+        "secret": "sbisec_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2b",
+        "host": "example.com",
+        "n": "3f9a1c7e5b2d4f6a8c0e1b3d5f7a9c2e",
+        "s": "b8ae53e8ccb920448500af5b53011f78cce7cd03e781f6170e6b085c53d50ccb",
+        "body": "stilebase-verify=50c3f59b2b89ea1b4767066559dd52f8d469ac4b7401eca9dcba710549a8b85e"
+      },
+      {
+        "secret": "sbisec_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2b",
+        "host": "www.example.com",
+        "n": "n-1_A",
+        "s": "056e586a9ee85e2f17df3ccf5121d2c022cbfeba19204483e984ccb3f0f32276",
+        "body": "stilebase-verify=4a5beeb3655ebd05be886bfd7c312c054f207581cf18affe4b060f8d11a0b28a"
+      },
+      {
+        "secret": "sbisec_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2b",
+        "host": "shop.example.co.uk",
+        "n": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "s": "f05fc4feac1847b57c69dcca97787ab3da844a9d7a2a96096bf7fbab30aac9ce",
+        "body": "stilebase-verify=024c84c5585322993658f13befc94c0f5e26bcbe63aba32f8a807299347bc198"
+      }
+    ],
+    "passed_to_site": [
+      {
+        "host": "example.com",
+        "query": "",
+        "why": "no challenge"
+      },
+      {
+        "host": "example.com",
+        "query": "n=3f9a1c7e5b2d4f6a8c0e1b3d5f7a9c2e&s=0000000000000000000000000000000000000000000000000000000000000000",
+        "why": "a wrong s"
+      },
+      {
+        "host": "www.example.com",
+        "query": "n=3f9a1c7e5b2d4f6a8c0e1b3d5f7a9c2e&s=b8ae53e8ccb920448500af5b53011f78cce7cd03e781f6170e6b085c53d50ccb",
+        "why": "signed for another host"
+      },
+      {
+        "host": "example.com",
+        "query": "n=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&s=f623ee5780864491fc799d2691a751dd121a9e211e41c2e11fa8a8c8495869a4",
+        "why": "n too long"
+      }
+    ]
+  },
+  "enroll_answers": [
+    {
+      "answer": {
+        "status": "ready",
+        "retry_seconds": 3600,
+        "gateway_id": "8f14e45f-ceea-467a-9575-1e2a5e4c8a01",
+        "site_key": "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b",
+        "primary": {
+          "host": "example.com",
+          "gateway_id": "8f14e45f-ceea-467a-9575-1e2a5e4c8a01",
+          "site_key": "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b"
+        }
+      },
+      "site_key": "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b",
+      "ask_again_seconds": 3600
+    },
+    {
+      "answer": {
+        "status": "verifying",
+        "retry_seconds": 30
+      },
+      "site_key": null,
+      "ask_again_seconds": 30
+    },
+    {
+      "answer": {
+        "status": "verifying",
+        "retry_seconds": 5
+      },
+      "site_key": null,
+      "ask_again_seconds": 30
+    },
+    {
+      "answer": {
+        "status": "waiting",
+        "retry_seconds": 600,
+        "reason": "add it?",
+        "primary": {
+          "host": "example.com",
+          "gateway_id": "8f14e45f-ceea-467a-9575-1e2a5e4c8a01",
+          "site_key": "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b"
+        }
+      },
+      "site_key": "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b",
+      "ask_again_seconds": 600
+    },
+    {
+      "answer": {
+        "status": "ignored",
+        "retry_seconds": 3600,
+        "reason": "a port: set STILEBASE_DOMAIN"
+      },
+      "site_key": null,
+      "ask_again_seconds": 3600
+    },
+    {
+      "answer": {
+        "status": "surprise",
+        "retry_seconds": 30
+      },
+      "site_key": null,
+      "ask_again_seconds": 60
+    },
+    {
+      "answer": {
+        "status": "ready",
+        "retry_seconds": 3600,
+        "primary": {
+          "host": "example.com"
+        }
+      },
+      "site_key": null,
+      "ask_again_seconds": 3600
+    },
+    {
+      "answer": [],
+      "site_key": null,
+      "ask_again_seconds": 60
+    },
+    {
+      "answer": { "status": ["ready"], "retry_seconds": 3600 },
+      "site_key": null,
+      "ask_again_seconds": 60
+    },
+    {
+      "answer": { "status": "waiting", "retry_seconds": 1e300 },
+      "site_key": null,
+      "ask_again_seconds": 86400
+    }
+  ],
+  "enroll_sites": [
+    {
+      "why": "each listed domain takes its own entry; an unlisted entry is ignored",
+      "domains": [
+        "a.com",
+        "b.com"
+      ],
+      "answer": {
+        "status": "verifying",
+        "retry_seconds": 30,
+        "sites": [
+          {
+            "host": "a.com",
+            "gateway_id": "8f14e45f-ceea-467a-9575-1e2a5e4c8a01",
+            "site_key": "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b"
+          },
+          {
+            "host": "b.com",
+            "gateway_id": "c9f0f895-fb98-4b91-9f7a-3d0e6b2a4c11",
+            "site_key": "sbk_c9f0f895fb984b919f7a3d0e6b2a4c11_a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+          },
+          {
+            "host": "x.com",
+            "gateway_id": "45c48cce-2e2d-4fbd-8a1e-6b3c9d0f2e77",
+            "site_key": "sbk_45c48cce2e2d4fbd8a1e6b3c9d0f2e77_0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+          }
+        ]
+      },
+      "sites": {
+        "a.com": "8f14e45f-ceea-467a-9575-1e2a5e4c8a01",
+        "b.com": "c9f0f895-fb98-4b91-9f7a-3d0e6b2a4c11"
+      }
+    },
+    {
+      "why": "only the listed domain's own entry, never its twin's",
+      "domains": [
+        "a.com",
+        "www.b.com"
+      ],
+      "answer": {
+        "status": "verifying",
+        "retry_seconds": 30,
+        "sites": [
+          {
+            "host": "www.a.com",
+            "gateway_id": "45c48cce-2e2d-4fbd-8a1e-6b3c9d0f2e77",
+            "site_key": "sbk_45c48cce2e2d4fbd8a1e6b3c9d0f2e77_0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+          },
+          {
+            "host": "a.com",
+            "gateway_id": "8f14e45f-ceea-467a-9575-1e2a5e4c8a01",
+            "site_key": "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b"
+          },
+          {
+            "host": "b.com",
+            "gateway_id": "c9f0f895-fb98-4b91-9f7a-3d0e6b2a4c11",
+            "site_key": "sbk_c9f0f895fb984b919f7a3d0e6b2a4c11_a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+          }
+        ]
+      },
+      "sites": {
+        "a.com": "8f14e45f-ceea-467a-9575-1e2a5e4c8a01"
+      }
+    },
+    {
+      "why": "unreadable entries are skipped, never a site",
+      "domains": [
+        "a.com",
+        "b.com",
+        "c.com"
+      ],
+      "answer": {
+        "status": "ready",
+        "retry_seconds": 3600,
+        "gateway_id": "8f14e45f-ceea-467a-9575-1e2a5e4c8a01",
+        "site_key": "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b",
+        "sites": [
+          {
+            "host": "a.com",
+            "gateway_id": "c9f0f895-fb98-4b91-9f7a-3d0e6b2a4c11",
+            "site_key": "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b"
+          },
+          {
+            "host": "b.com",
+            "gateway_id": "c9f0f895-fb98-4b91-9f7a-3d0e6b2a4c11"
+          },
+          "c.com",
+          {
+            "host": "c.com",
+            "gateway_id": "45c48cce-2e2d-4fbd-8a1e-6b3c9d0f2e77",
+            "site_key": "sbk_nope"
+          }
+        ]
+      },
+      "sites": {}
+    },
+    {
+      "why": "sites that isn't a list names nothing",
+      "domains": [
+        "a.com"
+      ],
+      "answer": {
+        "status": "verifying",
+        "retry_seconds": 30,
+        "sites": {
+          "a.com": "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b"
+        }
+      },
+      "sites": {}
+    },
+    {
+      "why": "an unreadable answer names nothing, whatever its sites",
+      "domains": [
+        "a.com"
+      ],
+      "answer": {
+        "status": "bogus",
+        "sites": [
+          {
+            "host": "a.com",
+            "gateway_id": "8f14e45f-ceea-467a-9575-1e2a5e4c8a01",
+            "site_key": "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b"
+          }
+        ]
+      },
+      "sites": {}
+    }
+  ],
+  "proxy_answers": {
+    "about": "Only for a gate that is a proxy in front of a whole site (SPEC.md section 12): its own answers where an in-app gate's differ (answers_sent). An in-app gate (the SDKs) doesn't check these. `answer` names one of the answers here, `unknown_payment` (answers_sent.gate_answers), `site` (the site's own answer, its status given) or `respond` (Stilebase's, its status given). `never_own`: statuses the gate never answers of its own (a site's own 500 passes unchanged; its 502 and 504 go out as 503).",
+    "unreachable": {
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+        "stilebase-gate": "unreachable"
+      },
+      "body": "{\"error\":\"site_unreachable\"}"
+    },
+    "gate_failed": {
+      "status": 503,
+      "headers": {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+        "retry-after": "5"
+      },
+      "body": "{\"error\":\"gate_failed\"}"
+    },
+    "not_payable": {
+      "status": 503,
+      "headers": {
+        "content-type": "application/json",
+        "cache-control": "no-store"
+      },
+      "body": "{\"error\":\"answer_not_payable\"}"
+    },
+    "never_own": [
+      500,
+      504
+    ],
+    "statuses": [
+      {
+        "when": "the site can't be connected to, after pass",
+        "payment": false,
+        "answer": "unreachable",
+        "status": 502,
+        "retry_after": null
+      },
+      {
+        "when": "the gate fails between pass and sending the request on",
+        "payment": false,
+        "answer": "unreachable",
+        "status": 502,
+        "retry_after": null
+      },
+      {
+        "when": "the site can't be connected to",
+        "payment": true,
+        "answer": "unknown_payment",
+        "status": 503,
+        "retry_after": 5
+      },
+      {
+        "when": "the gate fails reading the request, before pass",
+        "payment": false,
+        "answer": "gate_failed",
+        "status": 503,
+        "retry_after": 5
+      },
+      {
+        "when": "the gate fails reading the request, before pass",
+        "payment": true,
+        "answer": "unknown_payment",
+        "status": 503,
+        "retry_after": 5
+      },
+      {
+        "when": "the site took the request, then reset it or passed the gate's upstream timeout",
+        "payment": false,
+        "answer": "gate_failed",
+        "status": 503,
+        "retry_after": 5
+      },
+      {
+        "when": "the site took the request, then reset it or passed the gate's upstream timeout",
+        "payment": true,
+        "answer": "unknown_payment",
+        "status": 503,
+        "retry_after": 5
+      },
+      {
+        "when": "the paid request's time limit passed",
+        "payment": true,
+        "answer": "unknown_payment",
+        "status": 503,
+        "retry_after": 5
+      },
+      {
+        "when": "the gate's limit on bytes held is reached",
+        "payment": true,
+        "answer": "unknown_payment",
+        "status": 503,
+        "retry_after": 5
+      },
+      {
+        "when": "a paid answer larger than settle_after.max_bytes",
+        "payment": true,
+        "answer": "not_payable",
+        "status": 503,
+        "retry_after": null
+      },
+      {
+        "when": "a paid protocol switch (101)",
+        "payment": true,
+        "answer": "not_payable",
+        "status": 503,
+        "retry_after": null
+      },
+      {
+        "when": "the site answers 502",
+        "payment": false,
+        "answer": "site",
+        "status": 503,
+        "retry_after": null,
+        "site_status": 502,
+        "headers": {
+          "x-stilebase-upstream-status": "502"
+        }
+      },
+      {
+        "when": "the site answers 504",
+        "payment": false,
+        "answer": "site",
+        "status": 503,
+        "retry_after": null,
+        "site_status": 504,
+        "headers": {
+          "x-stilebase-upstream-status": "504"
+        }
+      },
+      {
+        "when": "Stilebase's respond with 502 or 504",
+        "payment": false,
+        "answer": "respond",
+        "status": 503,
+        "retry_after": null,
+        "respond_status": 502,
+        "headers": {
+          "x-stilebase-upstream-status": "502"
+        }
+      },
+      {
+        "when": "the site answers 500",
+        "payment": false,
+        "answer": "site",
+        "status": 500,
+        "retry_after": null,
+        "site_status": 500
+      },
+      {
+        "when": "the site answers 503",
+        "payment": false,
+        "answer": "site",
+        "status": 503,
+        "retry_after": null,
+        "site_status": 503
+      }
+    ]
+  }
+}
