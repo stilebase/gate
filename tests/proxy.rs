@@ -1,0 +1,812 @@
+//! The proxy end to end: a fake Stilebase and a fake site, the gate between them, requests from a visitor.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{HeaderMap, Request, Response};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::client::legacy::{connect::HttpConnector, Client};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
+
+use stilebase_gate::config::Config;
+use stilebase_gate::proxy;
+
+const KEY: &str = "sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b";
+const GATEWAY: &str = "8f14e45f-ceea-467a-9575-1e2a5e4c8a01";
+const PAYMENT: &str = "eyJ4NDAyVmVyc2lvbiI6Mn0=";
+const GPTBOT: &str = "Mozilla/5.0; compatible; GPTBot/1.2";
+
+#[derive(Clone, Debug)]
+struct Call {
+    path: String,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl Call {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+}
+
+/// What a fake server answers: status, headers, body.
+type Answer = (u16, Vec<(&'static str, String)>, Vec<u8>);
+type Handler = Arc<dyn Fn(&Call) -> Answer + Send + Sync>;
+
+#[derive(Clone)]
+struct Fake {
+    addr: SocketAddr,
+    calls: Arc<Mutex<Vec<Call>>>,
+    handler: Arc<Mutex<Handler>>,
+}
+
+impl Fake {
+    async fn start(handler: impl Fn(&Call) -> Answer + Send + Sync + 'static) -> Fake {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake = Fake {
+            addr: listener.local_addr().unwrap(),
+            calls: Arc::default(),
+            handler: Arc::new(Mutex::new(Arc::new(handler))),
+        };
+        let serving = fake.clone();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let fake = serving.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let fake = fake.clone();
+                        async move {
+                            let path = request.uri().path_and_query().unwrap().as_str().to_string();
+                            let headers = request.headers().clone();
+                            let body = request.into_body().collect().await.unwrap().to_bytes();
+                            let call = Call {
+                                path,
+                                headers,
+                                body,
+                            };
+                            fake.calls.lock().unwrap().push(call.clone());
+                            let handler = fake.handler.lock().unwrap().clone();
+                            let (status, headers, body) = handler(&call);
+                            let mut response = Response::builder().status(status);
+                            for (name, value) in headers {
+                                response = response.header(name, value);
+                            }
+                            Ok::<_, Infallible>(
+                                response.body(Full::new(Bytes::from(body))).unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        fake
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn calls(&self, path: &str) -> Vec<Call> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.path.contains(path))
+            .cloned()
+            .collect()
+    }
+
+    fn answer(&self, handler: impl Fn(&Call) -> Answer + Send + Sync + 'static) {
+        *self.handler.lock().unwrap() = Arc::new(handler);
+    }
+}
+
+fn settings() -> Value {
+    serde_json::from_str(include_str!("../spec/conformance/settings.example.json")).unwrap()
+}
+
+fn json_answer(value: Value) -> Answer {
+    (
+        200,
+        vec![("content-type", "application/json".into())],
+        value.to_string().into_bytes(),
+    )
+}
+
+/// Stilebase: the example settings, and `decide` / `settle` as given.
+async fn stilebase(decide: Value, settle: Value) -> Fake {
+    Fake::start(move |call| {
+        if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else if call.path.ends_with("/decide") {
+            json_answer(decide.clone())
+        } else {
+            json_answer(settle.clone())
+        }
+    })
+    .await
+}
+
+/// The site: its page, a big page, and a 502.
+async fn site() -> Fake {
+    Fake::start(|call| match call.path.as_str() {
+        "/big" => (200, vec![], vec![b'x'; 5000]),
+        "/broken" => (502, vec![("x-site", "yes".into())], b"bad gateway".to_vec()),
+        _ => (
+            200,
+            vec![
+                ("cache-control", "public, max-age=600".into()),
+                ("x-site", "yes".into()),
+            ],
+            b"the page".to_vec(),
+        ),
+    })
+    .await
+}
+
+async fn closed_port() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    format!("http://{addr}")
+}
+
+/// The gate in front of `upstream`, asking `api`; its address.
+async fn gate(key: &str, api: &str, upstream: &str) -> SocketAddr {
+    gate_with(key, api, upstream, &[], std::future::pending()).await
+}
+
+/// The gate with more settings, stopping when `shutdown` resolves.
+async fn gate_with(
+    key: &str,
+    api: &str,
+    upstream: &str,
+    more: &[(&'static str, &str)],
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> SocketAddr {
+    let mut env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_KEY", key.to_string()),
+        ("STILEBASE_API_URL", api.to_string()),
+        ("STILEBASE_UPSTREAM", upstream.to_string()),
+        ("STILEBASE_UPSTREAM_TIMEOUT_MS", "2000".to_string()),
+    ]);
+    for (name, value) in more {
+        env.insert(name, value.to_string());
+    }
+    let config = Config::from(|name| env.get(name).cloned()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(proxy::serve(listener, config, shutdown));
+    addr
+}
+
+struct Got {
+    status: u16,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+async fn get(gate: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Got {
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let mut request = Request::builder()
+        .uri(format!("http://{gate}{path}"))
+        .header("host", "shop.example.com");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = client
+        .request(request.body(Full::new(Bytes::new())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    Got {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn header<'a>(got: &'a Got, name: &str) -> Option<&'a str> {
+    got.headers.get(name).map(|v| v.to_str().unwrap())
+}
+
+#[tokio::test]
+async fn without_a_key_everyone_passes_and_payments_never_reach_the_site() {
+    let site = site().await;
+    let gate = gate("", &closed_port().await, &site.url()).await;
+    let got = get(
+        gate,
+        "/listings/2?x=1",
+        &[
+            ("payment-signature", PAYMENT),
+            ("x-forwarded-for", "198.51.100.9"),
+        ],
+    )
+    .await;
+    assert_eq!((got.status, &got.body[..]), (200, &b"the page"[..]));
+    let sent = &site.calls("/listings/2?x=1")[0];
+    assert!(sent.headers.get("payment-signature").is_none());
+    assert_eq!(sent.headers["x-forwarded-for"], "198.51.100.9, 127.0.0.1");
+    assert_eq!(
+        sent.headers["x-forwarded-proto"], "https",
+        "the scheme Stilebase is told"
+    );
+    get(gate, "/proto", &[("x-forwarded-proto", "ftp")]).await;
+    assert_eq!(
+        site.calls("/proto")[0].headers["x-forwarded-proto"],
+        "https",
+        "a visitor's own never reaches the site"
+    );
+    assert_eq!(sent.headers["host"], "shop.example.com");
+}
+
+#[tokio::test]
+async fn stilebase_answers_the_402_and_the_site_is_never_asked() {
+    let site = site().await;
+    let api = stilebase(json!({"action": "respond", "status": 402, "headers": {"payment-required": "x"}, "body": "{}"}), json!({}))
+        .await;
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    let got = get(
+        gate,
+        "/listings/2",
+        &[("user-agent", GPTBOT), ("cookie", "s=1; stilebase_pass=p")],
+    )
+    .await;
+    assert_eq!(got.status, 402);
+    assert_eq!(header(&got, "cache-control"), Some("no-store"));
+    assert_eq!(header(&got, "payment-required"), Some("x"));
+    assert!(site.calls("/listings").is_empty());
+
+    let settings = &api.calls("/settings")[0];
+    assert_eq!(settings.path, format!("/v1/gate/sites/{GATEWAY}/settings"));
+    assert!(settings.headers["stilebase-client"]
+        .to_str()
+        .unwrap()
+        .starts_with("stilebase-gate/"));
+    let decide = &api.calls("/decide")[0];
+    assert!(decide.headers["stilebase-signature"]
+        .to_str()
+        .unwrap()
+        .starts_with("v2="));
+    let body = decide.json();
+    assert_eq!(
+        body["request"],
+        json!({"method": "GET", "scheme": "https", "path": "/listings/2"})
+    );
+    assert_eq!(body["client_ip"], "127.0.0.1");
+    assert_eq!(body["cookies"], json!({"stilebase_pass": "p"}));
+    assert_eq!(body["credentials"], true);
+}
+
+#[tokio::test]
+async fn a_paid_answer_is_held_settled_and_never_cached() {
+    let site = site().await;
+    let decide = json!({"action": "pass", "settle_after": {"max_bytes": 1000}, "response_headers": {"x-a": "1"}});
+    let api = stilebase(
+        decide,
+        json!({"action": "pass", "response_headers": {"payment-response": "receipt"}}),
+    )
+    .await;
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    let got = get(
+        gate,
+        "/listings/2",
+        &[("user-agent", GPTBOT), ("payment-signature", PAYMENT)],
+    )
+    .await;
+    assert_eq!((got.status, &got.body[..]), (200, &b"the page"[..]));
+    assert_eq!(header(&got, "payment-response"), Some("receipt"));
+    assert_eq!(header(&got, "x-a"), Some("1"));
+    assert_eq!(header(&got, "cache-control"), Some("private, no-store"));
+    assert_eq!(header(&got, "content-length"), Some("8"));
+    assert!(site.calls("/listings/2")[0]
+        .headers
+        .get("payment-signature")
+        .is_none());
+
+    let settle = api.calls("/settle")[0].json();
+    let sha = hex::encode(Sha256::digest(b"the page"));
+    assert_eq!(
+        settle["delivery"],
+        json!({"status": 200, "size": 8, "sha256": sha})
+    );
+    assert_eq!(
+        settle["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|h| h[0] == "payment-signature")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_paid_answer_too_large_to_hold_is_503_and_never_settled() {
+    let site = site().await;
+    let api = stilebase(
+        json!({"action": "pass", "settle_after": {"max_bytes": 1000}}),
+        json!({"action": "pass"}),
+    )
+    .await;
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    let got = get(gate, "/big", &[("payment-signature", PAYMENT)]).await;
+    assert_eq!(got.status, 503);
+    assert_eq!(&got.body[..], br#"{"error":"answer_not_payable"}"#);
+    assert!(got.headers.get("retry-after").is_none());
+    assert!(api.calls("/settle").is_empty());
+}
+
+#[tokio::test]
+async fn a_settle_without_an_answer_is_503_never_the_page() {
+    let site = site().await;
+    let api = stilebase(
+        json!({"action": "pass", "settle_after": {"max_bytes": 1000}}),
+        json!({}),
+    )
+    .await;
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    api.answer(|call| {
+        if call.path.ends_with("/settle") {
+            (500, vec![], vec![])
+        } else if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else {
+            json_answer(json!({"action": "pass", "settle_after": {"max_bytes": 1000}}))
+        }
+    });
+    let got = get(gate, "/listings/2", &[("payment-signature", PAYMENT)]).await;
+    assert_eq!((got.status, header(&got, "retry-after")), (503, Some("5")));
+    assert_eq!(&got.body[..], br#"{"error":"payment_outcome_unknown"}"#);
+}
+
+#[tokio::test]
+async fn when_stilebase_fails_people_pass_and_a_payment_gets_503() {
+    let site = site().await;
+    let api = stilebase(json!({}), json!({})).await;
+    api.answer(|call| {
+        if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else {
+            (500, vec![], vec![])
+        }
+    });
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    assert_eq!(get(gate, "/listings/2", &[]).await.status, 200);
+    let paid = get(gate, "/listings/3", &[("payment-signature", PAYMENT)]).await;
+    assert_eq!(
+        (paid.status, header(&paid, "retry-after")),
+        (503, Some("5"))
+    );
+    assert!(site.calls("/listings/3").is_empty());
+}
+
+#[tokio::test]
+async fn a_site_that_cant_be_reached_is_502_to_go_around_and_503_for_a_payment() {
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let gate = gate(KEY, &api.url(), &closed_port().await).await;
+    let got = get(gate, "/listings/2", &[]).await;
+    assert_eq!(
+        (got.status, header(&got, "stilebase-gate")),
+        (502, Some("unreachable"))
+    );
+    let paid = get(gate, "/listings/2", &[("payment-signature", PAYMENT)]).await;
+    assert_eq!(
+        (paid.status, header(&paid, "retry-after")),
+        (503, Some("5"))
+    );
+}
+
+#[tokio::test]
+async fn the_sites_own_502_goes_out_as_503() {
+    let site = site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    let got = get(gate, "/broken", &[]).await;
+    assert_eq!(got.status, 503);
+    assert_eq!(header(&got, "x-stilebase-upstream-status"), Some("502"));
+    assert_eq!(&got.body[..], b"bad gateway");
+}
+
+#[tokio::test]
+async fn remembered_passes_and_skipped_paths_ask_nothing() {
+    let site = site().await;
+    let api = stilebase(
+        json!({"action": "pass", "remember": {"seconds": 60}}),
+        json!({}),
+    )
+    .await;
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    for _ in 0..3 {
+        assert_eq!(
+            get(
+                gate,
+                "/listings/2",
+                &[("user-agent", "Mozilla/5.0 Chrome/131")]
+            )
+            .await
+            .status,
+            200
+        );
+    }
+    assert_eq!(api.calls("/decide").len(), 1);
+    assert_eq!(get(gate, "/static/site.css", &[]).await.status, 200);
+    assert_eq!(api.calls("/decide").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_site_that_took_the_request_is_503_never_sent_around() {
+    let site = Fake::start(|_| {
+        std::thread::sleep(Duration::from_millis(2500));
+        (200, vec![], b"late".to_vec())
+    })
+    .await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    let got = get(gate, "/slow", &[]).await;
+    assert_eq!(
+        (got.status, &got.body[..]),
+        (503, &br#"{"error":"gate_failed"}"#[..])
+    );
+}
+
+#[tokio::test]
+async fn stilebases_own_502_goes_out_as_503() {
+    let site = site().await;
+    let api = stilebase(
+        json!({"action": "respond", "status": 502, "body": "no"}),
+        json!({}),
+    )
+    .await;
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    let got = get(gate, "/listings/2", &[]).await;
+    assert_eq!(got.status, 503);
+    assert_eq!(header(&got, "x-stilebase-upstream-status"), Some("502"));
+    assert!(site.calls("/listings").is_empty());
+}
+
+#[tokio::test]
+async fn a_pass_with_headers_to_add_is_never_remembered() {
+    let site = site().await;
+    let decide = json!({"action": "pass", "remember": {"seconds": 60}, "response_headers": {"x-robots-tag": "noai"}});
+    let api = stilebase(decide, json!({})).await;
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    for _ in 0..2 {
+        let got = get(gate, "/listings/2", &[]).await;
+        assert_eq!(header(&got, "x-robots-tag"), Some("noai"));
+    }
+    assert_eq!(api.calls("/decide").len(), 2);
+}
+
+#[tokio::test]
+async fn the_ip_header_is_read_only_from_a_trusted_proxy() {
+    let site = site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let trusting = gate_with(
+        KEY,
+        &api.url(),
+        &site.url(),
+        &[("STILEBASE_TRUSTED_PROXIES", "127.0.0.1")],
+        std::future::pending(),
+    )
+    .await;
+    get(
+        trusting,
+        "/a",
+        &[("x-forwarded-for", "203.0.113.7, 127.0.0.1")],
+    )
+    .await;
+    assert_eq!(api.calls("/decide")[0].json()["client_ip"], "203.0.113.7");
+    let other = gate_with(
+        KEY,
+        &api.url(),
+        &site.url(),
+        &[("STILEBASE_TRUSTED_PROXIES", "10.0.0.0/8")],
+        std::future::pending(),
+    )
+    .await;
+    get(other, "/b", &[("x-forwarded-for", "203.0.113.7")]).await;
+    assert_eq!(
+        api.calls("/decide")[1].json()["client_ip"],
+        "127.0.0.1",
+        "a visitor's header from any other peer is ignored"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paid_request_past_its_time_limit_is_503() {
+    let site = site().await;
+    let api = Fake::start(|call| {
+        if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else if call.path.ends_with("/decide") {
+            std::thread::sleep(Duration::from_millis(1500));
+            json_answer(json!({"action": "pass", "settle_after": {"max_bytes": 1000}}))
+        } else {
+            json_answer(json!({"action": "pass"}))
+        }
+    })
+    .await;
+    let gate = gate_with(
+        KEY,
+        &api.url(),
+        &site.url(),
+        &[("STILEBASE_PAID_BUDGET_MS", "800")],
+        std::future::pending(),
+    )
+    .await;
+    let got = get(gate, "/listings/2", &[("payment-signature", PAYMENT)]).await;
+    assert_eq!((got.status, header(&got, "retry-after")), (503, Some("5")));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(site.calls("/listings").is_empty(), "its handling stopped");
+    assert!(
+        api.calls("/settle").is_empty(),
+        "never settled after the 503"
+    );
+}
+
+#[tokio::test]
+async fn the_hold_budget_counts_the_bytes_held() {
+    let site = site().await;
+    let api = stilebase(
+        json!({"action": "pass", "settle_after": {"max_bytes": 5000}}),
+        json!({"action": "pass"}),
+    )
+    .await;
+    let roomy = gate_with(
+        KEY,
+        &api.url(),
+        &site.url(),
+        &[("STILEBASE_HOLD_BUDGET_BYTES", "2048")],
+        std::future::pending(),
+    )
+    .await;
+    let got = get(roomy, "/listings/2", &[("payment-signature", PAYMENT)]).await;
+    assert_eq!(
+        got.status, 200,
+        "a small page fits though max_bytes doesn't"
+    );
+    let tight = gate_with(
+        KEY,
+        &api.url(),
+        &site.url(),
+        &[("STILEBASE_HOLD_BUDGET_BYTES", "4")],
+        std::future::pending(),
+    )
+    .await;
+    let got = get(tight, "/listings/3", &[("payment-signature", PAYMENT)]).await;
+    assert_eq!((got.status, header(&got, "retry-after")), (503, Some("5")));
+    assert_eq!(
+        api.calls("/settle").len(),
+        1,
+        "only the page that fit was settled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_upload_doesnt_count_against_the_upstream_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let site = site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let gate = gate_with(
+        KEY,
+        &api.url(),
+        &site.url(),
+        &[("STILEBASE_UPSTREAM_TIMEOUT_MS", "500")],
+        std::future::pending(),
+    )
+    .await;
+    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
+    stream
+        .write_all(b"POST /upload HTTP/1.1\r\nhost: shop.example.com\r\ncontent-length: 10\r\nconnection: close\r\n\r\nhello")
+        .await
+        .unwrap();
+    // an upload that keeps moving, longer in all than the timeout
+    for piece in [b"w", b"o", b"r", b"l", b"d"] {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stream.write_all(piece).await.unwrap();
+    }
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(&site.calls("/upload")[0].body[..], b"helloworld");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_shutdown_requests_under_way_finish() {
+    let site = Fake::start(|_| {
+        std::thread::sleep(Duration::from_millis(600));
+        (200, vec![], b"done".to_vec())
+    })
+    .await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let gate = gate_with("", &closed_port().await, &site.url(), &[], async move {
+        let _ = stopped.await;
+    })
+    .await;
+    let asking = tokio::spawn(async move { get(gate, "/slow", &[]).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop.send(()).unwrap();
+    let got = asking.await.unwrap();
+    assert_eq!((got.status, &got.body[..]), (200, &b"done"[..]));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        tokio::net::TcpStream::connect(gate).await.is_err(),
+        "no new connections"
+    );
+}
+
+#[tokio::test]
+async fn a_site_that_never_finishes_connecting_is_unreachable() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut kept = vec![];
+        loop {
+            kept.push(silent.accept().await.unwrap()); // takes the connection, never answers the TLS handshake
+        }
+    });
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let gate = gate_with(
+        KEY,
+        &api.url(),
+        &format!("https://{addr}"),
+        &[("STILEBASE_UPSTREAM_CONNECT_TIMEOUT_MS", "300")],
+        std::future::pending(),
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let got = get(gate, "/listings/2", &[]).await;
+    assert_eq!(
+        (got.status, header(&got, "stilebase-gate")),
+        (502, Some("unreachable"))
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_stalls_times_out_as_503() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let site = site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let gate = gate_with(
+        KEY,
+        &api.url(),
+        &site.url(),
+        &[("STILEBASE_UPSTREAM_TIMEOUT_MS", "400")],
+        std::future::pending(),
+    )
+    .await;
+    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
+    stream
+        .write_all(
+            b"POST /upload HTTP/1.1\r\nhost: shop.example.com\r\ncontent-length: 10\r\n\r\nhello",
+        )
+        .await
+        .unwrap();
+    let mut answer = vec![0; 1024];
+    let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    let answer = String::from_utf8_lossy(&answer[..read]);
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+}
+
+#[tokio::test]
+async fn x_forwarded_proto_is_kept_from_a_trusted_proxy() {
+    let site = site().await;
+    let gate = gate_with(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[("STILEBASE_TRUSTED_PROXIES", "127.0.0.1")],
+        std::future::pending(),
+    )
+    .await;
+    get(gate, "/proto", &[("x-forwarded-proto", "https")]).await;
+    assert_eq!(
+        site.calls("/proto")[0].headers["x-forwarded-proto"],
+        "https"
+    );
+}
+
+/// Sends raw bytes to the gate and reads its answer (the connection closed by `connection: close`).
+async fn raw(gate: SocketAddr, request: &[u8]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[tokio::test]
+async fn payment_headers_spelled_with_underscores_and_proxy_credentials_never_reach_the_site() {
+    let site = site().await;
+    let gate = gate("", &closed_port().await, &site.url()).await;
+    let answer = raw(
+        gate,
+        b"GET /u HTTP/1.1\r\nhost: a\r\nX_Payment: p\r\nPayment_Signature: p\r\nProxy-Authorization: Basic x\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let sent = &site.calls("/u")[0].headers;
+    assert!(sent.get("x_payment").is_none() && sent.get("payment_signature").is_none());
+    assert!(sent.get("proxy-authorization").is_none());
+}
+
+#[tokio::test]
+async fn an_x_forwarded_for_with_bytes_outside_ascii_still_reaches_the_site() {
+    let site = site().await;
+    let gate = gate("", &closed_port().await, &site.url()).await;
+    let answer = raw(gate, b"GET /x HTTP/1.1\r\nhost: a\r\nX-Forwarded-For: 203.0.113.9, \xff\r\nconnection: close\r\n\r\n").await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(
+        site.calls("/x")[0].headers["x-forwarded-for"].as_bytes(),
+        b"203.0.113.9, \xff, 127.0.0.1"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paid_request_whose_agent_leaves_is_never_settled() {
+    use tokio::io::AsyncWriteExt;
+    let site = Fake::start(|_| {
+        std::thread::sleep(Duration::from_millis(800));
+        (200, vec![], b"late page".to_vec())
+    })
+    .await;
+    let api = stilebase(
+        json!({"action": "pass", "settle_after": {"max_bytes": 1000}}),
+        json!({"action": "pass"}),
+    )
+    .await;
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
+    stream
+        .write_all(
+            format!("GET /p HTTP/1.1\r\nhost: a\r\npayment-signature: {PAYMENT}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        api.calls("/settle").is_empty(),
+        "nobody got the page: nothing settled"
+    );
+}
+
+#[tokio::test]
+async fn a_named_ip_header_from_a_visitor_is_replaced_by_the_connections_address() {
+    let site = site().await;
+    let gate = gate_with(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[("STILEBASE_IP_HEADER", "x-real-ip")],
+        std::future::pending(),
+    )
+    .await;
+    get(gate, "/r", &[("x-real-ip", "1.2.3.4")]).await;
+    assert_eq!(site.calls("/r")[0].headers["x-real-ip"], "127.0.0.1");
+}
