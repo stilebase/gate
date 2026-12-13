@@ -149,7 +149,8 @@ async fn pipe(
             Ok(n) => n,
         };
         moved.touch();
-        if to.write_all(&buf[..n]).await.is_err() {
+        // flushed each time: a TLS side keeps bytes it couldn't send yet until it's flushed
+        if to.write_all(&buf[..n]).await.is_err() || to.flush().await.is_err() {
             break;
         }
         moved.touch();
@@ -866,6 +867,7 @@ impl Proxy {
         phase.store(PASSED, Ordering::SeqCst);
         self.fail_at(Fault::AfterPass);
         let visitor_side = switching.as_ref().map(|_| hyper::upgrade::on(&mut request));
+        let key = request.headers().get("sec-websocket-key").cloned();
         let progress = Progress::now();
         let Some(sent) = self.upstream_request(
             request,
@@ -908,6 +910,14 @@ impl Proxy {
         let mut answer = answer;
         if answer.status() == StatusCode::SWITCHING_PROTOCOLS {
             return match (visitor_side, hold) {
+                // only a switch the site really made to WebSocket is joined: a 101 it merely relayed would leave a
+                // tunnel to the site whose requests the gate never decides
+                (Some(_), None) if !accepted_websocket(answer.headers(), key.as_ref()) => {
+                    self.gate.report(
+                        "the site answered 101 without switching to WebSocket: answered 503",
+                    );
+                    failed(paying)
+                }
                 (Some(visitor_side), None) => {
                     self.switch(visitor_side, &mut answer, &response_headers)
                 }
@@ -1187,5 +1197,75 @@ fn switch_asked(headers: &HeaderMap) -> Option<HeaderValue> {
             Some(HeaderValue::from_static("websocket"))
         }
         _ => None,
+    }
+}
+
+/// Whether the site's `101` is the WebSocket switch the visitor asked for (RFC 6455 section 4.2.2): `Upgrade:
+/// websocket` and the `Sec-WebSocket-Accept` that answers the visitor's `Sec-WebSocket-Key`.
+fn accepted_websocket(headers: &HeaderMap, key: Option<&HeaderValue>) -> bool {
+    const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let upgraded = headers
+        .get(header::UPGRADE)
+        .is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"websocket"));
+    let Some(key) = key else {
+        return false;
+    };
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(key.as_bytes().trim_ascii());
+    ctx.update(GUID);
+    let expected = base64_encode(ctx.finish().as_ref());
+    let answered = headers
+        .get("sec-websocket-accept")
+        .is_some_and(|v| v.as_bytes().trim_ascii() == expected.as_bytes());
+    upgraded && answered
+}
+
+/// Standard base64, with padding.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_websocket_switch_is_checked_as_rfc_6455_says() {
+        // RFC 6455 section 1.3's example
+        let key = HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ==");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert(
+            "sec-websocket-accept",
+            HeaderValue::from_static("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        );
+        assert!(accepted_websocket(&headers, Some(&key)));
+        assert!(!accepted_websocket(&headers, None));
+        assert!(!accepted_websocket(
+            &headers,
+            Some(&HeaderValue::from_static("another"))
+        ));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("h2c"));
+        assert!(!accepted_websocket(&headers, Some(&key)));
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
     }
 }

@@ -2335,9 +2335,26 @@ async fn echo_site() -> (String, Arc<Mutex<String>>) {
                     }
                     got.extend_from_slice(&buf[..n]);
                 }
-                *seen.lock().unwrap() = String::from_utf8_lossy(&got).to_lowercase();
+                let head = String::from_utf8_lossy(&got).to_string();
+                *seen.lock().unwrap() = head.to_lowercase();
+                // the accept for the visitor's key; on /relayed, a 101 that isn't the switch asked for
+                let key = head
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(n, _)| n.eq_ignore_ascii_case("sec-websocket-key"))
+                            .map(|(_, v)| v)
+                    })
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let accept = if head.contains("/relayed") {
+                    "not-the-accept".to_string()
+                } else {
+                    websocket_accept(&key)
+                };
                 stream
-                    .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Site: yes\r\n\r\n")
+                    .write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nX-Site: yes\r\n\r\n").as_bytes())
                     .await
                     .unwrap();
                 loop {
@@ -2355,12 +2372,46 @@ async fn echo_site() -> (String, Arc<Mutex<String>>) {
     (format!("http://{addr}"), head)
 }
 
-/// Asks `gate` to switch to the echo protocol; the answer's head and the connection.
+/// `Sec-WebSocket-Accept` for `key` (RFC 6455 section 4.2.2).
+fn websocket_accept(key: &str) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(key.as_bytes());
+    ctx.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let digest = ctx.finish();
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in digest.as_ref().chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                alphabet[(n >> (18 - 6 * i)) as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// Asks `gate` to switch to WebSocket on /chat; the answer's head and the connection.
 async fn ask_to_switch(gate: SocketAddr, extra: &str) -> (String, tokio::net::TcpStream) {
+    ask_to_switch_at(gate, "/chat", extra).await
+}
+
+async fn ask_to_switch_at(
+    gate: SocketAddr,
+    path: &str,
+    extra: &str,
+) -> (String, tokio::net::TcpStream) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
     let request = format!(
-        "GET /chat HTTP/1.1\r\nHost: shop.example.com\r\nUser-Agent: Mozilla/5.0\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n{extra}\r\n"
+        "GET {path} HTTP/1.1\r\nHost: shop.example.com\r\nUser-Agent: Mozilla/5.0\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra}\r\n"
     );
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut got = Vec::new();
@@ -2708,4 +2759,15 @@ async fn a_failure_before_pass_is_never_sent_around() {
     let got = get(gate, "/listings/2", &[("user-agent", GPTBOT)]).await;
     is_answer(&got, "gate_failed");
     assert!(site.calls("/listings/2").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_101_that_isnt_the_websocket_switch_asked_for_is_never_joined() {
+    let (site, _) = echo_site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let gate = gate(KEY, &api.url(), &site).await;
+    let (answer, _) = ask_to_switch_at(gate, "/relayed", "").await;
+    assert!(answer.starts_with("http/1.1 503"), "{answer}");
+    let (answer, _) = ask_to_switch(gate, "").await;
+    assert!(answer.starts_with("http/1.1 101"), "{answer}");
 }
