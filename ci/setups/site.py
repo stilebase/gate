@@ -27,7 +27,7 @@ class Handler(BaseHTTPRequestHandler):
         if length:
             self.rfile.read(length)
         if url.path == "/headers":
-            names = ["x-real-ip", "x-forwarded-host", "forwarded", "true-client-ip"]
+            names = ["x-real-ip", "x-forwarded-host", "forwarded", "true-client-ip", "x-forwarded-for"]
             self.reply(200, "|".join(f"{n}={self.headers.get(n, '')}" for n in names).encode())
             return
         if url.path == "/count":

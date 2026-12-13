@@ -1,5 +1,6 @@
 # The gate's image: a static binary on nothing (no shell, no package manager). Built natively for each architecture.
-FROM rust:1-alpine AS build
+# pinned: a release builds from a known base (updated by pull request)
+FROM rust:1.100.1-alpine@sha256:5c7584b1eeb97b488e5124358520a0d1b00925a0a54c53b00d1175b1947430ef AS build
 RUN apk add --no-cache musl-dev ca-certificates
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./

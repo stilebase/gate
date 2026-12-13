@@ -26,7 +26,7 @@ each setup (Docker, Compose, Kubernetes, systemd, CloudFront), and the first tag
   worth it only if such a crash is ever seen.
 - **A cap on joined WebSocket connections:** each holds two sockets until it closes or goes idle
   (`STILEBASE_IDLE_TIMEOUT_S`); no limit on how many at once yet.
-- **Caddy takes out a gate too busy to answer its check** (`/healthz/upstream`, whose self-check allows 1 s): during
+- **Caddy takes out a gate too busy to answer its check** (`/healthz`, whose self-check allows 1 s): during
   a flood, requests then reach the site without the gate. The proxy plan accepts this (its "Overload": never breaking
   the site wins; a rate limit in front is the answer, and `examples/caddy/Caddyfile` says so). Worth revisiting with
   the load test: a check that a busy gate still passes, and only a stalled one fails.

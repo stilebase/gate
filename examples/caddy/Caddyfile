@@ -12,8 +12,9 @@
 # whose loop stalls ends itself within 10 s and is restarted, instead of staying out of the path.
 #
 # What it does (SPEC.md section 12):
-# - Every request goes to the gate first. Caddy checks the gate every 2 s (/healthz/upstream, which also fails when
-#   the gate is stalled) and stops sending it requests when it fails twice. A gate flooded past answering its check
+# - Every request goes to the gate first. Caddy checks the gate every 2 s (/healthz, which also fails when the gate is
+#   stalled; not /healthz/upstream: your site restarting shouldn't take the gate out) and stops sending it requests
+#   when it fails twice. A gate flooded past answering its check
 #   is taken out too, and people (and agents) reach your site directly until it recovers: never breaking your site
 #   wins over charging during a flood. Put a rate limit in front for that.
 # - Only when the gate can't be reached (down, refused, failing its checks, no answer, or its own 502 marked
@@ -32,6 +33,7 @@
 # Address headers set or cleared, to the gate and around it alike.
 (stilebase_headers) {
 	header_up X-Real-IP {remote_host}
+	header_up X-Forwarded-For {remote_host}
 	header_up -Forwarded
 	header_up -X-Forwarded-Port
 	header_up -X-Forwarded-Ssl
@@ -43,9 +45,24 @@
 	header_up -X-Cluster-Client-IP
 }
 
+# On the way around only: header names spelled with underscores, which many servers read as the dashed names and the
+# gate removes (the gate itself reads them, so they still reach it)
+(stilebase_around) {
+	import stilebase_headers
+	header_up -X_Forwarded_For
+	header_up -X_Forwarded_Host
+	header_up -X_Forwarded_Proto
+	header_up -X_Real_IP
+	header_up -True_Client_IP
+	header_up -CF_Connecting_IP
+	header_up -X_Client_IP
+	header_up -Payment_Signature
+	header_up -X_Payment
+}
+
 (stilebase_gate) {
 	import stilebase_headers
-	health_uri /healthz/upstream
+	health_uri /healthz
 	health_port 8081
 	health_interval 2s
 	# longer than the gate's own limit on the check (its self-check and a connection to your site)
@@ -60,7 +77,7 @@
 
 :80 {
 	@read method GET HEAD
-	@paid expression `{header.Payment-Signature} != "" || {header.X-Payment} != ""`
+	@paid expression `{header.Payment-Signature} != "" || {header.X-Payment} != "" || {header.Payment_Signature} != "" || {header.X_Payment} != ""`
 
 	handle @read {
 		reverse_proxy stilebase-gate:8080 {
@@ -72,7 +89,7 @@
 			}
 			handle_response @unreachable {
 				reverse_proxy app:3000 {
-					import stilebase_headers
+					import stilebase_around
 				}
 			}
 		}
@@ -81,6 +98,17 @@
 	handle {
 		reverse_proxy stilebase-gate:8080 {
 			import stilebase_gate
+			# the gate's own 502 for a request with a body: 503, never 502 (a CDN in front sends a 502 around Caddy)
+			@unreachable {
+				status 502
+				header Stilebase-Gate unreachable
+			}
+			handle_response @unreachable {
+				header Retry-After 5
+				header Cache-Control no-store
+				header Content-Type application/json
+				respond `{"error":"gate_failed"}` 503
+			}
 		}
 	}
 
@@ -94,7 +122,7 @@
 		}
 		handle @read {
 			reverse_proxy app:3000 {
-				import stilebase_headers
+				import stilebase_around
 			}
 		}
 		# other methods: 503, never 502 (a CDN in front sends a 502 around Caddy too)

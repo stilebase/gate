@@ -112,8 +112,8 @@ against the real image (`ci/setups/run.sh`: the gate up, stopped, hung, and unab
 - [`examples/nginx/stilebase-gate.conf`](examples/nginx/stilebase-gate.conf) (nginx 1.27.3 or later). nginx has no
   health checks of its own: run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter, so a hung gate ends
   itself within 10 s.
-- [`examples/caddy/Caddyfile`](examples/caddy/Caddyfile): Caddy checks the gate every 2 s and stops sending it
-  requests when it fails. Only GET and HEAD go around the gate with Caddy: while the gate is down, other methods
+- [`examples/caddy/Caddyfile`](examples/caddy/Caddyfile): Caddy checks the gate every 2 s (`/healthz`) and stops
+  sending it requests when it fails. Only GET and HEAD go around the gate with Caddy: while the gate is down, other methods
   (forms, API writes) get `503` with `Retry-After`. nginx sends those around too when nothing reached the gate.
 
 With either, run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter. Either way, the proxy's own timeouts must be longer than the gate's paid budget (`STILEBASE_PAID_BUDGET_MS`), and

@@ -66,12 +66,13 @@ for p in "${PROXIES[@]}"; do
   expect "$n: the gate's 402 reaches the visitor" "$(ask "$p" GET /pay)" "402|||pay"
   expect "$n: the gate's 403 reaches the visitor" "$(ask "$p" GET /blocked)" "403|||blocked"
   expect "$n: a paid page, held and settled" "$(ask "$p" GET /paid-$n "${PAID[@]}")" "200|1||the page"
-  spoofed=(-H 'X-Real-IP: 127.0.0.1' -H 'X-Forwarded-Host: evil.example' -H 'Forwarded: for=127.0.0.1' -H 'True-Client-IP: 127.0.0.1')
+  spoofed=(-H 'X-Real-IP: 127.0.0.1' -H 'X-Forwarded-Host: evil.example' -H 'Forwarded: for=127.0.0.1'
+    -H 'True-Client-IP: 127.0.0.1' -H 'X-Forwarded-For: 127.0.0.9')
   seen=$(ask "$p" GET /headers "${spoofed[@]}" | cut -d'|' -f4-)
   # X-Real-IP the visitor's own address (the proxy sets it), never what they wrote; the rest cleared, or (Caddy's
   # X-Forwarded-Host) set by the proxy to the host asked for
   expect "$n: address headers a visitor writes never reach the site" \
-    "$(echo "$seen" | grep -c -e 'x-real-ip=127' -e evil -e 'forwarded=for' -e 'true-client-ip=127' || true)" "0"
+    "$(echo "$seen" | grep -c -e 'x-real-ip=127' -e evil -e 'forwarded=for' -e 'true-client-ip=127' -e '127\.0\.0\.9' || true)" "0"
   expect "$n: ... X-Real-IP is the visitor's" "$(echo "$seen" | grep -o 'x-real-ip=[0-9.]*')" "x-real-ip=10.77.0.1"
   before=$(count /500)
   expect "$n: the site's 500 reaches the visitor" "$(ask "$p" GET /500 | cut -d'|' -f1)" "500"
@@ -88,6 +89,9 @@ for p in "${PROXIES[@]}"; do
   n=${NAMES[$p]}
   expect "$n: the gate's 502 sends a GET around" "$(ask "$p" GET /b)" "200|||the page"
   expect "$n: a paid request gets the gate's 503" "$(ask "$p" GET /b "${PAID[@]}" | cut -d'|' -f1,3)" "503|5"
+  # nginx keeps the body and sends it around; Caddy can't send a body twice: 503, never the gate's 502
+  want=$([ "$n" = nginx ] && echo "200|" || echo "503|5")
+  expect "$n: a POST the gate couldn't send on" "$(ask "$p" POST /b-post -d x=1 | cut -d'|' -f1,3)" "$want"
 done
 compose start relay >/dev/null
 
