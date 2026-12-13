@@ -23,6 +23,7 @@ cleanup() {
   compose down -v --remove-orphans >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+docker rm -f stilebase-setups-taker >/dev/null 2>&1 || true
 compose up -d --quiet-pull
 PROXIES=(8001 8002)
 NAMES=([8001]=nginx [8002]=caddy)
@@ -39,7 +40,7 @@ ask() {
   touch /tmp/setups-headers
   gated=$(grep -i '^x-gated:' /tmp/setups-headers | tr -d '\r' | awk '{print $2}' || true)
   retry=$(grep -i '^retry-after:' /tmp/setups-headers | tr -d '\r' | awk '{print $2}' || true)
-  echo "$out|${gated:-}|${retry:-}|$(cat /tmp/setups-body 2>/dev/null)"
+  echo "$out|${gated:-}|${retry:-}|$(tr -d '\r\n' </tmp/setups-body 2>/dev/null)"
 }
 count() { curl -s "http://127.0.0.1:3000/count?path=$1"; }
 expect() { # name got wanted
@@ -102,8 +103,26 @@ for p in "${PROXIES[@]}"; do
   expect "$n: people reach the site" "$(ask "$p" GET /d)" "200|||the page"
   echo "      (within $((SECONDS - started)) s)"
   expect "$n: a payment never goes around" "$(ask "$p" GET /d "${PAID[@]}" | cut -d'|' -f1,3)" "503|5"
+  # a DELETE may have reached the site through the gate: never sent again around it
+  expect "$n: a DELETE never goes around" "$(ask "$p" DELETE /e-$n | cut -d'|' -f1)" "502"
+  expect "$n: ... the site never got it" "$(count /e-$n)" "0"
 done
 compose unpause stilebase-gate >/dev/null
+wait_through_gate
+
+echo "== the gate recreated at another address"
+old=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(compose ps -q stilebase-gate)")
+compose rm -sf stilebase-gate >/dev/null
+# something else takes the gate's old address, so the new gate gets another
+docker run -d --rm --name stilebase-setups-taker --network stilebase-setups_setups --ip "$old" alpine:3 sleep 300 >/dev/null
+compose up -d stilebase-gate >/dev/null 2>&1
+new=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(compose ps -q stilebase-gate)")
+expect "the gate's address changed" "$([ "$old" != "$new" ] && echo yes)" "yes"
+wait_through_gate
+docker rm -f stilebase-setups-taker >/dev/null
+for p in "${PROXIES[@]}"; do
+  expect "${NAMES[$p]}: found at its new address" "$(ask "$p" GET /f | cut -d'|' -f1,2)" "200|1"
+done
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed"

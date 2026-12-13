@@ -2,14 +2,19 @@
 #
 # Replace:
 #   stilebase-gate:8080  where the gate listens (STILEBASE_LISTEN); 8081 is its health port (STILEBASE_HEALTH_PORT)
-#   app:3000             your site (the gate's STILEBASE_UPSTREAM)
+#   app:3000             your site, reached the way the gate reaches it (its STILEBASE_UPSTREAM): for an https site
+#                        `reverse_proxy https://...` with `transport http { tls_server_name ... }` (as the gate's
+#                        STILEBASE_UPSTREAM_TLS_NAME), `header_up Host ...` (its STILEBASE_UPSTREAM_HOST) and a
+#                        `header_up` line for each of its STILEBASE_UPSTREAM_HEADERS
 #   :80                  your site's address (Caddy then gets its certificate)
 # Give the gate Caddy's address in STILEBASE_TRUSTED_PROXIES, so it reads the visitor's address from
 # X-Forwarded-For.
 #
 # What it does (SPEC.md section 12):
 # - Every request goes to the gate first. Caddy checks the gate every 2 s (/healthz/upstream, which also fails when
-#   the gate is stalled) and stops sending it requests when it fails.
+#   the gate is stalled) and stops sending it requests when it fails twice. A gate flooded past answering its check
+#   is taken out too, and people (and agents) reach your site directly until it recovers: never breaking your site
+#   wins over charging during a flood. Put a rate limit in front for that.
 # - Only when the gate can't be reached (down, failing its checks, or no answer at all) does a GET or HEAD go to your
 #   site directly. Never on an answer: the gate's 402, 403 and 503 reach the visitor, and so does your site's own 500,
 #   once. The gate's own 502 (marked Stilebase-Gate: unreachable) means "nothing reached the site": a GET or HEAD
@@ -23,7 +28,8 @@
 	health_uri /healthz/upstream
 	health_port 8081
 	health_interval 2s
-	health_timeout 2s
+	# longer than the gate's own limit on the check (its self-check and a connection to your site)
+	health_timeout 5s
 	health_fails 2
 	transport http {
 		dial_timeout 2s

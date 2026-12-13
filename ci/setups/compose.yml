@@ -9,7 +9,7 @@ networks:
 
 services:
   stilebase:
-    image: python:3.13-alpine
+    image: python:3.13.11-alpine
     command: ["python", "-u", "/stilebase.py"]
     volumes:
       - ./stilebase.py:/stilebase.py:ro
@@ -17,7 +17,7 @@ services:
     networks: [setups]
 
   app:
-    image: python:3.13-alpine
+    image: python:3.13.11-alpine
     command: ["python", "-u", "/site.py"]
     volumes:
       - ./site.py:/site.py:ro
@@ -41,14 +41,14 @@ services:
     networks: [setups]
 
   nginx:
-    image: nginx:1.27-alpine
+    image: nginx:1.29.4-alpine
     volumes:
       - ./out/stilebase-gate.conf:/etc/nginx/conf.d/default.conf:ro
     networks: [setups]
     ports: ["127.0.0.1:8001:80"]
 
   caddy:
-    image: caddy:2.10-alpine
+    image: caddy:2.10.2-alpine
     volumes:
       - ./out/Caddyfile:/etc/caddy/Caddyfile:ro
     networks: [setups]
