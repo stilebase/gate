@@ -4,8 +4,9 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -19,12 +20,11 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::address::header_address;
-use crate::config::Config;
+use crate::config::{Config, Fault};
 use crate::gate::{Check, Gate};
 use crate::health::{self, Health, SELF_CHECK_HEADER};
 use crate::keys;
@@ -89,8 +89,9 @@ impl Trust {
 }
 
 /// Hop-by-hop headers: never passed on, either way.
-const HOP_BY_HOP: [&str; 9] = [
+const HOP_BY_HOP: [&str; 10] = [
     "connection",
+    "http2-settings",
     "keep-alive",
     "proxy-connection",
     "te",
@@ -110,7 +111,88 @@ pub struct Proxy {
     upstream: Upstream,
     /// The bytes of paid answers held at once, counted as they're read.
     holding: Arc<Semaphore>,
+    /// Connections switched to another protocol: told to close when the drain ends, counted until they do.
+    switched: Switched,
 }
+
+/// What a connection, or a switched one, holds while it's open: the drain waits until none is.
+#[derive(Clone)]
+struct Open(#[allow(dead_code)] mpsc::Sender<()>);
+
+#[derive(Clone)]
+struct Switched {
+    open: Open,
+    close: watch::Receiver<bool>,
+    /// A joined connection where nothing moved this long is closed (`STILEBASE_IDLE_TIMEOUT_S`).
+    idle: Duration,
+}
+
+/// TCP keepalive on a connection: a peer gone without closing is noticed within minutes.
+fn keep_alive(stream: &tokio::net::TcpStream) {
+    let probes = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&probes);
+}
+
+/// Copies one side of a joined connection to the other, noting each move; at its end, the other side's writing ends.
+async fn pipe(
+    mut from: impl tokio::io::AsyncRead + Unpin,
+    mut to: impl tokio::io::AsyncWrite + Unpin,
+    moved: Progress,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = match from.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        moved.touch();
+        // flushed each time: a TLS side keeps bytes it couldn't send yet until it's flushed
+        if to.write_all(&buf[..n]).await.is_err() || to.flush().await.is_err() {
+            break;
+        }
+        moved.touch();
+    }
+    let _ = to.shutdown().await;
+}
+
+/// Both sides of a switched connection joined until both end, nothing moves for `idle`, or `close` says so.
+async fn join(
+    visitor: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    site: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    idle: Duration,
+    mut close: watch::Receiver<bool>,
+) {
+    let (visitor_reads, visitor_writes) = tokio::io::split(visitor);
+    let (site_reads, site_writes) = tokio::io::split(site);
+    let moved = Progress::now();
+    let both = async {
+        tokio::join!(
+            pipe(visitor_reads, site_writes, moved.clone()),
+            pipe(site_reads, visitor_writes, moved.clone())
+        )
+    };
+    tokio::pin!(both);
+    loop {
+        let quiet_until = moved.last() + idle;
+        tokio::select! {
+            _ = &mut both => return,
+            _ = close.wait_for(|c| *c) => return,
+            () = tokio::time::sleep_until(quiet_until.into()) => {
+                if moved.last() + idle <= Instant::now() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// How far a request's flow got: what a failure inside it is answered by (section 12).
+const DECIDING: u8 = 0;
+const PASSED: u8 = 1;
+const SENT: u8 = 2;
 
 /// When the request last made progress towards the site: sent, or a piece of its body sent.
 #[derive(Clone)]
@@ -233,13 +315,22 @@ fn upstream_client(config: &Config) -> Upstream {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
+    http.set_keepalive(Some(Duration::from_secs(60)));
     http.set_connect_timeout(Some(config.connect_timeout));
+    let mut builder = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http();
+    // the name sent in TLS and checked against the site's certificate, when it isn't the upstream's own host
+    if let Some(name) = config
+        .tls_name
+        .clone()
+        .and_then(|n| rustls::pki_types::ServerName::try_from(n).ok())
+    {
+        builder =
+            builder.with_server_name_resolver(hyper_rustls::FixedServerNameResolver::new(name));
+    }
     let https = Timed {
-        inner: hyper_rustls::HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_or_http()
-            .enable_http1()
-            .wrap_connector(http),
+        inner: builder.enable_http1().wrap_connector(http),
         limit: config.connect_timeout,
     };
     // hyper retries a request only when it was never written to the connection (one the site closed as it was
@@ -341,16 +432,25 @@ async fn serve(
     let units = config
         .hold_budget_bytes
         .clamp(1, Semaphore::MAX_PERMITS as u64);
+    // each connection, and each switched one, holds a sender: the drain is over when the receiver hears none is left
+    let (open, mut all_closed) = mpsc::channel::<()>(1);
+    let (stopping, stop) = watch::channel(false);
+    let (closing, close) = watch::channel(false);
     let proxy = Arc::new(Proxy {
         upstream: upstream_client(&config),
         holding: Arc::new(Semaphore::new(units as usize)),
+        switched: Switched {
+            open: Open(open.clone()),
+            close,
+            idle: config.idle_timeout,
+        },
         config,
         gate,
         health,
     });
-    let graceful = GracefulShutdown::new();
     let accept = |stream: tokio::net::TcpStream, peer: SocketAddr| {
         let _ = stream.set_nodelay(true);
+        keep_alive(&stream);
         let serving = proxy.clone();
         let service = service_fn(move |request| {
             let proxy = serving.clone();
@@ -359,10 +459,18 @@ async fn serve(
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(proxy.config.idle_timeout)
-            .serve_connection(TokioIo::new(stream), service);
-        let watched = graceful.watch(connection);
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades();
+        let held = Open(open.clone());
+        let mut stop = stop.clone();
         tokio::spawn(async move {
-            let _ = watched.await;
+            let _held = held;
+            tokio::pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => return,
+                _ = stop.wait_for(|s| *s) => connection.as_mut().graceful_shutdown(),
+            }
+            let _ = connection.await;
         });
     };
     tokio::pin!(shutdown);
@@ -379,6 +487,7 @@ async fn serve(
         }
     }
     health::sd_notify("STOPPING=1");
+    let proxy_last = proxy.config.paid_budget + Duration::from_secs(5);
     let idle = proxy.config.drain_idle;
     proxy.health.closing.store(true, Ordering::Relaxed);
     if !idle.is_zero() {
@@ -404,12 +513,17 @@ async fn serve(
     }
     drop(listener);
     tracing::info!("stopping: requests under way finish first");
-    let last = proxy.config.paid_budget + Duration::from_secs(5);
-    if tokio::time::timeout(last, graceful.shutdown())
-        .await
-        .is_err()
-    {
-        tracing::warn!("requests still under way when the drain ended");
+    let _ = stopping.send(true);
+    drop(open);
+    let switched = proxy.switched.open.clone();
+    drop(proxy);
+    drop(switched);
+    let last = proxy_last;
+    if tokio::time::timeout(last, all_closed.recv()).await.is_err() {
+        tracing::warn!("requests or switched connections still open when the drain ended: closed");
+        let _ = closing.send(true);
+        // they close at once on being told; a moment for them to go
+        let _ = tokio::time::timeout(Duration::from_secs(1), all_closed.recv()).await;
     }
 }
 
@@ -521,7 +635,11 @@ impl Proxy {
         peer: SocketAddr,
     ) -> Response<Body> {
         let mut response = self.clone().handle_one(request, peer).await;
-        if self.health.closing.load(Ordering::Relaxed) {
+        self.health.moved();
+        // a switch keeps its `Connection: upgrade` (a client fails one without it); the connection ends with the switch
+        if self.health.closing.load(Ordering::Relaxed)
+            && response.status() != StatusCode::SWITCHING_PROTOCOLS
+        {
             response
                 .headers_mut()
                 .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -549,27 +667,40 @@ impl Proxy {
             *response.status_mut() = StatusCode::NO_CONTENT;
             return response;
         }
-        let trusted = self.trusted(peer, request.headers());
-        // the origin secret goes no further, whatever it says
-        request.headers_mut().remove(ORIGIN_HEADER);
-        let asked = self.gate_request(&request, peer, trusted);
+        // reading the request: a failure here is answered 503, never sent around the gate (section 12)
+        let read = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.fail_at(Fault::Reading);
+            let trusted = self.trusted(peer, request.headers());
+            // the origin secret goes no further, whatever it says
+            request.headers_mut().remove(ORIGIN_HEADER);
+            let asked = self.gate_request(&request, peer, trusted);
+            (trusted, asked)
+        }));
+        let Ok((trusted, asked)) = read else {
+            self.gate
+                .report("reading a request failed inside the gate: answered 503");
+            let paid = request.headers().keys().any(|n| payment_header(n.as_str()));
+            return failed(paid);
+        };
         // whether it's paid as the gate reads it: the proxy and the gate never disagree
         let paying = asked.payment().is_some();
         let proxy = self.clone();
-        // A panic while handling one request is caught here and answered, never left to end the connection.
-        let running =
-            tokio::spawn(async move { proxy.flow(request, asked, paying, peer, trusted).await });
+        let phase = Arc::new(AtomicU8::new(DECIDING));
+        let reached = phase.clone();
+        // A panic while handling one request is caught here and answered by how far it got, never left to end the
+        // connection.
+        let running = tokio::spawn(async move {
+            proxy
+                .flow(request, asked, paying, peer, trusted, reached)
+                .await
+        });
         if paying {
             // A paid request is answered within its budget, before anything in front gives up on it and goes around;
             // past it, or when its visitor goes, its handling stops: nothing is settled after the agent was told 503
             let _stop = AbortOnDrop(running.abort_handle());
             return match tokio::time::timeout(self.config.paid_budget, running).await {
                 Ok(Ok(response)) => response,
-                Ok(Err(_)) => {
-                    self.gate
-                        .report("handling a request failed inside the gate: answered 503");
-                    failed(true)
-                }
+                Ok(Err(_)) => self.after_failure(&phase, true),
                 Err(_) => {
                     self.gate.report(
                         "a paid request passed its time limit: 503, the payment's outcome unknown",
@@ -580,11 +711,34 @@ impl Proxy {
         }
         match running.await {
             Ok(response) => response,
-            Err(_) => {
+            Err(_) => self.after_failure(&phase, false),
+        }
+    }
+
+    /// The answer to a failure inside a request's flow, by how far it got: passed and not yet sent, a `502` that sends
+    /// it around the gate (nothing reached the site); before pass or after sending, `503`. A paid one: `503` always.
+    fn after_failure(&self, phase: &AtomicU8, paying: bool) -> Response<Body> {
+        match phase.load(Ordering::SeqCst) {
+            // passed, never sent: nothing reached the site, so going around repeats nothing
+            PASSED => {
+                self.gate
+                    .report("handling a request failed inside the gate before the site got it");
+                not_sent(paying)
+            }
+            // before pass (never around: a request made to make the gate fail gets no page), or after the site got
+            // it (never twice)
+            _ => {
                 self.gate
                     .report("handling a request failed inside the gate: answered 503");
-                failed(false)
+                failed(paying)
             }
+        }
+    }
+
+    /// A failure a test asked for (`Config::fault`); nothing otherwise.
+    fn fail_at(&self, fault: Fault) {
+        if self.config.fault == Some(fault) {
+            panic!("a failure made for a test: {fault:?}");
         }
     }
 
@@ -673,25 +827,58 @@ impl Proxy {
     }
 
     async fn flow(
-        &self,
-        request: Request<Incoming>,
+        self: Arc<Self>,
+        mut request: Request<Incoming>,
         asked: GateRequest,
         paying: bool,
         peer: SocketAddr,
         trusted_peer: Trust,
+        phase: Arc<AtomicU8>,
     ) -> Response<Body> {
-        let (response_headers, hold) = match self.gate.check(&asked).await {
-            Check::Respond(answer) => return answered(answer),
-            Check::Pass {
+        self.fail_at(Fault::Flow);
+        let switching = switch_asked(request.headers());
+        // deciding in its own task: a failure of the gate's own code there is answered 503, never passed (it reads
+        // what the visitor sent: a request made to make the gate fail never gets a page free); Stilebase's own
+        // failures are answered inside `check`, where the request passes (section 6)
+        let deciding = {
+            let proxy = self.clone();
+            tokio::spawn(async move {
+                proxy.fail_at(Fault::Deciding);
+                proxy.gate.check(&asked).await
+            })
+        };
+        let _stop = AbortOnDrop(deciding.abort_handle());
+        let (response_headers, hold) = match deciding.await {
+            Ok(Check::Respond(answer)) => return answered(answer),
+            Ok(Check::Pass {
                 response_headers,
                 hold,
-            } => (response_headers, hold),
+            }) => (response_headers, hold),
+            Err(_) => {
+                self.gate
+                    .report("deciding a request failed inside the gate: answered 503");
+                return failed(paying);
+            }
         };
+        if switching.is_some() && hold.is_some() {
+            // a paid switch to another protocol can't be held and settled: never sent, never charged
+            return own(not_payable());
+        }
+        phase.store(PASSED, Ordering::SeqCst);
+        self.fail_at(Fault::AfterPass);
+        let visitor_side = switching.as_ref().map(|_| hyper::upgrade::on(&mut request));
+        let key = request.headers().get("sec-websocket-key").cloned();
         let progress = Progress::now();
-        let Some(sent) = self.upstream_request(request, peer, trusted_peer, progress.clone())
-        else {
+        let Some(sent) = self.upstream_request(
+            request,
+            peer,
+            trusted_peer,
+            progress.clone(),
+            switching.as_ref(),
+        ) else {
             return not_sent(paying);
         };
+        phase.store(SENT, Ordering::SeqCst);
         let asking = self.upstream.request(sent);
         tokio::pin!(asking);
         let timeout = self.config.upstream_timeout;
@@ -720,6 +907,30 @@ impl Proxy {
                 return failed(paying);
             }
         };
+        let mut answer = answer;
+        if answer.status() == StatusCode::SWITCHING_PROTOCOLS {
+            return match (visitor_side, hold) {
+                // only a switch the site really made to WebSocket is joined: a 101 it merely relayed would leave a
+                // tunnel to the site whose requests the gate never decides
+                (Some(_), None) if !accepted_websocket(answer.headers(), key.as_ref()) => {
+                    self.gate.report(
+                        "the site answered 101 without switching to WebSocket: answered 503",
+                    );
+                    failed(paying)
+                }
+                (Some(visitor_side), None) => {
+                    self.switch(visitor_side, &mut answer, &response_headers)
+                }
+                // a switch the visitor didn't ask for (or a paid one, never sent): nothing to join
+                (_, Some(_)) => own(not_payable()),
+                (None, None) => {
+                    self.gate.report(
+                        "the site switched protocols on a request that didn't ask to: answered 503",
+                    );
+                    failed(paying)
+                }
+            };
+        }
         let (mut parts, body) = answer.into_parts();
         drop_hop_by_hop(&mut parts.headers);
         overlay(&mut parts.headers, &response_headers);
@@ -727,9 +938,6 @@ impl Proxy {
             parts.status = never_around(&mut parts.headers, parts.status);
             return Response::from_parts(parts, body.boxed());
         };
-        if parts.status == StatusCode::SWITCHING_PROTOCOLS {
-            return own(not_payable());
-        }
         // the bytes held are counted against the hold budget as they're read, and kept until the answer is sent
         let limit = usize::try_from(hold.max_bytes).unwrap_or(usize::MAX);
         let mut reading = Limited::new(body, limit);
@@ -762,6 +970,7 @@ impl Proxy {
             held.extend_from_slice(&data);
         }
         let held = held.freeze();
+        self.fail_at(Fault::Settling);
         let settled = match self.gate.settle(hold, parts.status.as_u16(), &held).await {
             Check::Respond(answer) => return answered(answer),
             Check::Pass {
@@ -803,6 +1012,7 @@ impl Proxy {
         peer: SocketAddr,
         trust: Trust,
         progress: Progress,
+        switching: Option<&HeaderValue>,
     ) -> Option<Request<Sent>> {
         let (mut parts, body) = request.into_parts();
         let target = parts
@@ -820,6 +1030,11 @@ impl Proxy {
         parts.version = Version::HTTP_11;
         let headers = &mut parts.headers;
         drop_hop_by_hop(headers);
+        if let Some(protocol) = switching {
+            // the switch the visitor asked for goes on to the site, its own hop-by-hop headers again
+            headers.insert(header::UPGRADE, protocol.clone());
+            headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        }
         let payments: Vec<HeaderName> = headers
             .keys()
             .filter(|name| payment_header(name.as_str()))
@@ -895,6 +1110,21 @@ impl Proxy {
             })
         });
         headers.insert("x-forwarded-proto", proto);
+        // the owner's own headers (an origin that checks a secret one), over any the visitor sent
+        // any spelling of theirs with underscores, which many servers read as the same header, goes too
+        for (name, value) in &self.config.upstream_headers.0 {
+            let spelled: Vec<HeaderName> = headers
+                .keys()
+                .filter(|n| {
+                    n.as_str().contains('_') && n.as_str().replace('_', "-") == name.as_str()
+                })
+                .cloned()
+                .collect();
+            for other in spelled {
+                headers.remove(other);
+            }
+            headers.insert(name.clone(), value.clone());
+        }
         Some(Request::from_parts(
             parts,
             Sent {
@@ -902,5 +1132,140 @@ impl Proxy {
                 progress,
             },
         ))
+    }
+
+    /// The site's `101`: both sides switched and joined until either closes, or the drain ends.
+    fn switch(
+        &self,
+        visitor_side: hyper::upgrade::OnUpgrade,
+        answer: &mut Response<Incoming>,
+        response_headers: &Headers,
+    ) -> Response<Body> {
+        let site_side = hyper::upgrade::on(&mut *answer);
+        let protocol = answer.headers().get(header::UPGRADE).cloned();
+        let mut headers = answer.headers().clone();
+        drop_hop_by_hop(&mut headers);
+        overlay(&mut headers, response_headers);
+        if let Some(protocol) = protocol {
+            headers.insert(header::UPGRADE, protocol);
+        }
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        let switched = self.switched.clone();
+        tokio::spawn(async move {
+            let _open = switched.open;
+            let (Ok(visitor), Ok(site)) = (visitor_side.await, site_side.await) else {
+                return;
+            };
+            join(
+                TokioIo::new(visitor),
+                TokioIo::new(site),
+                switched.idle,
+                switched.close,
+            )
+            .await;
+        });
+        let mut response = Response::new(
+            Full::new(Bytes::new())
+                .map_err(|never| match never {})
+                .boxed(),
+        );
+        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        *response.headers_mut() = headers;
+        response
+    }
+}
+
+/// A WebSocket switch the request asks for (`Upgrade: websocket`, with `upgrade` among `Connection`'s tokens); None:
+/// no switch. Only WebSockets are joined: a switch to another protocol is dropped and the request goes on as it is,
+/// since a switch to HTTP/2 (`h2c`) would carry requests the gate never decides.
+fn switch_asked(headers: &HeaderMap) -> Option<HeaderValue> {
+    let asked = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"));
+    let upgrades: Vec<&HeaderValue> = headers.get_all(header::UPGRADE).iter().collect();
+    match upgrades.as_slice() {
+        [one]
+            if asked
+                && one
+                    .as_bytes()
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(b"websocket") =>
+        {
+            Some(HeaderValue::from_static("websocket"))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the site's `101` is the WebSocket switch the visitor asked for (RFC 6455 section 4.2.2): `Upgrade:
+/// websocket` and the `Sec-WebSocket-Accept` that answers the visitor's `Sec-WebSocket-Key`.
+fn accepted_websocket(headers: &HeaderMap, key: Option<&HeaderValue>) -> bool {
+    const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let upgraded = headers
+        .get(header::UPGRADE)
+        .is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"websocket"));
+    let Some(key) = key else {
+        return false;
+    };
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(key.as_bytes().trim_ascii());
+    ctx.update(GUID);
+    let expected = base64_encode(ctx.finish().as_ref());
+    let answered = headers
+        .get("sec-websocket-accept")
+        .is_some_and(|v| v.as_bytes().trim_ascii() == expected.as_bytes());
+    upgraded && answered
+}
+
+/// Standard base64, with padding.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_websocket_switch_is_checked_as_rfc_6455_says() {
+        // RFC 6455 section 1.3's example
+        let key = HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ==");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert(
+            "sec-websocket-accept",
+            HeaderValue::from_static("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        );
+        assert!(accepted_websocket(&headers, Some(&key)));
+        assert!(!accepted_websocket(&headers, None));
+        assert!(!accepted_websocket(
+            &headers,
+            Some(&HeaderValue::from_static("another"))
+        ));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("h2c"));
+        assert!(!accepted_websocket(&headers, Some(&key)));
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
     }
 }

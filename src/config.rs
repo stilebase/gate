@@ -32,6 +32,11 @@ pub struct Config {
     pub upstream: Uri,
     /// The `Host` sent to the site; None: the visitor's.
     pub upstream_host: Option<String>,
+    /// With an `https` upstream, the name sent in TLS and checked against the site's certificate:
+    /// `STILEBASE_UPSTREAM_TLS_NAME`, else `STILEBASE_UPSTREAM_HOST`; None: the upstream's own host.
+    pub tls_name: Option<String>,
+    /// `STILEBASE_UPSTREAM_HEADERS` (or `_FILE`): headers added to every request to the site.
+    pub upstream_headers: UpstreamHeaders,
     pub listen: SocketAddr,
     pub connect_timeout: Duration,
     pub upstream_timeout: Duration,
@@ -60,6 +65,103 @@ pub struct Config {
     pub drain_idle: Duration,
     /// A client connection idle this long is closed.
     pub idle_timeout: Duration,
+    /// A failure made to happen, for tests only: never set from the environment.
+    #[doc(hidden)]
+    pub fault: Option<Fault>,
+}
+
+/// Where a test makes the gate fail (`Config::fault`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// Reading the request, before anything is decided.
+    Reading,
+    /// In the request's flow, before it's decided (outside the decision itself).
+    Flow,
+    /// Deciding.
+    Deciding,
+    /// Between `pass` and sending the request on.
+    AfterPass,
+    /// Settling a held answer, after the site got the request.
+    Settling,
+}
+
+/// Headers added to every request to the site: their values never printed (`Debug` names only the headers).
+#[derive(Clone, Default)]
+pub struct UpstreamHeaders(pub Vec<(http::HeaderName, http::HeaderValue)>);
+
+impl std::fmt::Debug for UpstreamHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.0.iter().map(|(n, _)| n.as_str()).collect();
+        write!(f, "UpstreamHeaders({names:?}, values hidden)")
+    }
+}
+
+/// Headers the gate sets itself or never sends on: not settable by `STILEBASE_UPSTREAM_HEADERS`.
+fn reserved_header(name: &str) -> bool {
+    let name = name.replace('_', "-");
+    const RESERVED: [&str; 14] = [
+        "host",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+        "payment-signature",
+        "x-payment",
+        "x-stilebase-origin",
+    ];
+    RESERVED.contains(&name.as_str())
+        || name.starts_with("x-forwarded-")
+        || name.starts_with("stilebase-")
+}
+
+/// A `Host` value's host: its port dropped, an IPv6 address out of its brackets, in lower case.
+fn host_of(value: &str) -> String {
+    let host = match value.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => value
+            .rsplit_once(':')
+            .filter(|(_, port)| port.parse::<u16>().is_ok())
+            .map_or(value, |(name, _)| name),
+    };
+    host.to_ascii_lowercase()
+}
+
+/// `Name: value` lines (blank lines and lines starting with `#` skipped); `source` names the variable in errors,
+/// which never carry a value.
+fn parse_upstream_headers(text: &str, source: &str) -> Result<UpstreamHeaders, String> {
+    let mut headers = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line_no = number + 1;
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(format!(
+                "{source}, line {line_no}: not a header (Name: value)"
+            ));
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let parsed = http::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| format!("{source}, line {line_no}: not a header name"))?;
+        if reserved_header(&name) {
+            return Err(format!(
+                "{source}, line {line_no}: {name} is the gate's own to set"
+            ));
+        }
+        let value = http::HeaderValue::from_str(value.trim()).map_err(|_| {
+            format!("{source}, line {line_no}: {name}'s value can't be sent as a header")
+        })?;
+        headers.push((parsed, value));
+    }
+    Ok(UpstreamHeaders(headers))
 }
 
 /// Where the key is read from while the gate runs.
@@ -303,6 +405,46 @@ impl Config {
                 "STILEBASE_UPSTREAM_HOST must be a host name in ASCII (punycode for others)".into(),
             );
         }
+        let https = upstream.scheme_str() == Some("https");
+        let tls_name = match get("STILEBASE_UPSTREAM_TLS_NAME")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+        {
+            Some(_) if !https => {
+                return Err(
+                    "STILEBASE_UPSTREAM_TLS_NAME is only for an https STILEBASE_UPSTREAM".into(),
+                )
+            }
+            Some(name) => Some(name),
+            None if https => upstream_host.as_deref().map(host_of),
+            None => None,
+        };
+        if let Some(name) = &tls_name {
+            if rustls::pki_types::ServerName::try_from(name.clone()).is_err() {
+                return Err(
+                    "STILEBASE_UPSTREAM_TLS_NAME (or STILEBASE_UPSTREAM_HOST) must be a host name or an address".into(),
+                );
+            }
+        }
+        let upstream_headers =
+            match (
+                get("STILEBASE_UPSTREAM_HEADERS").filter(|v| !v.trim().is_empty()),
+                get("STILEBASE_UPSTREAM_HEADERS_FILE")
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty()),
+            ) {
+                (Some(_), Some(_)) => return Err(
+                    "set STILEBASE_UPSTREAM_HEADERS or STILEBASE_UPSTREAM_HEADERS_FILE, not both"
+                        .into(),
+                ),
+                (Some(text), None) => parse_upstream_headers(&text, "STILEBASE_UPSTREAM_HEADERS")?,
+                (None, Some(file)) => {
+                    let text = std::fs::read_to_string(&file)
+                        .map_err(|_| "STILEBASE_UPSTREAM_HEADERS_FILE can't be read".to_string())?;
+                    parse_upstream_headers(&text, "STILEBASE_UPSTREAM_HEADERS_FILE")?
+                }
+                (None, None) => UpstreamHeaders::default(),
+            };
         let proxies_text = get("STILEBASE_TRUSTED_PROXIES").unwrap_or_default();
         let entries: Vec<&str> = proxies_text
             .split(|c: char| c == ',' || c.is_whitespace())
@@ -385,6 +527,8 @@ impl Config {
             disabled: switched_on(get("STILEBASE_DISABLED").as_deref()),
             upstream,
             upstream_host,
+            tls_name,
+            upstream_headers,
             listen,
             connect_timeout: millis(&get, "STILEBASE_UPSTREAM_CONNECT_TIMEOUT_MS", 2_000)?,
             upstream_timeout: millis(&get, "STILEBASE_UPSTREAM_TIMEOUT_MS", 25_000)?,
@@ -409,6 +553,7 @@ impl Config {
                 .map(PathBuf::from),
             drain_idle: seconds(&get, "STILEBASE_DRAIN_IDLE_S", 0, true)?,
             idle_timeout: seconds(&get, "STILEBASE_IDLE_TIMEOUT_S", 150, false)?,
+            fault: None,
         })
     }
 }
@@ -642,5 +787,100 @@ mod tests {
             !format!("{:?}", parse_key(&key)).contains(&"a".repeat(64)),
             "the secret never reaches a log"
         );
+    }
+
+    #[test]
+    fn the_upstreams_tls_name() {
+        let tls = ("STILEBASE_UPSTREAM", "https://10.0.0.5");
+        assert_eq!(config(&[tls]).unwrap().tls_name, None);
+        let host = ("STILEBASE_UPSTREAM_HOST", "Shop.Example.com:8443");
+        assert_eq!(
+            config(&[tls, host]).unwrap().tls_name.as_deref(),
+            Some("shop.example.com")
+        );
+        let name = ("STILEBASE_UPSTREAM_TLS_NAME", "origin.example.com");
+        assert_eq!(
+            config(&[tls, host, name]).unwrap().tls_name.as_deref(),
+            Some("origin.example.com")
+        );
+        // only for https; and a name it can be
+        assert!(config(&[("STILEBASE_UPSTREAM", "http://app:3000"), name]).is_err());
+        assert!(config(&[tls, ("STILEBASE_UPSTREAM_TLS_NAME", "not a name")]).is_err());
+        // an IPv6 address, bracketed in Host
+        for v6 in ["[2001:db8::1]", "[2001:db8::1]:8443"] {
+            let set = config(&[
+                ("STILEBASE_UPSTREAM", "https://[2001:db8::1]"),
+                ("STILEBASE_UPSTREAM_HOST", v6),
+            ]);
+            assert_eq!(
+                set.unwrap().tls_name.as_deref(),
+                Some("2001:db8::1"),
+                "{v6}"
+            );
+        }
+        // an http upstream sends no TLS name, whatever its Host
+        assert_eq!(
+            config(&[("STILEBASE_UPSTREAM", "http://app:3000"), host])
+                .unwrap()
+                .tls_name,
+            None
+        );
+    }
+
+    #[test]
+    fn headers_added_upstream() {
+        let up = ("STILEBASE_UPSTREAM", "http://app:3000");
+        let set = config(&[
+            up,
+            (
+                "STILEBASE_UPSTREAM_HEADERS",
+                "X-Origin-Secret: s3cret value\n# a note\n\nX-Env:prod",
+            ),
+        ])
+        .unwrap();
+        let names: Vec<(&str, &str)> = set
+            .upstream_headers
+            .0
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.to_str().unwrap()))
+            .collect();
+        assert_eq!(
+            names,
+            [("x-origin-secret", "s3cret value"), ("x-env", "prod")]
+        );
+        assert!(!format!("{:?}", set.upstream_headers).contains("s3cret"));
+        for reserved in [
+            "Host: a",
+            "X-Forwarded-For: 1.2.3.4",
+            "x_payment: x",
+            "Connection: close",
+            "Stilebase-Signature: x",
+            "X-Stilebase-Origin: x",
+        ] {
+            let error = config(&[up, ("STILEBASE_UPSTREAM_HEADERS", reserved)]).unwrap_err();
+            assert!(error.contains("the gate's own"), "{reserved}: {error}");
+        }
+        let error = config(&[
+            up,
+            (
+                "STILEBASE_UPSTREAM_HEADERS",
+                "X-Origin-Secret: bad\u{7f}value",
+            ),
+        ])
+        .unwrap_err();
+        assert!(!error.contains("bad"), "{error}");
+        assert!(config(&[up, ("STILEBASE_UPSTREAM_HEADERS", "no colon")]).is_err());
+        let file = std::env::temp_dir().join(format!("stilebase-headers-{}", std::process::id()));
+        std::fs::write(&file, "X-Origin-Secret: from a file\n").unwrap();
+        let path = file.display().to_string();
+        let from_file = config(&[up, ("STILEBASE_UPSTREAM_HEADERS_FILE", &path)]).unwrap();
+        assert_eq!(from_file.upstream_headers.0.len(), 1);
+        assert!(config(&[
+            up,
+            ("STILEBASE_UPSTREAM_HEADERS_FILE", &path),
+            ("STILEBASE_UPSTREAM_HEADERS", "X-A: b")
+        ])
+        .is_err());
+        std::fs::remove_file(file).unwrap();
     }
 }
