@@ -45,11 +45,20 @@ pub enum Check {
     Respond(Respond),
 }
 
-/// A paid answer to hold, then settle (section 7).
-#[derive(Debug)]
+/// A paid answer to hold, then settle (section 7), with the site that decided it.
 pub struct Hold {
+    site: Arc<Site>,
     body: Value,
     pub max_bytes: u64,
+    settle_timeout: Duration,
+}
+
+impl std::fmt::Debug for Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hold")
+            .field("max_bytes", &self.max_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 const PASS: Check = Check::Pass {
@@ -157,14 +166,14 @@ impl Remembered {
 /// A half-open breaker's probe, freed (counting nothing) when its request is dropped before the answer is recorded:
 /// a paid request aborted because its agent left or its budget passed never keeps the breaker shut.
 struct Probing<'a> {
-    gate: &'a Gate,
+    site: &'a Site,
     probe: Option<u64>,
 }
 
 impl Drop for Probing<'_> {
     fn drop(&mut self) {
         let Some(id) = self.probe else { return };
-        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.site.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.breaker.probe.map(|(p, _)| p) == Some(id) {
             state.breaker.probe = None;
         }
@@ -182,15 +191,51 @@ struct State {
     breaker: Breaker,
     remembered: Remembered,
     asking: HashMap<String, Shared>,
-    warned: HashMap<String, Instant>,
+}
+
+/// The key, as the health checks report it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyState {
+    Missing,
+    Ok,
+    /// Stilebase answered `401`: the key was rotated or is wrong.
+    Refused,
+}
+
+/// Stilebase, as the health checks report it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Unknown,
+    Ok,
+    Failing,
+}
+
+/// What `/healthz` says in its body; never what decides its status.
+#[derive(Clone, Copy, Debug)]
+pub struct Status {
+    pub key: KeyState,
+    pub stilebase: Reach,
+    /// Settings are loaded: the gate is deciding with Stilebase.
+    pub connected: bool,
+}
+
+/// Everything the gate holds for one site key: a new key starts afresh (settings, remembered passes, the breaker),
+/// and a payment held under the old one still settles with it.
+pub struct Site {
+    key: SiteKey,
+    settings: watch::Receiver<Loaded>,
+    state: Mutex<State>,
+    started: Instant,
 }
 
 pub struct Gate {
     config: Config,
     client: HttpsClient,
-    settings: watch::Receiver<Loaded>,
-    state: Mutex<State>,
-    started: Instant,
+    site: Mutex<Option<Arc<Site>>>,
+    status: Mutex<(KeyState, Reach)>,
+    warned: Mutex<HashMap<String, Instant>>,
+    /// Woken when Stilebase refuses the key (`401`): its file is read again at once (`keys.rs`).
+    pub refused: tokio::sync::Notify,
 }
 
 /// The settings, once a first fetch finished (`tried`), and whether the gate runs on them.
@@ -239,47 +284,143 @@ async fn call(
 }
 
 impl Gate {
-    /// A gate for `config`; its settings are fetched from now on, in the background.
+    /// A gate for `config`, with `STILEBASE_KEY` if it holds one (a key file is followed by `keys.rs`).
     pub fn start(config: Config) -> Arc<Gate> {
-        let (sender, settings) = watch::channel(Loaded::default());
+        let key = config.key.clone();
         let gate = Arc::new(Gate {
             config,
             client: https_client(),
+            site: Mutex::default(),
+            status: Mutex::new((KeyState::Missing, Reach::Unknown)),
+            warned: Mutex::default(),
+            refused: tokio::sync::Notify::new(),
+        });
+        if gate.config.disabled {
+            tracing::info!("STILEBASE_DISABLED: every request passes, nothing is asked");
+            return gate;
+        }
+        if let Some(problem) = gate.config.key_problem {
+            gate.report(problem);
+        }
+        if key.is_some() {
+            gate.set_key(key);
+        }
+        gate
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Runs with `key` from now on: a different key starts a new site (its settings fetched in the background), None
+    /// lets every request pass. Whether it changed.
+    pub fn set_key(self: &Arc<Self>, key: Option<SiteKey>) -> bool {
+        if self.config.disabled {
+            return false;
+        }
+        let mut current = self.site.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_ref().map(|s| &s.key) == key.as_ref() {
+            return false;
+        }
+        let Some(key) = key else {
+            *current = None;
+            *self.status.lock().unwrap_or_else(|e| e.into_inner()) =
+                (KeyState::Missing, Reach::Unknown);
+            return true;
+        };
+        // a rotated key (the same gateway) keeps its settings until the new key's own arrive: never a gap in which every
+        // request passes because the first fetch with the new key is slow or fails
+        let kept = current
+            .as_ref()
+            .filter(|old| old.key.gateway_id == key.gateway_id)
+            .and_then(|old| old.settings.borrow().settings.clone())
+            .map_or_else(Loaded::default, |settings| Loaded {
+                tried: true,
+                settings: Some(settings),
+            });
+        let (sender, settings) = watch::channel(kept);
+        let site = Arc::new(Site {
+            key,
             settings,
             state: Mutex::default(),
             started: Instant::now(),
         });
-        if let Some(problem) = gate.config.key_problem.filter(|_| !gate.config.disabled) {
-            gate.report(problem);
+        tokio::spawn(Gate::refresh(
+            Arc::downgrade(self),
+            Arc::downgrade(&site),
+            sender,
+        ));
+        *current = Some(site);
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = (KeyState::Ok, Reach::Unknown);
+        true
+    }
+
+    fn current(&self) -> Option<Arc<Site>> {
+        self.site.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn status(&self) -> Status {
+        let (key, stilebase) = *self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let connected = self
+            .current()
+            .is_some_and(|site| site.settings.borrow().settings.is_some());
+        Status {
+            key,
+            stilebase,
+            connected,
         }
-        if gate.config.key.is_some() && !gate.config.disabled {
-            tokio::spawn(Gate::refresh(Arc::downgrade(&gate), sender));
+    }
+
+    /// Notes how a call to Stilebase went, for the health checks; a `401` wakes the key's file to be read again.
+    fn heard(&self, site: &Site, answer: Option<u16>) {
+        if !self.is_current(site) {
+            return;
         }
-        gate
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        status.1 = if answer.is_some() {
+            Reach::Ok
+        } else {
+            Reach::Failing
+        };
+        match answer {
+            Some(401) => {
+                status.0 = KeyState::Refused;
+                drop(status);
+                self.report("Stilebase refused the site key (401): rotated, or wrong");
+                self.refused.notify_one();
+            }
+            Some(200) => status.0 = KeyState::Ok,
+            _ => {}
+        }
+    }
+
+    fn is_current(&self, site: &Site) -> bool {
+        self.site
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| std::ptr::eq(Arc::as_ptr(s), site))
     }
 
     /// Reports a problem: a warning, at most once a minute for each message. Never the key.
     pub fn report(&self, message: &str) {
         let now = Instant::now();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.warned.len() > 100 {
-            state.warned.clear();
+        let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.len() > 100 {
+            warned.clear();
         }
-        match state.warned.get(message) {
+        match warned.get(message) {
             Some(at) if now.duration_since(*at) < Duration::from_secs(60) => {}
             _ => {
-                state.warned.insert(message.to_string(), now);
+                warned.insert(message.to_string(), now);
                 tracing::warn!("{message}");
             }
         }
     }
 
-    fn key(&self) -> &SiteKey {
-        self.config.key.as_ref().expect("only asked with a key")
-    }
-
     fn signed(
         &self,
+        key: &SiteKey,
         method: &str,
         path: &str,
         body: Vec<u8>,
@@ -289,9 +430,7 @@ impl Gate {
             .method(method)
             .uri(format!("{}{path}", self.config.api_url))
             .header("content-type", "application/json");
-        for (name, value) in
-            signed_headers(&self.key().secret, epoch_seconds(), method, path, &body)
-        {
+        for (name, value) in signed_headers(&key.secret, epoch_seconds(), method, path, &body) {
             request = request.header(name, value);
         }
         if settings_call {
@@ -303,16 +442,26 @@ impl Gate {
         request.body(Full::new(Bytes::from(body))).ok()
     }
 
-    /// Fetches the settings, then again every `refresh_seconds` (section 3), while the gate lives.
-    async fn refresh(gate: std::sync::Weak<Gate>, sender: watch::Sender<Loaded>) {
+    /// Fetches a site's settings, then again every `refresh_seconds` (section 3), while it's the gate's site.
+    async fn refresh(
+        gate: std::sync::Weak<Gate>,
+        site: std::sync::Weak<Site>,
+        sender: watch::Sender<Loaded>,
+    ) {
         loop {
-            let Some(g) = gate.upgrade() else { return };
-            let path = format!("/v1/gate/sites/{}/settings", g.key().gateway_id);
-            let request = g.signed("GET", &path, vec![], true);
+            let (Some(g), Some(s)) = (gate.upgrade(), site.upgrade()) else {
+                return;
+            };
+            if !g.is_current(&s) {
+                return;
+            }
+            let path = format!("/v1/gate/sites/{}/settings", s.key.gateway_id);
+            let request = g.signed(&s.key, "GET", &path, vec![], true);
             let answer = tokio::time::timeout(SETTINGS_WAIT, call(g.client.clone(), request))
                 .await
                 .ok()
                 .flatten();
+            g.heard(&s, answer.as_ref().map(|(status, _)| *status));
             let current = sender.borrow().settings.clone();
             let settings = match answer {
                 Some((200, body)) if body.is_object() => Settings::parse(&body).map(Arc::new),
@@ -338,15 +487,15 @@ impl Gate {
                 tried: true,
                 settings,
             });
-            drop(g);
+            drop((g, s));
             tokio::time::sleep(Duration::from_secs(every.min(86_400))).await;
         }
     }
 
-    /// The settings the gate runs on, waiting for the first fetch at most until 3 s after the gate started.
-    async fn current_settings(&self) -> Option<Arc<Settings>> {
-        let mut settings = self.settings.clone();
-        let deadline = self.started + SETTINGS_WAIT;
+    /// A site's settings, waiting for the first fetch at most until 3 s after the site started.
+    async fn settings_of(site: &Site) -> Option<Arc<Settings>> {
+        let mut settings = site.settings.clone();
+        let deadline = site.started + SETTINGS_WAIT;
         let _ = tokio::time::timeout_at(deadline.into(), settings.wait_for(|l| l.tried)).await;
         let loaded = settings.borrow().clone();
         loaded.settings
@@ -354,10 +503,10 @@ impl Gate {
 
     /// What to do with this request (section 6).
     pub async fn check(&self, request: &GateRequest) -> Check {
-        if self.config.disabled || self.config.key.is_none() {
+        let Some(site) = self.current() else {
             return PASS;
-        }
-        let Some(settings) = self.current_settings().await else {
+        };
+        let Some(settings) = Gate::settings_of(&site).await else {
             return PASS;
         };
         if !settings.enabled {
@@ -374,6 +523,9 @@ impl Gate {
             return PASS;
         }
         let key = remember_key(request, &settings.remember_by);
+        // a remembered answer is one visitor's: without their address, one person's pass would be everyone's
+        let rememberable = parse_ip(request.ip.as_deref()).is_some()
+            || !settings.remember_by.iter().any(|n| n == "client_ip");
         let budget = Duration::from_millis(if paying {
             settings.settle_timeout_ms
         } else {
@@ -389,8 +541,8 @@ impl Gate {
 
         let (probe, waiting, publish) = {
             let now = Instant::now();
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !paying && state.remembered.get(&key, now) {
+            let mut state = site.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !paying && rememberable && state.remembered.get(&key, now) {
                 return PASS;
             }
             let probe = match state.breaker.admit(now, budget) {
@@ -432,22 +584,34 @@ impl Gate {
                 Ok(Ok(a)) => a.clone().unwrap_or(UNUSABLE),
                 _ => UNUSABLE,
             };
-            return self.obey(answer, &settings, body, paying);
+            return self.obey(answer, &site, &settings, body, paying);
         }
 
-        let mut probing = Probing { gate: self, probe };
-        let path = format!("/v1/gate/sites/{}/decide", self.key().gateway_id);
-        let call_request = self.signed("POST", &path, body.to_string().into_bytes(), false);
+        let mut probing = Probing { site: &site, probe };
+        let path = format!("/v1/gate/sites/{}/decide", site.key.gateway_id);
+        let call_request = self.signed(
+            &site.key,
+            "POST",
+            &path,
+            body.to_string().into_bytes(),
+            false,
+        );
         let running = tokio::spawn(tokio::time::timeout(
             BACKGROUND.max(budget),
             call(self.client.clone(), call_request),
         ));
         let answer = match tokio::time::timeout(budget, running).await {
-            Ok(Ok(Ok(Some((status, value))))) => read_answer(status, &value),
-            _ => UNUSABLE,
+            Ok(Ok(Ok(Some((status, value))))) => {
+                self.heard(&site, Some(status));
+                read_answer(status, &value)
+            }
+            _ => {
+                self.heard(&site, None);
+                UNUSABLE
+            }
         };
         {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = site.state.lock().unwrap_or_else(|e| e.into_inner());
             state.breaker.record(
                 answer.usable,
                 Instant::now(),
@@ -459,7 +623,9 @@ impl Gate {
             }
             // only a plain pass is remembered: one with headers to add or an answer to hold is asked about each time
             let plain = matches!(&answer.decision, Decision::Pass { response_headers, hold: None } if response_headers.is_empty());
-            if let (Some(seconds), false, true) = (answer.remember_seconds, paying, plain) {
+            if let (Some(seconds), false, true, true) =
+                (answer.remember_seconds, paying, plain, rememberable)
+            {
                 let until = Instant::now() + Duration::from_secs_f64(seconds.min(86_400.0));
                 state.remembered.put(key, until, settings.cache_max_entries);
             }
@@ -470,10 +636,17 @@ impl Gate {
         if !answer.usable {
             self.report("Stilebase's decision was unusable or late: the request passed");
         }
-        self.obey(answer, &settings, body, paying)
+        self.obey(answer, &site, &settings, body, paying)
     }
 
-    fn obey(&self, answer: Answer, settings: &Settings, body: Value, paying: bool) -> Check {
+    fn obey(
+        &self,
+        answer: Answer,
+        site: &Arc<Site>,
+        settings: &Settings,
+        body: Value,
+        paying: bool,
+    ) -> Check {
         if !answer.usable {
             return if paying {
                 Check::Respond(unknown_payment(UNKNOWN_RETRY))
@@ -488,8 +661,10 @@ impl Gate {
                 hold,
             } => {
                 let hold = hold.map(|max| Hold {
+                    site: site.clone(),
                     body,
                     max_bytes: max.min(settings.max_bytes),
+                    settle_timeout: Duration::from_millis(settings.settle_timeout_ms),
                 });
                 Check::Pass {
                     response_headers,
@@ -502,20 +677,32 @@ impl Gate {
     /// Settles a held payment now that the site answered (section 7): `Pass` with the headers to add, or what to send
     /// instead.
     pub async fn settle(&self, hold: Hold, status: u16, body: &[u8]) -> Check {
-        let Some(settings) = self.settings.borrow().settings.clone() else {
-            return Check::Respond(unknown_payment(UNKNOWN_RETRY));
-        };
+        let site = hold.site;
         let mut sent = hold.body;
         if let Some(object) = sent.as_object_mut() {
             object.insert("delivery".into(), delivery(status, body));
         }
-        let path = format!("/v1/gate/sites/{}/settle", self.key().gateway_id);
-        let request = self.signed("POST", &path, sent.to_string().into_bytes(), false);
-        let budget = Duration::from_millis(settings.settle_timeout_ms);
-        let answer = match tokio::time::timeout(budget, call(self.client.clone(), request)).await {
-            Ok(Some((status, value))) => read_answer(status, &value),
-            _ => UNUSABLE,
-        };
+        let path = format!("/v1/gate/sites/{}/settle", site.key.gateway_id);
+        let request = self.signed(
+            &site.key,
+            "POST",
+            &path,
+            sent.to_string().into_bytes(),
+            false,
+        );
+        let answer =
+            match tokio::time::timeout(hold.settle_timeout, call(self.client.clone(), request))
+                .await
+            {
+                Ok(Some((status, value))) => {
+                    self.heard(&site, Some(status));
+                    read_answer(status, &value)
+                }
+                _ => {
+                    self.heard(&site, None);
+                    UNUSABLE
+                }
+            };
         match answer.decision {
             _ if !answer.usable => {
                 self.report("Stilebase's settle answer was unusable or late: 503, the payment's outcome unknown");
@@ -570,10 +757,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_probe_dropped_before_its_answer_frees_the_breaker() {
-        let gate = Gate::start(
-            Config::from(|name| (name == "STILEBASE_UPSTREAM").then(|| "http://app".into()))
-                .unwrap(),
-        );
+        let (_sender, settings_rx) = watch::channel(Loaded::default());
+        let site = Site {
+            key: crate::signing::parse_site_key(&format!(
+                "sbk_{}_{}",
+                "a".repeat(32),
+                "b".repeat(64)
+            ))
+            .unwrap(),
+            settings: settings_rx,
+            state: Mutex::default(),
+            started: Instant::now(),
+        };
         let settings = Settings {
             breaker_failures: 1,
             breaker_open_seconds: 1,
@@ -582,20 +777,21 @@ mod tests {
         let now = Instant::now();
         let budget = Duration::from_secs(65);
         let later = now + Duration::from_secs(2);
-        {
-            let mut state = gate.state.lock().unwrap();
-            state.breaker.record(false, now, None, &settings);
-        }
+        site.state
+            .lock()
+            .unwrap()
+            .breaker
+            .record(false, now, None, &settings);
         let Admit::Yes { probe: Some(id) } =
-            gate.state.lock().unwrap().breaker.admit(later, budget)
+            site.state.lock().unwrap().breaker.admit(later, budget)
         else {
             panic!("a probe")
         };
         drop(Probing {
-            gate: &gate,
+            site: &site,
             probe: Some(id),
         });
-        let mut state = gate.state.lock().unwrap();
+        let mut state = site.state.lock().unwrap();
         assert!(
             matches!(
                 state.breaker.admit(later, budget),

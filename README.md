@@ -24,6 +24,7 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | --- | --- | --- |
 | `STILEBASE_UPSTREAM` | (required) | Where your site is: `http://app:3000`, `https://origin.example.com` (a scheme and a host, no path) |
 | `STILEBASE_KEY` | | Your site key (`sbk_…`). Without one, every request passes |
+| `STILEBASE_KEY_FILE` | | A file holding the site key, read again every 30 s while no key works, every 60 s otherwise, and at once when Stilebase refuses the key: a key filled in later, or rotated, is used within a minute without a restart. `STILEBASE_KEY` wins when both are set |
 | `STILEBASE_LISTEN` | `0.0.0.0:8080` | Where the gate listens |
 | `STILEBASE_UPSTREAM_HOST` | the visitor's | The `Host` sent to your site |
 | `STILEBASE_UPSTREAM_CONNECT_TIMEOUT_MS` | `2000` | How long to wait for a connection to your site (name, TCP and TLS); past it, the site is unreachable |
@@ -31,12 +32,57 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | `STILEBASE_TRUSTED_PROXIES` | | Your own proxies in front of the gate (`10.0.0.0/8`, `fd00::/8`, separated by commas or spaces). Only from them is the IP header read; never a cloud's or CDN's shared ranges |
 | `STILEBASE_IP_HEADER` | `x-forwarded-for` | The header your proxy puts the visitor's address in |
 | `STILEBASE_PAID_BUDGET_MS` | `25000` | The most time a request carrying a payment takes in all: below your CDN's origin timeout |
-| `STILEBASE_HOLD_BUDGET_BYTES` | `67108864` | The most bytes of paid answers held at once, counted as they're read until each is sent; past it, a paid request gets `503` |
-| `STILEBASE_DRAIN_MS` | `30000` | On `SIGTERM`, how long requests under way are given to finish |
+| `STILEBASE_HOLD_BUDGET_BYTES` | a quarter of the memory | The most bytes of paid answers held at once, counted as they're read until each is sent; past it, a paid request gets `503` |
+| `STILEBASE_ORIGIN_SECRETS` | | For a CDN whose addresses are shared (CloudFront): a current and a next secret (32 to 256 characters, comma-separated) the CDN adds as `X-Stilebase-Origin`. A request carrying one is trusted like one from `STILEBASE_TRUSTED_PROXIES`; the header goes no further. Behind CloudFront, set `STILEBASE_IP_HEADER=CloudFront-Viewer-Address` |
+| `STILEBASE_HEALTH_PORT` | `8081` | The health checks' port (below), never your site's; `off` turns them off (and the image's `HEALTHCHECK` then fails) |
+| `STILEBASE_WATCHDOG_EXIT` | off | `1`: a gate whose loop stalls for 10 s exits, to be restarted |
+| `STILEBASE_HEALTH_LISTEN` | `STILEBASE_LISTEN`'s | The address the health checks listen on: a private one, where only your load balancer or orchestrator reaches it |
+| `STILEBASE_HEARTBEAT_FILE` | | A file the gate writes every second, for a timer outside it |
+| `STILEBASE_IDLE_TIMEOUT_S` | `150` | A client connection idle this long is closed: keep it above the keep-alive of whatever is in front |
+| `STILEBASE_DRAIN_IDLE_S` | `0` | On `SIGTERM`, how long idle connections are left for the client to close. `0` (a single gate, or a stop that must be quick): no wait, and its checks stay `200`. Several gates behind a load balancer or CDN: the keep-alive in front plus 5 s (65 behind CloudFront), with a stop timeout to match (below) |
 | `STILEBASE_API_URL` | `https://stilebase.com` | Where Stilebase is |
 | `STILEBASE_DISABLED` | | `1`: every request passes, nothing is asked |
 | `STILEBASE_ASSUME_HTTPS` | on | `0`: tell Stilebase the scheme the gate sees, not `https` (your site gets `X-Forwarded-Proto` as a trusted proxy set it, else this same scheme) |
 | `STILEBASE_LOG` | `info` | Log level |
+
+**Health checks**, on `STILEBASE_HEALTH_PORT`; none fails because Stilebase is down or the key isn't in yet (their
+JSON body says `key`, `stilebase` and `connected`):
+- `/healthz/live`: the gate's loop is running. The one to restart or replace a gate on (the image's `HEALTHCHECK`
+  runs `stilebase-gate health --live`).
+- `/healthz/ready`: also not draining.
+- `/healthz`: also the proxy's own port answering (for nginx and Caddy).
+- `/healthz/upstream`: also your site reachable (TCP and TLS, at most every 5 s; failing after 3 failures in a row).
+
+A stalled loop shows as `/healthz/live` failing after 5 s; with `STILEBASE_WATCHDOG_EXIT=1` the gate also exits after
+10 s. It's off by default: a gate only overloaded can look stalled, and restarting it cuts answers under way. Under
+systemd the gate sends `READY=1`, `WATCHDOG=1` and `STOPPING=1` (`Type=notify`; `WatchdogSec=` restarts it the same
+way, so set it generously, or not at all).
+
+**Stopping:** on `SIGTERM`, the readiness checks answer `503`, answers carry `Connection: close`, idle connections are
+left `STILEBASE_DRAIN_IDLE_S` to close, then requests under way finish within the paid budget. Give the stop at least
+`STILEBASE_DRAIN_IDLE_S` + 35 s (Docker's `--stop-timeout`, Compose's `stop_grace_period`, Kubernetes'
+`terminationGracePeriodSeconds`): a gate killed mid-request can cut a paid answer after its payment settled.
+
+The health port listens on `STILEBASE_HEALTH_LISTEN` (else `STILEBASE_LISTEN`'s address); publish it only where your
+load balancer or orchestrator checks it. It takes at most 4 connections at once from one client (an IPv6 address counts
+by its /64), 256 in all, of which public addresses may hold 192; each is closed within 2 s. If the port can't be
+opened, the gate says so and serves the site without its checks; a site on the same host on the health port is refused
+at start.
+
+**Behind a CDN or proxy**, each header counts only from whoever sets it:
+- `CloudFront-*` (`CloudFront-Viewer-Address`, `CloudFront-Forwarded-Proto`, `CloudFront-Viewer-Country`…): only on
+  requests carrying the origin secret, even through a load balancer of yours in between (`STILEBASE_IP_HEADER` naming
+  one needs `STILEBASE_ORIGIN_SECRETS`).
+- `X-Forwarded-For`: from either (each appends its own entry; the gate walks it from the right).
+- Any other IP header (`X-Real-IP`…), and `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Forwarded-Ssl`,
+  `X-Forwarded-Scheme`, `Forwarded`: only from
+  `STILEBASE_TRUSTED_PROXIES`. A CDN passes on whatever a visitor wrote there; behind CloudFront, forward the
+  visitor's `Host` (the `AllViewer` origin request policy) instead.
+
+From anyone else, the gate removes them (`X-Real-IP`, `True-Client-IP`, `CF-Connecting-IP`, `X-Client-IP`,
+`Fastly-Client-IP` and `X-Cluster-Client-IP` too), or sets the IP header you named to the connection's address; any of
+these spelled with underscores (`X_Real_IP`), which some servers read as the dashed name, is always removed. Without
+the visitor's address (an IP header the trusted side doesn't set), no answer is remembered for them.
 
 **What the gate answers itself** when something fails (SPEC.md section 12):
 - `502` with `Stilebase-Gate: unreachable`, only when your site couldn't be reached for a request without a payment.

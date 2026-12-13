@@ -1,16 +1,18 @@
 //! stilebase-gate: Stilebase's gate as a reverse proxy in front of a whole site (spec/SPEC.md, section 12).
 
 use stilebase_gate::config::Config;
-use stilebase_gate::{proxy, VERSION};
+use stilebase_gate::{health, proxy, VERSION};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(
-        args.first().map(String::as_str),
-        Some("--version" | "version")
-    ) {
-        println!("stilebase-gate {VERSION}");
-        return;
+    match args.first().map(String::as_str) {
+        Some("--version" | "version") => {
+            println!("stilebase-gate {VERSION}");
+            return;
+        }
+        // the container's own check (the image has no shell or curl)
+        Some("health") => std::process::exit(health::cli(&args[1..])),
+        _ => {}
     }
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -25,6 +27,16 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // without its health port the gate still serves the site (the checks it can't answer fail, never the site)
+    let health_listener = config.health_listen.and_then(|address| {
+        std::net::TcpListener::bind(address)
+            .inspect_err(|error| {
+                eprintln!(
+                    "stilebase-gate: can't serve the health checks on {address}: {error}; serving the site without them"
+                )
+            })
+            .ok()
+    });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -37,15 +49,21 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        tracing::info!(listen = %config.listen, upstream = %config.upstream, "stilebase-gate {VERSION} serving");
+        tracing::info!(
+            listen = %config.listen,
+            health = %config.health_listen.map_or("off".to_string(), |a| a.to_string()),
+            upstream = %config.upstream,
+            "stilebase-gate {VERSION} serving"
+        );
         let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler");
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("a SIGTERM handler");
         let shutdown = async move {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = terminate.recv() => {}
             }
         };
-        proxy::serve(listener, config, shutdown).await;
+        proxy::run_watched(listener, health_listener, config, shutdown).await;
     });
 }

@@ -1,6 +1,7 @@
 //! The gate's configuration, from environment variables (README.md, "Configuration").
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use http::Uri;
@@ -12,8 +13,10 @@ pub const DEFAULT_API_URL: &str = "https://stilebase.com";
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// The site key; None: every request passes (and the gate says why at start).
+    /// The site key from `STILEBASE_KEY`; None: from `key_file`, or every request passes.
     pub key: Option<SiteKey>,
+    /// `STILEBASE_KEY_FILE`: the key read from it, again and again (`keys.rs`), when `STILEBASE_KEY` is unset.
+    pub key_file: Option<PathBuf>,
     /// Why there's no key, for the warning at start.
     pub key_problem: Option<&'static str>,
     pub api_url: String,
@@ -35,8 +38,106 @@ pub struct Config {
     pub paid_budget: Duration,
     /// The most bytes of paid answers held at once.
     pub hold_budget_bytes: u64,
-    /// On SIGTERM, how long requests under way are given to finish.
-    pub drain: Duration,
+    /// `STILEBASE_ORIGIN_SECRETS`: a connection carrying one in `X-Stilebase-Origin` is a trusted peer.
+    pub origin_secrets: OriginSecrets,
+    /// Where the health checks are served.
+    /// Where the health checks listen; `None`: switched off (`STILEBASE_HEALTH_PORT=off`).
+    pub health_listen: Option<SocketAddr>,
+    /// Whether the watchdog ends a process whose loop stalled (`STILEBASE_WATCHDOG_EXIT`); otherwise it's only
+    /// reported (`/healthz/live`, systemd's watchdog).
+    pub watchdog_exit: bool,
+    /// A file the event loop touches each heartbeat, for a timer outside the process.
+    pub heartbeat_file: Option<PathBuf>,
+    /// On SIGTERM, how long idle connections are left for the client to close; zero: a single gate (no idle wait, its
+    /// checks stay `200`).
+    pub drain_idle: Duration,
+    /// A client connection idle this long is closed.
+    pub idle_timeout: Duration,
+}
+
+/// The origin secrets: never printed (`Debug` says only how many).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct OriginSecrets(pub Vec<String>);
+
+impl std::fmt::Debug for OriginSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OriginSecrets({} hidden)", self.0.len())
+    }
+}
+
+/// The longest an origin secret may be, and the shortest.
+const ORIGIN_SECRET_LENGTHS: std::ops::RangeInclusive<usize> = 32..=256;
+
+/// A cgroup's memory limit in bytes, from its v2 `memory.max` or v1 `memory.limit_in_bytes`; None: no limit.
+fn cgroup_limit(dir: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(dir.join("memory.max"))
+        .or_else(|_| std::fs::read_to_string(dir.join("memory.limit_in_bytes")))
+        .ok()?;
+    // "max", or v1's "no limit" written as a number near 2^63
+    text.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|bytes| *bytes < (1 << 62))
+}
+
+/// The process's memory limit: the smallest set on its own cgroup or any above it (`self_cgroup` is
+/// `/proc/self/cgroup`, `root` the cgroup mount).
+fn memory_limit(root: &Path, self_cgroup: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(self_cgroup).unwrap_or_default();
+    let mut limits = Vec::new();
+    for line in text.lines() {
+        // v2: "0::/system.slice/gate.service"; v1: "4:memory:/docker/abc"
+        let mut parts = line.splitn(3, ':');
+        let (Some(_), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let base = match controllers {
+            "" => root.to_path_buf(),
+            c if c.split(',').any(|c| c == "memory") => root.join("memory"),
+            _ => continue,
+        };
+        let mut dir = base.join(path.trim_start_matches('/'));
+        loop {
+            limits.extend(cgroup_limit(&dir));
+            if dir == base || !dir.pop() || !dir.starts_with(&base) {
+                break;
+            }
+        }
+    }
+    // inside a container the process's own cgroup is the mount's root
+    limits.extend(cgroup_limit(root));
+    limits.extend(cgroup_limit(&root.join("memory")));
+    limits.into_iter().min()
+}
+
+/// A quarter of the memory: the process's cgroup limit (its own or any above it) when there is one, else the host's
+/// (`meminfo`); 64 MiB where neither can be read.
+pub fn default_hold_budget(root: &Path, self_cgroup: &Path, meminfo: &Path) -> u64 {
+    let host = || {
+        let text = std::fs::read_to_string(meminfo).ok()?;
+        let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+        let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        Some(kib * 1024)
+    };
+    memory_limit(root, self_cgroup)
+        .or_else(host)
+        .map_or(64 * 1024 * 1024, |bytes| (bytes / 4).max(1024 * 1024))
+}
+
+fn seconds(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: u64,
+    zero_allowed: bool,
+) -> Result<Duration, String> {
+    match get(name).filter(|v| !v.trim().is_empty()) {
+        None => Ok(Duration::from_secs(default)),
+        Some(v) => match v.trim().parse::<u64>() {
+            Ok(s) if (s > 0 || zero_allowed) && s <= 86_400 => Ok(Duration::from_secs(s)),
+            _ => Err(format!("{name} must be a number of seconds")),
+        },
+    }
 }
 
 /// `http(s)://host[:port]`, nothing after: the upstream's and the API's form.
@@ -73,10 +174,48 @@ impl Config {
     pub fn from(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
         let raw_key = get("STILEBASE_KEY").unwrap_or_default();
         let key = parse_site_key(&raw_key);
-        let key_problem = match (&key, raw_key.trim().is_empty()) {
-            (Some(_), _) => None,
-            (None, true) => Some("STILEBASE_KEY isn't set: every request passes"),
-            (None, false) => Some("STILEBASE_KEY isn't a site key (sbk_…): every request passes"),
+        let key_file = get("STILEBASE_KEY_FILE")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let key_problem = match (&key, raw_key.trim().is_empty(), &key_file) {
+            (Some(_), _, Some(_)) => {
+                Some("STILEBASE_KEY and STILEBASE_KEY_FILE are both set: STILEBASE_KEY is used")
+            }
+            (Some(_), _, None) => None,
+            (None, true, Some(_)) => None,
+            (None, true, None) => {
+                Some("Neither STILEBASE_KEY nor STILEBASE_KEY_FILE is set: every request passes")
+            }
+            (None, false, _) => {
+                Some("STILEBASE_KEY isn't a site key (sbk_…): every request passes")
+            }
+        };
+        // a bad STILEBASE_KEY is still the key the owner chose: the file isn't read instead
+        let key_file = key_file.filter(|_| raw_key.trim().is_empty());
+        let origin_secrets: Vec<String> = get("STILEBASE_ORIGIN_SECRETS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if origin_secrets.len() > 2
+            || origin_secrets.iter().any(|s| {
+                !ORIGIN_SECRET_LENGTHS.contains(&s.len()) || http::HeaderValue::from_str(s).is_err()
+            })
+        {
+            return Err("STILEBASE_ORIGIN_SECRETS must be one or two values (current, next), each 32 to 256 visible ASCII characters, separated by a comma".into());
+        }
+        let health_port = match get("STILEBASE_HEALTH_PORT").filter(|v| !v.trim().is_empty()) {
+            None => Some(8081),
+            Some(v) if v.trim().eq_ignore_ascii_case("off") => None,
+            Some(v) => Some(
+                v.trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .ok_or("STILEBASE_HEALTH_PORT must be a port number, or off")?,
+            ),
         };
         let api_text = get("STILEBASE_API_URL").unwrap_or_default();
         let api_url = if api_text.trim().is_empty() {
@@ -114,9 +253,16 @@ impl Config {
         if http::HeaderName::from_bytes(ip_header.as_bytes()).is_err() {
             return Err("STILEBASE_IP_HEADER must be a header name".into());
         }
+        if ip_header.starts_with("cloudfront-") && origin_secrets.is_empty() {
+            return Err(format!("STILEBASE_IP_HEADER={ip_header} is read only on requests carrying the origin secret: set STILEBASE_ORIGIN_SECRETS (and the CDN's X-Stilebase-Origin header)"));
+        }
         let hold_budget_bytes =
             match get("STILEBASE_HOLD_BUDGET_BYTES").filter(|v| !v.trim().is_empty()) {
-                None => 64 * 1024 * 1024,
+                None => default_hold_budget(
+                    Path::new("/sys/fs/cgroup"),
+                    Path::new("/proc/self/cgroup"),
+                    Path::new("/proc/meminfo"),
+                ),
                 Some(v) => v
                     .trim()
                     .parse::<u64>()
@@ -124,7 +270,7 @@ impl Config {
                     .filter(|b| *b > 0)
                     .ok_or("STILEBASE_HOLD_BUDGET_BYTES must be a positive number of bytes")?,
             };
-        let listen = get("STILEBASE_LISTEN")
+        let listen: SocketAddr = get("STILEBASE_LISTEN")
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "0.0.0.0:8080".into())
             .trim()
@@ -132,6 +278,39 @@ impl Config {
             .map_err(|_| {
                 "STILEBASE_LISTEN must be an address and port, like 0.0.0.0:8080".to_string()
             })?;
+        let health_ip = match get("STILEBASE_HEALTH_LISTEN").filter(|v| !v.trim().is_empty()) {
+            None => listen.ip(),
+            Some(v) => v.trim().parse::<std::net::IpAddr>().map_err(|_| {
+                "STILEBASE_HEALTH_LISTEN must be an address, like 10.0.1.5 (the port is STILEBASE_HEALTH_PORT)".to_string()
+            })?,
+        };
+        let health_listen = health_port.map(|port| SocketAddr::new(health_ip, port));
+        if let Some(port) = health_port {
+            if port == listen.port() {
+                return Err(
+                    "STILEBASE_HEALTH_PORT must differ from STILEBASE_LISTEN's port".into(),
+                );
+            }
+            // a site on this host on the health port: the gate would take the site's port, or the site the gate's
+            let local = upstream.host().is_some_and(|h| {
+                h.eq_ignore_ascii_case("localhost")
+                    || h.trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+            });
+            let upstream_port =
+                upstream
+                    .port_u16()
+                    .unwrap_or(if upstream.scheme_str() == Some("https") {
+                        443
+                    } else {
+                        80
+                    });
+            if local && upstream_port == port {
+                return Err(format!("STILEBASE_HEALTH_PORT is {port}, your site's port on this host: set another one (or off)"));
+            }
+        }
         Ok(Config {
             key,
             key_problem,
@@ -153,7 +332,16 @@ impl Config {
             ip_header,
             paid_budget: millis(&get, "STILEBASE_PAID_BUDGET_MS", 25_000)?,
             hold_budget_bytes,
-            drain: millis(&get, "STILEBASE_DRAIN_MS", 30_000)?,
+            key_file,
+            origin_secrets: OriginSecrets(origin_secrets),
+            health_listen,
+            watchdog_exit: switched_on(get("STILEBASE_WATCHDOG_EXIT").as_deref()),
+            heartbeat_file: get("STILEBASE_HEARTBEAT_FILE")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            drain_idle: seconds(&get, "STILEBASE_DRAIN_IDLE_S", 0, true)?,
+            idle_timeout: seconds(&get, "STILEBASE_IDLE_TIMEOUT_S", 150, false)?,
         })
     }
 }
@@ -204,6 +392,99 @@ mod tests {
         assert_eq!(c.trusted_proxies.len(), 2);
         assert_eq!(c.ignored_proxies.len(), 2);
         assert_eq!(c.ip_header, "x-forwarded-for");
+    }
+
+    #[test]
+    fn the_hold_budget_is_a_quarter_of_the_memory() {
+        let dir = std::env::temp_dir().join(format!("stilebase-gate-mem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("cgroup");
+        std::fs::create_dir_all(root.join("system.slice/gate.service")).unwrap();
+        std::fs::create_dir_all(root.join("memory/docker/abc")).unwrap();
+        let meminfo = dir.join("meminfo");
+        let own = dir.join("self");
+        std::fs::write(&meminfo, "MemTotal:        8000000 kB\nMemFree: 1 kB\n").unwrap();
+        let host = 8_000_000 * 1024 / 4;
+        let budget = || default_hold_budget(&root, &own, &meminfo);
+        assert_eq!(budget(), host, "the host's, without cgroups");
+        std::fs::write(&own, "0::/system.slice/gate.service\n").unwrap();
+        std::fs::write(root.join("memory.max"), "max\n").unwrap();
+        assert_eq!(budget(), host, "v2 without a limit");
+        std::fs::write(
+            root.join("system.slice/gate.service/memory.max"),
+            "536870912\n",
+        )
+        .unwrap();
+        assert_eq!(budget(), 128 * 1024 * 1024, "a systemd unit's MemoryMax");
+        std::fs::write(root.join("system.slice/memory.max"), "268435456\n").unwrap();
+        assert_eq!(budget(), 64 * 1024 * 1024, "the smallest up the tree");
+        std::fs::write(&own, "4:cpu,memory:/docker/abc\n").unwrap();
+        std::fs::write(
+            root.join("memory/docker/abc/memory.limit_in_bytes"),
+            "9223372036854771712\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("memory.max"), "1073741824\n").unwrap();
+        assert_eq!(
+            budget(),
+            256 * 1024 * 1024,
+            "v1 without a limit, the mount's root with one (a container's)"
+        );
+        assert_eq!(
+            default_hold_budget(&dir.join("x"), &dir.join("x"), &dir.join("x")),
+            64 * 1024 * 1024
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn origin_secrets_never_print() {
+        let secret = "q".repeat(40);
+        let c = config(&[
+            ("STILEBASE_UPSTREAM", "http://app:3000"),
+            ("STILEBASE_ORIGIN_SECRETS", &secret),
+        ])
+        .unwrap();
+        assert!(!format!("{c:?}").contains(&secret));
+    }
+
+    #[test]
+    fn origin_secrets_are_long_and_at_most_two() {
+        let up = ("STILEBASE_UPSTREAM", "http://app:3000");
+        let a = "a".repeat(32);
+        let b = "b".repeat(40);
+        let both = format!("{a}, {b}");
+        assert_eq!(
+            config(&[up, ("STILEBASE_ORIGIN_SECRETS", &both)])
+                .unwrap()
+                .origin_secrets,
+            OriginSecrets(vec![a.clone(), b])
+        );
+        assert!(config(&[up, ("STILEBASE_ORIGIN_SECRETS", "short")]).is_err());
+        assert!(config(&[up, ("STILEBASE_ORIGIN_SECRETS", &format!("{a},{a},{a}"))]).is_err());
+    }
+
+    #[test]
+    fn a_key_file_unless_the_variable_is_set() {
+        let up = ("STILEBASE_UPSTREAM", "http://app:3000");
+        let c = config(&[up, ("STILEBASE_KEY_FILE", "/run/secrets/key")]).unwrap();
+        assert!(c.key.is_none() && c.key_problem.is_none());
+        assert_eq!(c.key_file.unwrap(), PathBuf::from("/run/secrets/key"));
+        let c = config(&[
+            up,
+            ("STILEBASE_KEY_FILE", "/k"),
+            ("STILEBASE_KEY", "nonsense"),
+        ])
+        .unwrap();
+        assert!(c.key_file.is_none() && c.key_problem.is_some());
+        let c = config(&[
+            up,
+            ("STILEBASE_HEALTH_PORT", "9000"),
+            ("STILEBASE_DRAIN_IDLE_S", "0"),
+        ])
+        .unwrap();
+        assert_eq!(c.health_listen.unwrap().port(), 9000);
+        assert_eq!(c.drain_idle, Duration::ZERO);
     }
 
     #[test]

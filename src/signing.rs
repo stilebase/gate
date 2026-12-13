@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use crate::protocol::js_trim;
 
 /// A site key, read: the gateway's id (as a UUID) and the signing secret (`sbsec_` + 64 hex).
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SiteKey {
     pub gateway_id: String,
     pub secret: String,
@@ -47,6 +47,15 @@ pub fn parse_site_key(key: &str) -> Option<SiteKey> {
         gateway_id,
         secret: format!("sbsec_{secret}"),
     })
+}
+
+/// Whether two secrets are the same, in time that doesn't depend on where they differ (their digests compared).
+pub fn same_secret(given: &[u8], expected: &[u8]) -> bool {
+    let (a, b) = (Sha256::digest(given), Sha256::digest(expected));
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |diff, (x, y)| diff | (x ^ y))
+        == 0
 }
 
 /// The canonical string a call is signed over (section 2).

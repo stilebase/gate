@@ -11,19 +11,18 @@ with their SHA-256 on the GitHub release, on tags `v*`), and the install guide f
 
 ## Still to build (each in its own pull request)
 
-- **The origin secret:** for a CDN whose addresses are shared (CloudFront), the IP header (`CloudFront-Viewer-Address`)
-  read from connections carrying a secret the CDN adds, compared in constant time and removed (SPEC section 12). Until
-  then, behind such a CDN, the gate sees the CDN's address.
-- **Health and lifecycle:** `/healthz/live`, `/healthz/ready`, `/healthz`, `/healthz/upstream` on their own port; the
-  watchdog; `sd_notify`; `stilebase-gate health --live` and the image's `HEALTHCHECK`.
 - **Section 12 in full:** failures before `pass` other than reading the request pass; WebSocket upgrades (a paid one
   `503`).
-- **Install keys** (`sbi_…`, SPEC section 11), `STILEBASE_DOMAIN`, `STILEBASE_KEY_FILE` re-read, Secrets Manager.
+- **Install keys** (`sbi_…`, SPEC section 11), `STILEBASE_DOMAIN(S)`, Secrets Manager (`STILEBASE_KEY_SECRET_ARN`).
 - **Capture** (SPEC section 9, AgentView): ignored until then, as SPEC allows.
 - **Upstream TLS:** the server name and certificate name from the site's host (`STILEBASE_UPSTREAM_TLS_NAME`);
   `STILEBASE_UPSTREAM_HEADERS`.
-- **The idle timeout:** hyper's `header_read_timeout` (150 s) stands in for it; check it covers a kept-alive connection
-  waiting for its next request.
-- **Forwarding headers a visitor writes:** `X-Forwarded-Host`, `X-Forwarded-Port` and `Forwarded` from a peer that
-  isn't a trusted proxy still reach the site as sent. Dropping them could break sites behind a CDN that sets them and
-  can't be trusted by range (CloudFront); it waits for the origin secret, which tells the CDN's connections apart.
+- **Health, later:** an opt-in restarter for Docker and Compose (a frozen process stops its own watchdog), and a test
+  that runs the binary out of file descriptors.
+- **A watchdog that tells a stalled loop from a busy one:** the self-exit is opt-in (`STILEBASE_WATCHDOG_EXIT`)
+  because a heartbeat queued behind a flood of requests looks the same as a stalled loop. Later: judge by progress
+  (connections accepted, answers finished) before ending the process, then consider it on by default.
+- **What the health checks say to anyone:** their body (the key's state, Stilebase's) answers whoever reaches the
+  port. Load balancers and orchestrators check from other hosts, and the install check reads the body, so the port
+  stays open by default; `STILEBASE_HEALTH_LISTEN` binds it to a private address. Later: the details only to local
+  or listed callers.

@@ -9,4 +9,8 @@ RUN cargo build --release --locked && cp target/release/stilebase-gate /stilebas
 FROM scratch
 COPY --from=build /stilebase-gate /stilebase-gate
 USER 65534:65534
+# the site's port, and the health checks' (never the site's)
+EXPOSE 8080 8081
+# exec form: the image has no shell or curl; liveness only, so load or Stilebase being down never marks it unhealthy
+HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=3 CMD ["/stilebase-gate", "health", "--live"]
 ENTRYPOINT ["/stilebase-gate"]
