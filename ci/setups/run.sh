@@ -66,6 +66,13 @@ for p in "${PROXIES[@]}"; do
   expect "$n: the gate's 402 reaches the visitor" "$(ask "$p" GET /pay)" "402|||pay"
   expect "$n: the gate's 403 reaches the visitor" "$(ask "$p" GET /blocked)" "403|||blocked"
   expect "$n: a paid page, held and settled" "$(ask "$p" GET /paid-$n "${PAID[@]}")" "200|1||the page"
+  spoofed=(-H 'X-Real-IP: 127.0.0.1' -H 'X-Forwarded-Host: evil.example' -H 'Forwarded: for=127.0.0.1' -H 'True-Client-IP: 127.0.0.1')
+  seen=$(ask "$p" GET /headers "${spoofed[@]}" | cut -d'|' -f4-)
+  # X-Real-IP the visitor's own address (the proxy sets it), never what they wrote; the rest cleared, or (Caddy's
+  # X-Forwarded-Host) set by the proxy to the host asked for
+  expect "$n: address headers a visitor writes never reach the site" \
+    "$(echo "$seen" | grep -c -e 'x-real-ip=127' -e evil -e 'forwarded=for' -e 'true-client-ip=127' || true)" "0"
+  expect "$n: ... X-Real-IP is the visitor's" "$(echo "$seen" | grep -o 'x-real-ip=[0-9.]*')" "x-real-ip=10.77.0.1"
   before=$(count /500)
   expect "$n: the site's 500 reaches the visitor" "$(ask "$p" GET /500 | cut -d'|' -f1)" "500"
   expect "$n: ... once" "$(($(count /500) - before))" "1"
@@ -90,22 +97,28 @@ sleep 3
 for p in "${PROXIES[@]}"; do
   n=${NAMES[$p]}
   expect "$n: people reach the site" "$(ask "$p" GET /c)" "200|||the page"
-  expect "$n: a payment never goes around" "$(ask "$p" GET /c "${PAID[@]}" | cut -d'|' -f1,3)" "503|5"
+  expect "$n: a payment never goes around" "$(ask "$p" GET /c "${PAID[@]}")" '503||5|{"error":"payment_outcome_unknown"}'
+  # nginx keeps the body and sends it around (nothing reached the gate); Caddy can't send a body twice: 503
+  want=$([ "$n" = nginx ] && echo "200|the page" || echo '503|{"error":"gate_failed"}')
+  expect "$n: a POST while the gate is down" "$(ask "$p" POST /post-$n -d x=1 | cut -d'|' -f1,4)" "$want"
 done
 compose start stilebase-gate >/dev/null
 wait_through_gate
 
 echo "== the gate hung (paused: connections accepted, nothing answered)"
 compose pause stilebase-gate >/dev/null
+# requests the gate took and never answered: a DELETE may have reached the site, so it's never sent again around it
+# (Caddy's asked at once, before its checks take the gate out: after that, nothing reaches the gate and a DELETE
+# rightly goes around)
+expect "caddy: a DELETE the gate took never goes around" "$(ask 8002 DELETE /e-caddy | cut -d'|' -f1,3)" "503|5"
+expect "nginx: a DELETE the gate took never goes around" "$(ask 8001 DELETE /e-nginx | cut -d'|' -f1,3)" "503|5"
+for p in nginx caddy; do expect "$p: ... the site never got it" "$(count /e-$p)" "0"; done
 for p in "${PROXIES[@]}"; do
   n=${NAMES[$p]}
   started=$SECONDS
   expect "$n: people reach the site" "$(ask "$p" GET /d)" "200|||the page"
   echo "      (within $((SECONDS - started)) s)"
   expect "$n: a payment never goes around" "$(ask "$p" GET /d "${PAID[@]}" | cut -d'|' -f1,3)" "503|5"
-  # a DELETE may have reached the site through the gate: never sent again around it
-  expect "$n: a DELETE never goes around" "$(ask "$p" DELETE /e-$n | cut -d'|' -f1)" "502"
-  expect "$n: ... the site never got it" "$(count /e-$n)" "0"
 done
 compose unpause stilebase-gate >/dev/null
 wait_through_gate

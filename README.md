@@ -109,12 +109,14 @@ Your nginx or Caddy (or load balancer) sends traffic to the gate, and your site 
 reached, never for a request carrying a payment, and never on an answer. Ready-made configurations, tested in CI
 against the real image (`ci/setups/run.sh`: the gate up, stopped, hung, and unable to reach your site):
 
-- [`examples/nginx/stilebase-gate.conf`](examples/nginx/stilebase-gate.conf). nginx has no health checks of its own:
-  run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter, so a hung gate ends itself within 10 s.
+- [`examples/nginx/stilebase-gate.conf`](examples/nginx/stilebase-gate.conf) (nginx 1.27.3 or later). nginx has no
+  health checks of its own: run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter, so a hung gate ends
+  itself within 10 s.
 - [`examples/caddy/Caddyfile`](examples/caddy/Caddyfile): Caddy checks the gate every 2 s and stops sending it
-  requests when it fails.
+  requests when it fails. Only GET and HEAD go around the gate with Caddy: while the gate is down, other methods
+  (forms, API writes) get `503` with `Retry-After`. nginx sends those around too when nothing reached the gate.
 
-Either way, the proxy's own timeouts must be longer than the gate's paid budget (`STILEBASE_PAID_BUDGET_MS`), and
+With either, run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter. Either way, the proxy's own timeouts must be longer than the gate's paid budget (`STILEBASE_PAID_BUDGET_MS`), and
 nothing in front of the gate may cache the pages it protects.
 
 ## When something fails

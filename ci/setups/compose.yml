@@ -38,6 +38,8 @@ services:
       STILEBASE_API_URL: http://stilebase:9000
       STILEBASE_UPSTREAM: http://relay:3000
       STILEBASE_TRUSTED_PROXIES: 10.77.0.0/24
+      STILEBASE_WATCHDOG_EXIT: "1"
+    restart: unless-stopped
     networks: [setups]
 
   nginx:

@@ -26,6 +26,10 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", 0))
         if length:
             self.rfile.read(length)
+        if url.path == "/headers":
+            names = ["x-real-ip", "x-forwarded-host", "forwarded", "true-client-ip"]
+            self.reply(200, "|".join(f"{n}={self.headers.get(n, '')}" for n in names).encode())
+            return
         if url.path == "/count":
             path = parse_qs(url.query).get("path", [""])[0]
             with lock:
@@ -40,7 +44,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply(200, b"the page")
 
-    do_GET = do_HEAD = do_POST = handle_one
+    do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = handle_one
 
     def log_message(self, *args) -> None:
         pass
