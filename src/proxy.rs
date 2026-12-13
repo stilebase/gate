@@ -46,12 +46,33 @@ fn is_cdn_header(name: &str) -> bool {
 
 /// Where a connection's trust comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Trust {
-    No,
-    /// From `STILEBASE_TRUSTED_PROXIES`: the owner's own proxy, which sets these headers itself.
-    Proxy,
-    /// Carrying the origin secret: the owner's CDN, which sets only its own `CloudFront-*` headers.
-    Origin,
+struct Trust {
+    /// Carrying the origin secret: through the owner's CDN, which sets only its own `CloudFront-*` headers and appends
+    /// the visitor to `X-Forwarded-For`.
+    origin: bool,
+    /// From `STILEBASE_TRUSTED_PROXIES`: the owner's own proxy, which sets the forwarding headers itself.
+    proxy: bool,
+}
+
+/// Headers a proxy puts a visitor's address in: from anyone but the owner's own proxy, a visitor's own.
+const ADDRESS_HEADERS: [&str; 3] = ["x-real-ip", "true-client-ip", "cf-connecting-ip"];
+
+impl Trust {
+    fn any(self) -> bool {
+        self.origin || self.proxy
+    }
+
+    /// Whether the IP header `name` was set by whoever is trusted: CloudFront's own only through the CDN,
+    /// `X-Forwarded-For` through either (each appends its own entry), any other only from the owner's proxy.
+    fn reads(self, name: &str) -> bool {
+        if is_cdn_header(name) {
+            self.origin
+        } else if name.eq_ignore_ascii_case("x-forwarded-for") {
+            self.any()
+        } else {
+            self.proxy
+        }
+    }
 }
 
 /// Headers about the original request a visitor could write: kept only from a trusted peer (the first three never
@@ -262,6 +283,10 @@ async fn start(
     }
     let gate = Gate::start(config.clone());
     if let Some(path) = config.key_file.clone() {
+        // read before the first request is taken: none passes unasked for want of a key the file holds
+        if let Ok(key) = keys::read_key(&path) {
+            gate.set_key(Some(key));
+        }
         tokio::spawn(keys::follow(
             gate.clone(),
             path,
@@ -563,35 +588,29 @@ impl Proxy {
             .map(|v| v.as_bytes())
             .collect();
         // one line only: a visitor's own line next to the CDN's never counts
+        let mut origin = false;
         if let [given] = given.as_slice() {
-            let mut matched = false;
             for secret in &self.config.origin_secrets.0 {
-                matched |= crate::signing::same_secret(given, secret.as_bytes());
-            }
-            if matched {
-                return Trust::Origin;
+                origin |= crate::signing::same_secret(given, secret.as_bytes());
             }
         }
         let address = peer.ip().to_canonical();
-        if self
+        let proxy = self
             .config
             .trusted_proxies
             .iter()
-            .any(|n| n.contains(address))
-        {
-            return Trust::Proxy;
-        }
-        Trust::No
+            .any(|n| n.contains(address));
+        Trust { origin, proxy }
     }
 
     /// The visitor's address (section 4): the connection's, unless the connection is trusted; only then is the IP
     /// header read.
     fn client_ip(&self, headers: &HeaderMap, peer: SocketAddr, trust: Trust) -> Option<String> {
-        if trust == Trust::No {
+        if !trust.any() {
             return Some(peer.ip().to_canonical().to_string());
         }
-        // CloudFront's headers are CloudFront's only with its secret: from a proxy of the owner's they're a visitor's
-        if is_cdn_header(&self.config.ip_header) && trust != Trust::Origin {
+        // only a header the trusted side sets: CloudFront's with its secret, others from the owner's own proxy
+        if !trust.reads(&self.config.ip_header) {
             return None;
         }
         let lines: Vec<String> = headers
@@ -808,26 +827,34 @@ impl Proxy {
             .or_else(|_| HeaderValue::from_str(&connection))
             .ok()?;
         headers.insert("x-forwarded-for", forwarded);
-        let trusted_peer = trust != Trust::No;
-        // the IP header the owner named (X-Real-IP…): from anyone but a trusted proxy, the connection's address
-        if !trusted_peer && self.config.ip_header != "x-forwarded-for" {
-            if let Ok(value) = HeaderValue::from_str(&connection) {
-                if let Ok(name) = HeaderName::from_bytes(self.config.ip_header.as_bytes()) {
-                    headers.insert(name, value);
-                }
+        // address headers a visitor wrote never reach the site: the IP header the owner named becomes the
+        // connection's address unless the trusted side set it; the others go unless the owner's proxy sent them
+        let named = self.config.ip_header.as_str();
+        if named != "x-forwarded-for" && !trust.reads(named) && !is_cdn_header(named) {
+            if let (Ok(value), Ok(name)) = (
+                HeaderValue::from_str(&connection),
+                HeaderName::from_bytes(named.as_bytes()),
+            ) {
+                headers.insert(name, value);
+            }
+        }
+        if !trust.proxy {
+            for name in ADDRESS_HEADERS.iter().filter(|n| **n != named) {
+                headers.remove(*name);
             }
         }
         // the scheme as a trusted peer said (CloudFront's own header, from the CDN that carries the secret; a proxy of
         // the owner's own passes on a visitor's); otherwise the scheme Stilebase is told (https unless
         // STILEBASE_ASSUME_HTTPS=0), never the gate's own listener's http
-        let said = match trust {
-            Trust::No => None,
-            Trust::Proxy => headers.get("x-forwarded-proto").cloned(),
-            Trust::Origin => headers
-                .get("cloudfront-forwarded-proto")
-                .or_else(|| headers.get("x-forwarded-proto"))
-                .cloned(),
-        };
+        let cdn = trust
+            .origin
+            .then(|| headers.get("cloudfront-forwarded-proto").cloned())
+            .flatten();
+        let proxy = trust
+            .proxy
+            .then(|| headers.get("x-forwarded-proto").cloned())
+            .flatten();
+        let said = cdn.or(proxy);
         let proto = said.unwrap_or_else(|| {
             HeaderValue::from_static(if self.config.assume_https {
                 "https"
@@ -836,16 +863,17 @@ impl Proxy {
             })
         });
         headers.insert("x-forwarded-proto", proto);
-        let dropped: &[&str] = match trust {
-            Trust::No => &FORWARDING,
-            // the owner's proxy sets the forwarding headers itself; CloudFront-* ones through it are a visitor's
-            Trust::Proxy => &FORWARDING[3..],
-            // a CDN sets its own CloudFront-* headers and passes on whatever else a visitor wrote (with its usual
-            // policy it forwards the visitor's Host itself)
-            Trust::Origin => &FORWARDING[..3],
-        };
-        for name in dropped {
-            headers.remove(*name);
+        // the owner's proxy sets the forwarding headers itself, a CDN passes on a visitor's (with its usual policy
+        // it forwards the visitor's Host instead); CloudFront-* ones are CloudFront's only with its secret
+        if !trust.proxy {
+            for name in &FORWARDING[..3] {
+                headers.remove(*name);
+            }
+        }
+        if !trust.origin {
+            for name in &FORWARDING[3..] {
+                headers.remove(*name);
+            }
         }
         Some(Request::from_parts(
             parts,

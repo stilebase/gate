@@ -19,3 +19,7 @@ with their SHA-256 on the GitHub release, on tags `v*`), and the install guide f
   `STILEBASE_UPSTREAM_HEADERS`.
 - **Health, later:** an opt-in restarter for Docker and Compose (a frozen process stops its own watchdog), and a test
   that runs the binary out of file descriptors.
+- **What the health checks say to anyone:** their body (the key's state, Stilebase's) answers whoever reaches the
+  port. Load balancers and orchestrators check from other hosts, and the install check reads the body, so the port
+  stays open by default; `STILEBASE_HEALTH_LISTEN` binds it to a private address. Later: the details only to local
+  or listed callers.

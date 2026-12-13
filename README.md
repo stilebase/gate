@@ -64,10 +64,16 @@ The health port listens on `STILEBASE_HEALTH_LISTEN` (else `STILEBASE_LISTEN`'s 
 load balancer or orchestrator checks it. It takes at most 4 connections at once from one address (256 in all), each
 closed within 2 s. If the port can't be opened, the gate says so and serves the site without its checks.
 
-**Behind a CDN or proxy:** `CloudFront-Viewer-Address` and `CloudFront-Forwarded-Proto` count only on requests
-carrying the origin secret, even through a load balancer of yours in between. `X-Forwarded-Host`, `X-Forwarded-Port`
-and `Forwarded` reach your site only from `STILEBASE_TRUSTED_PROXIES`: a CDN passes on whatever a visitor wrote there.
-Behind CloudFront, forward the visitor's `Host` (the `AllViewer` origin request policy) instead.
+**Behind a CDN or proxy**, each header counts only from whoever sets it:
+- `CloudFront-Viewer-Address` and `CloudFront-Forwarded-Proto`: only on requests carrying the origin secret, even
+  through a load balancer of yours in between.
+- `X-Forwarded-For`: from either (each appends its own entry; the gate walks it from the right).
+- Any other IP header (`X-Real-IP`…), and `X-Forwarded-Host`, `X-Forwarded-Port`, `Forwarded`: only from
+  `STILEBASE_TRUSTED_PROXIES`. A CDN passes on whatever a visitor wrote there; behind CloudFront, forward the
+  visitor's `Host` (the `AllViewer` origin request policy) instead.
+
+From anyone else, the gate removes them (`X-Real-IP`, `True-Client-IP` and `CF-Connecting-IP` too), or sets the IP
+header you named to the connection's address, so your site never sees an address a visitor wrote.
 
 **What the gate answers itself** when something fails (SPEC.md section 12):
 - `502` with `Stilebase-Gate: unreachable`, only when your site couldn't be reached for a request without a payment.

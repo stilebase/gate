@@ -1328,3 +1328,178 @@ async fn one_client_holding_health_connections_never_keeps_the_checks_out_for_lo
     assert_eq!(get(health, "/healthz/live", &[]).await.status, 200);
     drop(held);
 }
+
+#[tokio::test]
+async fn through_the_cdn_only_headers_it_sets_count_and_the_owners_proxy_keeps_its_own() {
+    let site = site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    // the CDN alone: a visitor's X-Real-IP is never read, and the site gets the connection's address in it
+    let cdn = gate_with(
+        KEY,
+        &api.url(),
+        &site.url(),
+        &[
+            ("STILEBASE_ORIGIN_SECRETS", SECRET),
+            ("STILEBASE_IP_HEADER", "x-real-ip"),
+        ],
+        std::future::pending(),
+    )
+    .await;
+    get(
+        cdn,
+        "/r",
+        &[
+            ("x-stilebase-origin", SECRET),
+            ("x-real-ip", "198.51.100.1"),
+            ("true-client-ip", "198.51.100.2"),
+        ],
+    )
+    .await;
+    assert_eq!(api.calls("/decide")[0].json()["client_ip"], Value::Null);
+    let sent = &site.calls("/r")[0].headers;
+    assert_eq!(sent["x-real-ip"], "127.0.0.1");
+    assert!(sent.get("true-client-ip").is_none());
+    // the CDN through the owner's load balancer: the balancer's own headers stay
+    let both = gate_with(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[
+            ("STILEBASE_ORIGIN_SECRETS", SECRET),
+            ("STILEBASE_TRUSTED_PROXIES", "127.0.0.1"),
+        ],
+        std::future::pending(),
+    )
+    .await;
+    get(
+        both,
+        "/s",
+        &[
+            ("x-stilebase-origin", SECRET),
+            ("x-forwarded-port", "443"),
+            ("x-real-ip", "203.0.113.5"),
+        ],
+    )
+    .await;
+    let sent = &site.calls("/s")[0].headers;
+    assert_eq!(sent["x-forwarded-port"], "443");
+    assert_eq!(sent["x-real-ip"], "203.0.113.5");
+}
+
+#[tokio::test]
+async fn address_headers_a_visitor_writes_never_reach_the_site() {
+    let site = site().await;
+    let gate = gate("", &closed_port().await, &site.url()).await;
+    get(
+        gate,
+        "/v",
+        &[
+            ("x-real-ip", "127.0.0.1"),
+            ("true-client-ip", "10.0.0.1"),
+            ("cf-connecting-ip", "10.0.0.2"),
+        ],
+    )
+    .await;
+    let sent = &site.calls("/v")[0].headers;
+    assert!(
+        sent.get("x-real-ip").is_none()
+            && sent.get("true-client-ip").is_none()
+            && sent.get("cf-connecting-ip").is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_file_is_read_before_the_first_request() {
+    let site = site().await;
+    let api = stilebase(
+        json!({"action": "respond", "status": 402, "body": "pay"}),
+        json!({}),
+    )
+    .await;
+    let dir = std::env::temp_dir().join(format!("stilebase-gate-key-first-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("key");
+    std::fs::write(&file, KEY).unwrap();
+    let path = file.display().to_string();
+    let gate = gate_with(
+        "",
+        &api.url(),
+        &site.url(),
+        &[("STILEBASE_KEY_FILE", path.as_str())],
+        std::future::pending(),
+    )
+    .await;
+    let got = get(gate, "/listings/2", &[("user-agent", GPTBOT)]).await;
+    assert_eq!(
+        got.status, 402,
+        "decided at once, never passed for want of the key"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_key_keeps_its_settings_while_the_new_ones_cant_be_fetched() {
+    let fetched = Arc::new(Mutex::new(0));
+    let counting = fetched.clone();
+    let api = Fake::start(move |call| {
+        if call.path.ends_with("/settings") {
+            let mut n = counting.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                json_answer(settings())
+            } else {
+                (500, vec![], vec![]) // Stilebase slow or failing just as the key is rotated
+            }
+        } else {
+            json_answer(json!({"action": "respond", "status": 402, "body": "pay"}))
+        }
+    })
+    .await;
+    let dir = std::env::temp_dir().join(format!("stilebase-gate-rotate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("key");
+    std::fs::write(&file, KEY).unwrap();
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_KEY_FILE", file.display().to_string()),
+        ("STILEBASE_API_URL", api.url()),
+        ("STILEBASE_UPSTREAM", "http://127.0.0.1:9".to_string()),
+    ]);
+    let gate =
+        stilebase_gate::gate::Gate::start(Config::from(|name| env.get(name).cloned()).unwrap());
+    let every = Duration::from_millis(200);
+    tokio::spawn(stilebase_gate::keys::follow(
+        gate.clone(),
+        file.clone(),
+        every,
+        every,
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(gate.status().connected);
+    // the same gateway, a new secret
+    let rotated = format!("sbk_8f14e45fceea467a95751e2a5e4c8a01_{}", "d".repeat(64));
+    std::fs::write(&file, rotated).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        *fetched.lock().unwrap() >= 2,
+        "the new key's settings were asked for"
+    );
+    assert!(gate.status().connected, "the gateway's settings stayed");
+    let request = stilebase_gate::protocol::GateRequest {
+        method: "GET".into(),
+        path: "/listings/2".into(),
+        scheme: "https".into(),
+        headers: vec![("user-agent".into(), GPTBOT.into())],
+        ip: Some("203.0.113.9".into()),
+    };
+    let started = std::time::Instant::now();
+    let check = gate.check(&request).await;
+    assert!(
+        matches!(check, stilebase_gate::gate::Check::Respond(ref r) if r.status == 402),
+        "{check:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "no wait for settings"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -328,7 +328,17 @@ impl Gate {
                 (KeyState::Missing, Reach::Unknown);
             return true;
         };
-        let (sender, settings) = watch::channel(Loaded::default());
+        // a rotated key (the same gateway) keeps its settings until the new key's own arrive: never a gap in which every
+        // request passes because the first fetch with the new key is slow or fails
+        let kept = current
+            .as_ref()
+            .filter(|old| old.key.gateway_id == key.gateway_id)
+            .and_then(|old| old.settings.borrow().settings.clone())
+            .map_or_else(Loaded::default, |settings| Loaded {
+                tried: true,
+                settings: Some(settings),
+            });
+        let (sender, settings) = watch::channel(kept);
         let site = Arc::new(Site {
             key,
             settings,

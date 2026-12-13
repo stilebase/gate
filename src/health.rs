@@ -137,6 +137,7 @@ pub fn sd_notify(message: &str) {
 /// `WATCHDOG=1`, and the heartbeat file's time.
 pub async fn heartbeat(health: Arc<Health>, file: Option<PathBuf>) {
     let mut every = tokio::time::interval(Duration::from_secs(1));
+    let mut written = true;
     loop {
         every.tick().await;
         health.beat();
@@ -145,7 +146,19 @@ pub async fn heartbeat(health: Arc<Health>, file: Option<PathBuf>) {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            let _ = std::fs::write(file, format!("{now}\n"));
+            // said once when writing starts failing and once when it works again: a timer reading a stale file
+            // restarts the gate, and the log says why
+            match std::fs::write(file, format!("{now}\n")) {
+                Ok(()) if !written => {
+                    tracing::info!("STILEBASE_HEARTBEAT_FILE is written again");
+                    written = true;
+                }
+                Err(error) if written => {
+                    tracing::warn!("STILEBASE_HEARTBEAT_FILE can't be written ({error}): a timer reading it sees the gate as stalled");
+                    written = false;
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -302,7 +315,9 @@ impl UpstreamTarget {
                 .ok()?;
             Some(())
         };
-        tokio::time::timeout(self.timeout, attempt)
+        // within the check's own limit, so an answer is always given
+        let limit = self.timeout.min(CHECK_LIMIT - Duration::from_millis(500));
+        tokio::time::timeout(limit, attempt)
             .await
             .ok()
             .flatten()
@@ -326,10 +341,11 @@ impl Checks {
             .is_none_or(|at| at.elapsed() >= self.upstream.every)
         {
             check.at = Some(Instant::now());
+            // counted before the attempt: one cut short (its caller gone, its connection closed) is a failure, never a
+            // check skipped while the cache says the site is fine
+            check.failures = check.failures.saturating_add(1);
             if self.upstream.reachable().await {
                 check.failures = 0;
-            } else {
-                check.failures = check.failures.saturating_add(1);
             }
         }
         check.failures < UPSTREAM_FAILURES
@@ -673,6 +689,38 @@ mod tests {
         assert_eq!(
             checks.answer("/healthz/upstream").await.unwrap().0,
             StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upstream_check_cut_short_counts_as_a_failure() {
+        // takes the connection, never answers the TLS handshake
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut kept = vec![];
+            loop {
+                kept.push(silent.accept().await.unwrap());
+            }
+        });
+        let health = Health::new();
+        health.beat();
+        let mut checks = checks(health, port).await;
+        checks.upstream.tls_name = Some("localhost".into());
+        checks.upstream.timeout = Duration::from_secs(10);
+        for _ in 0..3 {
+            // the prober gives up first (Kubernetes' 1 s default)
+            let cut = tokio::time::timeout(
+                Duration::from_millis(200),
+                checks.answer("/healthz/upstream"),
+            )
+            .await;
+            assert!(cut.is_err());
+        }
+        checks.upstream.every = Duration::from_secs(60);
+        assert_eq!(
+            checks.answer("/healthz/upstream").await.unwrap().0,
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 
