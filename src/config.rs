@@ -7,18 +7,25 @@ use std::time::Duration;
 use http::Uri;
 
 use crate::address::{parse_networks, Network};
-use crate::signing::{parse_site_key, SiteKey};
+use crate::install::{bare_domain, parse_domains, parse_key, Key};
 
 pub const DEFAULT_API_URL: &str = "https://stilebase.com";
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// The site key from `STILEBASE_KEY`; None: from `key_file`, or every request passes.
-    pub key: Option<SiteKey>,
-    /// `STILEBASE_KEY_FILE`: the key read from it, again and again (`keys.rs`), when `STILEBASE_KEY` is unset.
-    pub key_file: Option<PathBuf>,
+    /// The key (a site key or an install key) from `STILEBASE_KEY`; None: from `key_source`, or every request passes.
+    pub key: Option<Key>,
+    /// `STILEBASE_KEY_FILE` or `STILEBASE_KEY_SECRET_ARN`: the key read from it, again and again (`keys.rs`).
+    pub key_source: Option<KeySource>,
     /// Why there's no key, for the warning at start.
     pub key_problem: Option<&'static str>,
+    /// With an install key: `STILEBASE_DOMAIN`, when it's a bare domain.
+    pub domain: Option<String>,
+    /// `STILEBASE_DOMAIN` was set to something that isn't a bare domain (ignored, with a warning).
+    pub domain_ignored: bool,
+    /// With an install key: `STILEBASE_DOMAINS` (set at all, even to nothing usable: several sites), its domains and
+    /// how many entries were ignored.
+    pub domains: Option<(Vec<String>, usize)>,
     pub api_url: String,
     pub disabled: bool,
     /// Where the site is: a scheme and an authority (`http://app:3000`, `https://origin.example.com`).
@@ -53,6 +60,36 @@ pub struct Config {
     pub drain_idle: Duration,
     /// A client connection idle this long is closed.
     pub idle_timeout: Duration,
+}
+
+/// Where the key is read from while the gate runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    /// `STILEBASE_KEY_FILE`.
+    File(PathBuf),
+    /// `STILEBASE_KEY_SECRET_ARN`: the secret's ARN and its region.
+    Secret { arn: String, region: String },
+}
+
+/// A Secrets Manager secret's region, from its ARN (`arn:<partition>:secretsmanager:<region>:<account>:secret:<name>`).
+fn secret_region(arn: &str) -> Option<String> {
+    let parts: Vec<&str> = arn.splitn(7, ':').collect();
+    let [prefix, partition, service, region, account, kind, name] = parts.as_slice() else {
+        return None;
+    };
+    let region_ok = !region.is_empty()
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let ok = *prefix == "arn"
+        && partition.starts_with("aws")
+        && *service == "secretsmanager"
+        && region_ok
+        && account.len() == 12
+        && account.bytes().all(|b| b.is_ascii_digit())
+        && *kind == "secret"
+        && !name.is_empty();
+    ok.then(|| region.to_string())
 }
 
 /// The origin secrets: never printed (`Debug` says only how many).
@@ -172,27 +209,54 @@ fn millis(
 impl Config {
     /// The configuration from `get` (the environment, or a test's values). An error: the gate can't start.
     pub fn from(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
-        let raw_key = get("STILEBASE_KEY").unwrap_or_default();
-        let key = parse_site_key(&raw_key);
-        let key_file = get("STILEBASE_KEY_FILE")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let key_problem = match (&key, raw_key.trim().is_empty(), &key_file) {
-            (Some(_), _, Some(_)) => {
-                Some("STILEBASE_KEY and STILEBASE_KEY_FILE are both set: STILEBASE_KEY is used")
-            }
-            (Some(_), _, None) => None,
-            (None, true, Some(_)) => None,
-            (None, true, None) => {
-                Some("Neither STILEBASE_KEY nor STILEBASE_KEY_FILE is set: every request passes")
-            }
-            (None, false, _) => {
-                Some("STILEBASE_KEY isn't a site key (sbk_…): every request passes")
-            }
+        let set = |name: &str| {
+            get(name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
         };
-        // a bad STILEBASE_KEY is still the key the owner chose: the file isn't read instead
-        let key_file = key_file.filter(|_| raw_key.trim().is_empty());
+        let raw_key = set("STILEBASE_KEY");
+        let key_file = set("STILEBASE_KEY_FILE");
+        let secret_arn = set("STILEBASE_KEY_SECRET_ARN");
+        let sources = [raw_key.is_some(), key_file.is_some(), secret_arn.is_some()];
+        if sources.iter().filter(|s| **s).count() > 1 {
+            return Err("set one of STILEBASE_KEY, STILEBASE_KEY_FILE and STILEBASE_KEY_SECRET_ARN, not several".into());
+        }
+        let key = raw_key.as_deref().and_then(parse_key);
+        let key_source = match (key_file, secret_arn) {
+            (Some(path), _) => Some(KeySource::File(PathBuf::from(path))),
+            (_, Some(arn)) => {
+                let region = secret_region(&arn).ok_or(
+                    "STILEBASE_KEY_SECRET_ARN must be a Secrets Manager secret's ARN (arn:aws:secretsmanager:<region>:<account>:secret:<name>)",
+                )?;
+                Some(KeySource::Secret { arn, region })
+            }
+            _ => None,
+        };
+        let key_problem = match (&key, &raw_key, &key_source) {
+            (Some(_), _, _) | (None, None, Some(_)) => None,
+            (None, None, None) => Some(
+                "None of STILEBASE_KEY, STILEBASE_KEY_FILE and STILEBASE_KEY_SECRET_ARN is set: every request passes",
+            ),
+            (None, Some(_), _) => Some(
+                "STILEBASE_KEY isn't a site key (sbk_…) or an install key (sbi_…): every request passes",
+            ),
+        };
+        let domain_text = set("STILEBASE_DOMAIN");
+        let domain = domain_text.as_deref().and_then(bare_domain);
+        let domains = get("STILEBASE_DOMAINS").and_then(|value| {
+            let (listed, ignored) = parse_domains([value.as_str()]);
+            // set at all (even to nothing usable): several sites, never the key's primary
+            (!listed.is_empty() || ignored > 0).then(|| {
+                // STILEBASE_DOMAIN first; it can push the 50th out
+                let firsts: Vec<&str> = domain.iter().map(String::as_str).collect();
+                let all: Vec<&str> = firsts
+                    .into_iter()
+                    .chain(listed.iter().map(String::as_str))
+                    .collect();
+                let (combined, pushed) = parse_domains(all);
+                (combined, ignored + pushed)
+            })
+        });
         let origin_secrets: Vec<String> = get("STILEBASE_ORIGIN_SECRETS")
             .unwrap_or_default()
             .split(',')
@@ -314,6 +378,9 @@ impl Config {
         Ok(Config {
             key,
             key_problem,
+            domain_ignored: domain_text.is_some() && domain.is_none(),
+            domain,
+            domains,
             api_url,
             disabled: switched_on(get("STILEBASE_DISABLED").as_deref()),
             upstream,
@@ -332,7 +399,7 @@ impl Config {
             ip_header,
             paid_budget: millis(&get, "STILEBASE_PAID_BUDGET_MS", 25_000)?,
             hold_budget_bytes,
-            key_file,
+            key_source,
             origin_secrets: OriginSecrets(origin_secrets),
             health_listen,
             watchdog_exit: switched_on(get("STILEBASE_WATCHDOG_EXIT").as_deref()),
@@ -465,18 +532,78 @@ mod tests {
     }
 
     #[test]
-    fn a_key_file_unless_the_variable_is_set() {
+    fn the_key_from_one_place() {
         let up = ("STILEBASE_UPSTREAM", "http://app:3000");
         let c = config(&[up, ("STILEBASE_KEY_FILE", "/run/secrets/key")]).unwrap();
         assert!(c.key.is_none() && c.key_problem.is_none());
-        assert_eq!(c.key_file.unwrap(), PathBuf::from("/run/secrets/key"));
-        let c = config(&[
+        assert_eq!(
+            c.key_source,
+            Some(KeySource::File(PathBuf::from("/run/secrets/key")))
+        );
+        let both = config(&[
             up,
             ("STILEBASE_KEY_FILE", "/k"),
             ("STILEBASE_KEY", "nonsense"),
+        ]);
+        assert!(both.is_err(), "one place only");
+        let arn = "arn:aws:secretsmanager:eu-central-1:123456789012:secret:stilebase/key-AbC123";
+        let c = config(&[up, ("STILEBASE_KEY_SECRET_ARN", arn)]).unwrap();
+        assert_eq!(
+            c.key_source,
+            Some(KeySource::Secret {
+                arn: arn.into(),
+                region: "eu-central-1".into()
+            })
+        );
+        assert!(
+            config(&[up, ("STILEBASE_KEY_SECRET_ARN", "stilebase/key")]).is_err(),
+            "an ARN"
+        );
+        let install = format!(
+            "sbi_{}_{}",
+            "6f1c2b3a4d5e4f608a7b9c0d1e2f3a4b",
+            "b".repeat(64)
+        );
+        let c = config(&[
+            up,
+            ("STILEBASE_KEY", &install),
+            ("STILEBASE_DOMAIN", " Shop.Example.com "),
         ])
         .unwrap();
-        assert!(c.key_file.is_none() && c.key_problem.is_some());
+        assert!(matches!(c.key, Some(Key::Install(_))));
+        assert_eq!(c.domain.as_deref(), Some("shop.example.com"));
+        assert!(c.domains.is_none());
+        let c = config(&[
+            up,
+            ("STILEBASE_DOMAIN", "https://x.com"),
+            ("STILEBASE_DOMAINS", "a.com, b.com,bad/"),
+        ])
+        .unwrap();
+        assert!(c.domain.is_none() && c.domain_ignored);
+        assert_eq!(
+            c.domains,
+            Some((vec!["a.com".to_string(), "b.com".to_string()], 1))
+        );
+        let c = config(&[
+            up,
+            ("STILEBASE_DOMAIN", "z.com"),
+            ("STILEBASE_DOMAINS", "a.com,z.com"),
+        ])
+        .unwrap();
+        assert_eq!(
+            c.domains.unwrap().0,
+            ["z.com", "a.com"],
+            "STILEBASE_DOMAIN first, once"
+        );
+        assert_eq!(
+            config(&[up, ("STILEBASE_DOMAINS", ",, ")]).unwrap().domains,
+            None,
+            "nothing at all"
+        );
+        assert_eq!(
+            config(&[up, ("STILEBASE_DOMAINS", "bad")]).unwrap().domains,
+            Some((vec![], 1))
+        );
         let c = config(&[
             up,
             ("STILEBASE_HEALTH_PORT", "9000"),
@@ -503,13 +630,16 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            c.key.unwrap().gateway_id,
+            match c.key.unwrap() {
+                Key::Site(site) => site.gateway_id,
+                Key::Install(_) => unreachable!(),
+            },
             "8f14e45f-ceea-467a-9575-1e2a5e4c8a01"
         );
         assert_eq!(c.api_url, "http://127.0.0.1:9");
         assert!(c.disabled && !c.assume_https);
         assert!(
-            !format!("{:?}", parse_site_key(&key)).contains(&"a".repeat(64)),
+            !format!("{:?}", parse_key(&key)).contains(&"a".repeat(64)),
             "the secret never reaches a log"
         );
     }

@@ -179,6 +179,8 @@ pub struct GateRequest {
     pub headers: Headers,
     /// The visitor's address, as far as it can be trusted.
     pub ip: Option<String>,
+    /// The `Host` the request came to (an install key reports and proves it, section 11).
+    pub host: Option<String>,
 }
 
 impl GateRequest {
@@ -635,6 +637,7 @@ mod tests {
                 scheme: r["scheme"].as_str().unwrap().into(),
                 headers: pairs(&r["headers"]),
                 ip: r["client_ip"].as_str().map(str::to_string),
+                host: None,
             };
             let mut body = decide_body(&request, &settings, r["assume_https"].as_bool().unwrap());
             // `edge` is only on platforms that report it (Cloudflare): a proxy never sends it.

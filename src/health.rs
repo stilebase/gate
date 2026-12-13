@@ -374,8 +374,10 @@ impl Checks {
             "key": match status.key {
                 KeyState::Missing => "missing",
                 KeyState::Ok => "ok",
+                KeyState::Enrolling => "enrolling",
                 KeyState::Refused => "refused",
             },
+            "sites": status.sites,
             "stilebase": match status.stilebase {
                 Reach::Unknown => "unknown",
                 Reach::Ok => "ok",

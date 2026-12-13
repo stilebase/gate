@@ -23,8 +23,11 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `STILEBASE_UPSTREAM` | (required) | Where your site is: `http://app:3000`, `https://origin.example.com` (a scheme and a host, no path) |
-| `STILEBASE_KEY` | | Your site key (`sbk_…`). Without one, every request passes |
-| `STILEBASE_KEY_FILE` | | A file holding the site key, read again every 30 s while no key works, every 60 s otherwise, and at once when Stilebase refuses the key: a key filled in later, or rotated, is used within a minute without a restart. `STILEBASE_KEY` wins when both are set |
+| `STILEBASE_KEY` | | Your install key (`sbi_…`) or site key (`sbk_…`). Without one, every request passes. Set one of `STILEBASE_KEY`, `STILEBASE_KEY_FILE`, `STILEBASE_KEY_SECRET_ARN` |
+| `STILEBASE_KEY_FILE` | | A file holding the key, read again every 30 s while no key works, every 60 s otherwise, and at once when Stilebase refuses it: a key filled in later, or rotated, is used within a minute without a restart |
+| `STILEBASE_KEY_SECRET_ARN` | | An AWS Secrets Manager secret holding the key (its ARN), read as the file is. Credentials come from where the gate runs (an instance role, an ECS task role, an EKS service account, `AWS_*` variables); the role needs `secretsmanager:GetSecretValue` on the secret (and `kms:Decrypt` for a customer-managed key) |
+| `STILEBASE_DOMAIN` | | With an install key: your site's domain (`shop.example.com`). The gate reports and proves it, and decides with that domain's own site. Without it, the host of each request is reported, and a host seen only in requests waits for your yes in Stilebase |
+| `STILEBASE_DOMAINS` | | With an install key: several sites behind one gate (`a.com,b.com`, at most 50). Each request to a listed domain (or its `www.` twin) is decided with that domain's own site; any other passes, unreported |
 | `STILEBASE_LISTEN` | `0.0.0.0:8080` | Where the gate listens |
 | `STILEBASE_UPSTREAM_HOST` | the visitor's | The `Host` sent to your site |
 | `STILEBASE_UPSTREAM_CONNECT_TIMEOUT_MS` | `2000` | How long to wait for a connection to your site (name, TCP and TLS); past it, the site is unreachable |
@@ -46,7 +49,8 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | `STILEBASE_LOG` | `info` | Log level |
 
 **Health checks**, on `STILEBASE_HEALTH_PORT`; none fails because Stilebase is down or the key isn't in yet (their
-JSON body says `key`, `stilebase` and `connected`):
+JSON body says `key`: `missing`, `enrolling` (an install key without a site yet), `ok` or `refused`; `stilebase`;
+`connected`; and `sites`, how many sites the gate holds):
 - `/healthz/live`: the gate's loop is running. The one to restart or replace a gate on (the image's `HEALTHCHECK`
   runs `stilebase-gate health --live`).
 - `/healthz/ready`: also not draining.
@@ -83,6 +87,10 @@ From anyone else, the gate removes them (`X-Real-IP`, `True-Client-IP`, `CF-Conn
 `Fastly-Client-IP` and `X-Cluster-Client-IP` too), or sets the IP header you named to the connection's address; any of
 these spelled with underscores (`X_Real_IP`), which some servers read as the dashed name, is always removed. Without
 the visitor's address (an IP header the trusted side doesn't set), no answer is remembered for them.
+
+**Install keys** (SPEC.md section 11): one value for every site of your account. The gate reports the host it
+serves, answers Stilebase's check of it at `/.well-known/stilebase-verify.txt` itself, and gets that site's key from
+Stilebase. Until it has a site, every request passes. A site key rotated or a site archived is followed by itself.
 
 **What the gate answers itself** when something fails (SPEC.md section 12):
 - `502` with `Stilebase-Gate: unreachable`, only when your site couldn't be reached for a request without a payment.

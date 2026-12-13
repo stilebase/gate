@@ -14,6 +14,10 @@ use tokio::sync::watch;
 
 use crate::address::parse_ip;
 use crate::config::Config;
+use crate::install::{
+    failed_retry_seconds, listed_domain, new_nonce, normalize_host, proof_answer,
+    read_enroll_answer, site_for, EnrollSite, InstallKey, Key,
+};
 use crate::protocol::{
     decide_body, delivery, read_answer, remember_key, skipped, unknown_payment, Answer, Decision,
     GateRequest, Headers, Respond, Settings, UNKNOWN_RETRY, UNUSABLE,
@@ -198,6 +202,8 @@ struct State {
 pub enum KeyState {
     Missing,
     Ok,
+    /// An install key without a site yet: enrolling, or waiting for the owner's yes.
+    Enrolling,
     /// Stilebase answered `401`: the key was rotated or is wrong.
     Refused,
 }
@@ -215,26 +221,245 @@ pub enum Reach {
 pub struct Status {
     pub key: KeyState,
     pub stilebase: Reach,
-    /// Settings are loaded: the gate is deciding with Stilebase.
+    /// Settings are loaded for a site: the gate is deciding with Stilebase.
     pub connected: bool,
+    /// The sites (gateways) the gate holds.
+    pub sites: usize,
 }
 
-/// Everything the gate holds for one site key: a new key starts afresh (settings, remembered passes, the breaker),
-/// and a payment held under the old one still settles with it.
+/// Everything the gate keeps for one gateway (SPEC section 11, "Kept per gateway"): the site key it calls with (the
+/// newest, after a rotation), the settings, the breaker, remembered passes and decisions in flight. A payment held
+/// with a site still settles with it after the gate left it.
 pub struct Site {
-    key: SiteKey,
+    gateway_id: String,
+    key: Mutex<SiteKey>,
     settings: watch::Receiver<Loaded>,
     state: Mutex<State>,
     started: Instant,
+    /// Woken to fetch the settings now (a rotated key's own).
+    wake: tokio::sync::Notify,
+}
+
+impl Site {
+    fn key(&self) -> SiteKey {
+        self.key.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// Who holds a site: the primary (a site key's own site, or an install key's primary), or a listed domain
+/// (`STILEBASE_DOMAIN`, `STILEBASE_DOMAINS`), with when to enroll it again and the refusals followed for it.
+#[derive(Default)]
+struct Slot {
+    /// The primary's host once named; a listed domain.
+    host: Option<String>,
+    site: Option<SiteKey>,
+    /// When to enroll its host again; None: due.
+    ask_at: Option<Instant>,
+    /// The site key a refusal (`401`, `404`) last enrolled again for: once each.
+    refused_for: Option<SiteKey>,
+    /// Refusals followed, counted: one during an enroll call wins over that call's retry.
+    refusals: u64,
+    /// A refusal followed, not yet answered by a readable enroll answer begun after it.
+    unanswered: bool,
+}
+
+impl Slot {
+    fn due(&self, now: Instant) -> bool {
+        self.ask_at.is_none_or(|at| at <= now)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotId {
+    Primary,
+    Listed(usize),
+}
+
+/// A host seen while the key has no primary: when to ask about it again, and how often it was seen.
+#[derive(Clone, Copy)]
+struct Seen {
+    due: Option<Instant>,
+    seen: u64,
+}
+
+/// Hosts counted while there's no primary, and dropped hosts' waits kept.
+const MAX_HOSTS: usize = 8;
+const MAX_DROPPED: usize = 64;
+/// At most one enroll call this often.
+const ENROLL_EVERY: Duration = Duration::from_secs(10);
+/// An enroll call older than this no longer holds the next one back.
+const ENROLL_STUCK: Duration = Duration::from_millis(3_500);
+
+/// The key the gate holds and what it holds with it. A new key starts a new holding (`generation`), and an enroll
+/// call's answer applies only to the holding that made it.
+#[derive(Default)]
+struct Holding {
+    generation: u64,
+    key: Option<Key>,
+    install: Option<InstallKey>,
+    domain: Option<String>,
+    /// The listed domains, and their slots in the same order.
+    names: Vec<String>,
+    listed: Vec<Slot>,
+    /// What enroll calls carry: `STILEBASE_DOMAINS` set.
+    sent_domains: Option<Vec<String>>,
+    primary: Slot,
+    lanes: HashMap<String, Arc<Site>>,
+    /// After a failed enroll call: no enroll call, for any host, before this.
+    next_enroll_at: Option<Instant>,
+    /// The last enroll call started, and whether one is out.
+    enroll_at: Option<Instant>,
+    enrolling: bool,
+    /// The process's first enroll call: when it started, and its end.
+    first_enroll: Option<(Instant, watch::Receiver<bool>)>,
+    /// Hosts seen while there's no primary, least recently seen first.
+    hosts: Vec<(String, Seen)>,
+    dropped: VecDeque<(String, Option<Instant>)>,
+    /// The configured key was refused (a site key's call, or the install key's enroll call, answered `401`).
+    refused: bool,
+}
+
+impl Holding {
+    fn slot(&self, id: SlotId) -> &Slot {
+        match id {
+            SlotId::Primary => &self.primary,
+            SlotId::Listed(i) => &self.listed[i],
+        }
+    }
+
+    fn slot_mut(&mut self, id: SlotId) -> &mut Slot {
+        match id {
+            SlotId::Primary => &mut self.primary,
+            SlotId::Listed(i) => &mut self.listed[i],
+        }
+    }
+
+    /// The slots enroll answers fill. With `STILEBASE_DOMAIN` or `STILEBASE_DOMAINS`, never the primary.
+    fn slots(&self) -> Vec<SlotId> {
+        let listed = (0..self.listed.len()).map(SlotId::Listed);
+        if self.domain.is_some() || self.sent_domains.is_some() {
+            listed.collect()
+        } else {
+            std::iter::once(SlotId::Primary).chain(listed).collect()
+        }
+    }
+
+    fn listed_id(&self, domain: &str) -> Option<SlotId> {
+        self.names
+            .iter()
+            .position(|n| n == domain)
+            .map(SlotId::Listed)
+    }
+
+    /// The slot deciding requests that aren't to a listed domain: `STILEBASE_DOMAIN`'s own site, else the primary.
+    fn fallback(&self) -> SlotId {
+        self.domain
+            .as_deref()
+            .and_then(|d| self.listed_id(d))
+            .unwrap_or(SlotId::Primary)
+    }
+
+    fn lane_of(&self, id: SlotId) -> Option<Arc<Site>> {
+        let site = self.slot(id).site.as_ref()?;
+        self.lanes.get(&site.gateway_id).cloned()
+    }
+
+    fn keep_dropped(&mut self, host: &str, due: Option<Instant>) {
+        self.dropped.retain(|(h, _)| h != host);
+        self.dropped.push_back((host.to_string(), due));
+        if self.dropped.len() > MAX_DROPPED {
+            self.dropped.pop_front();
+        }
+    }
+
+    /// Counts a host seen while there's no primary; a ninth drops another (never the one just seen).
+    fn see(&mut self, host: &str, now: Instant) {
+        let known = match self.hosts.iter().position(|(h, _)| h == host) {
+            Some(i) => self.hosts.remove(i).1,
+            None => Seen {
+                due: self
+                    .dropped
+                    .iter()
+                    .find(|(h, _)| h == host)
+                    .and_then(|(_, due)| *due),
+                seen: 0,
+            },
+        };
+        self.hosts.push((
+            host.to_string(),
+            Seen {
+                due: known.due,
+                seen: known.seen + 1,
+            },
+        ));
+        if self.hosts.len() > MAX_HOSTS {
+            // the one seen least often, one already asked about before one due among those, then the least recent
+            let mut out = None;
+            let mut rank = u64::MAX;
+            for (i, (h, seen)) in self.hosts.iter().enumerate() {
+                if h == host {
+                    continue;
+                }
+                let due = seen.due.is_none_or(|at| at <= now);
+                let r = seen.seen.saturating_mul(2) + u64::from(due);
+                if r < rank {
+                    (out, rank) = (Some(i), r);
+                }
+            }
+            if let Some(i) = out {
+                let (h, seen) = self.hosts.remove(i);
+                self.keep_dropped(&h, seen.due);
+            }
+        }
+    }
+
+    /// The host to report: a due one seen most often, the most recently seen of those.
+    fn most_seen(&self, now: Instant) -> Option<String> {
+        let mut out = None;
+        let mut most = 0;
+        for (h, seen) in &self.hosts {
+            if seen.due.is_none_or(|at| at <= now) && seen.seen >= most {
+                (out, most) = (Some(h.clone()), seen.seen);
+            }
+        }
+        out
+    }
+
+    /// The host to report now: a refused listed domain, the request's own listed domain without a site, listed
+    /// domains without a site, then those with one, then the primary's host or, while there's no primary, the host
+    /// seen most.
+    fn enroll_target(&self, holder: SlotId, now: Instant) -> Option<String> {
+        let listed = || self.listed.iter();
+        if let Some(s) = listed().find(|s| s.unanswered && s.due(now)) {
+            return s.host.clone();
+        }
+        let own = self.slot(holder);
+        if holder != SlotId::Primary && own.site.is_none() && own.due(now) {
+            return own.host.clone();
+        }
+        if let Some(s) = listed().find(|s| s.site.is_none() && s.due(now)) {
+            return s.host.clone();
+        }
+        if let Some(s) = listed().find(|s| s.site.is_some() && s.due(now)) {
+            return s.host.clone();
+        }
+        if self.domain.is_some() || self.sent_domains.is_some() {
+            return None;
+        }
+        if self.primary.site.is_some() {
+            return self.primary.host.clone().filter(|_| self.primary.due(now));
+        }
+        self.most_seen(now)
+    }
 }
 
 pub struct Gate {
     config: Config,
     client: HttpsClient,
-    site: Mutex<Option<Arc<Site>>>,
-    status: Mutex<(KeyState, Reach)>,
+    holding: Mutex<Holding>,
+    reach: Mutex<Reach>,
     warned: Mutex<HashMap<String, Instant>>,
-    /// Woken when Stilebase refuses the key (`401`): its file is read again at once (`keys.rs`).
+    /// Woken when Stilebase refuses the configured key (`401`): its file or secret is read again at once (`keys.rs`).
     pub refused: tokio::sync::Notify,
 }
 
@@ -268,30 +493,61 @@ fn https_client() -> HttpsClient {
         .build(https)
 }
 
-/// A call's outcome: the HTTP status and the body read as JSON (Null when it isn't), or None when there was no answer.
-async fn call(
+/// A call's outcome: the HTTP status, its `Retry-After`, and the body read as JSON (Null when it isn't), or None
+/// when there was no answer.
+async fn call_with_headers(
     client: HttpsClient,
     request: Option<http::Request<Full<Bytes>>>,
-) -> Option<(u16, Value)> {
+) -> Option<(u16, Option<String>, Value)> {
     let answer = client.request(request?).await.ok()?;
     let status = answer.status().as_u16();
+    let retry_after = answer
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let body = Limited::new(answer.into_body(), MAX_ANSWER)
         .collect()
         .await
         .ok()?
         .to_bytes();
-    Some((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+    Some((
+        status,
+        retry_after,
+        serde_json::from_slice(&body).unwrap_or(Value::Null),
+    ))
+}
+
+async fn call(
+    client: HttpsClient,
+    request: Option<http::Request<Full<Bytes>>>,
+) -> Option<(u16, Value)> {
+    call_with_headers(client, request)
+        .await
+        .map(|(status, _, value)| (status, value))
+}
+
+/// The proof's answer (SPEC section 11): never cached, never another's.
+fn proof_response(body: String) -> Check {
+    Check::Respond(Respond {
+        status: 200,
+        headers: vec![
+            ("content-type".into(), "text/plain; charset=utf-8".into()),
+            ("cache-control".into(), "no-store".into()),
+        ],
+        body: body.into_bytes(),
+    })
 }
 
 impl Gate {
-    /// A gate for `config`, with `STILEBASE_KEY` if it holds one (a key file is followed by `keys.rs`).
+    /// A gate for `config`, with `STILEBASE_KEY` if it holds one (a key file or secret is followed by `keys.rs`).
     pub fn start(config: Config) -> Arc<Gate> {
         let key = config.key.clone();
         let gate = Arc::new(Gate {
             config,
             client: https_client(),
-            site: Mutex::default(),
-            status: Mutex::new((KeyState::Missing, Reach::Unknown)),
+            holding: Mutex::default(),
+            reach: Mutex::new(Reach::Unknown),
             warned: Mutex::default(),
             refused: tokio::sync::Notify::new(),
         });
@@ -312,93 +568,256 @@ impl Gate {
         &self.config
     }
 
-    /// Runs with `key` from now on: a different key starts a new site (its settings fetched in the background), None
-    /// lets every request pass. Whether it changed.
-    pub fn set_key(self: &Arc<Self>, key: Option<SiteKey>) -> bool {
+    fn holding(&self) -> std::sync::MutexGuard<'_, Holding> {
+        self.holding.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs with `key` from now on, None letting every request pass. A site key for the gateway already held (a
+    /// rotation) keeps its settings and state until the new key's settings arrive; an install key with the same id
+    /// keeps the sites it found. Whether anything changed.
+    pub fn set_key(self: &Arc<Self>, key: Option<Key>) -> bool {
         if self.config.disabled {
             return false;
         }
-        let mut current = self.site.lock().unwrap_or_else(|e| e.into_inner());
-        if current.as_ref().map(|s| &s.key) == key.as_ref() {
+        let mut h = self.holding();
+        if h.key == key {
             return false;
         }
-        let Some(key) = key else {
-            *current = None;
-            *self.status.lock().unwrap_or_else(|e| e.into_inner()) =
-                (KeyState::Missing, Reach::Unknown);
-            return true;
-        };
-        // a rotated key (the same gateway) keeps its settings until the new key's own arrive: never a gap in which every
-        // request passes because the first fetch with the new key is slow or fails
-        let kept = current
-            .as_ref()
-            .filter(|old| old.key.gateway_id == key.gateway_id)
-            .and_then(|old| old.settings.borrow().settings.clone())
-            .map_or_else(Loaded::default, |settings| Loaded {
-                tried: true,
-                settings: Some(settings),
+        match key {
+            None => {
+                let generation = h.generation + 1;
+                *h = Holding {
+                    generation,
+                    ..Holding::default()
+                };
+            }
+            Some(Key::Site(site)) => {
+                let same = h.install.is_none()
+                    && h.primary
+                        .site
+                        .as_ref()
+                        .is_some_and(|s| s.gateway_id == site.gateway_id);
+                if !same {
+                    let generation = h.generation + 1;
+                    *h = Holding {
+                        generation,
+                        ..Holding::default()
+                    };
+                    if self.config.domains.is_some() {
+                        self.report("STILEBASE_DOMAINS needs an install key (sbi_…): every request is decided with this site key's site");
+                    }
+                }
+                h.key = Some(Key::Site(site.clone()));
+                h.refused = false;
+                self.hold(&mut h, SlotId::Primary, Some(site));
+            }
+            Some(Key::Install(install)) => {
+                let same = h
+                    .install
+                    .as_ref()
+                    .is_some_and(|i| i.key_id == install.key_id);
+                if same {
+                    // a new secret for the same key: the sites it found stay, and it may enroll again at once
+                    h.next_enroll_at = None;
+                    h.primary.ask_at = None;
+                    for slot in &mut h.listed {
+                        slot.ask_at = None;
+                    }
+                } else {
+                    let generation = h.generation + 1;
+                    *h = self.install_holding(generation);
+                }
+                h.key = Some(Key::Install(install.clone()));
+                h.install = Some(install);
+                h.refused = false;
+            }
+        }
+        true
+    }
+
+    /// A fresh holding for an install key: its listed domains from the configuration (warnings said once).
+    fn install_holding(&self, generation: u64) -> Holding {
+        let config = &self.config;
+        if config.domain_ignored {
+            self.report("STILEBASE_DOMAIN isn't a bare domain (like example.com): each request's host is reported instead");
+        }
+        let mut names: Vec<String> = config.domain.iter().cloned().collect();
+        let mut sent_domains = None;
+        if let Some((domains, ignored)) = &config.domains {
+            if *ignored > 0 {
+                self.report(&format!("STILEBASE_DOMAINS: {ignored} entries ignored (not bare domains like example.com, or past the 50th)"));
+            }
+            names = domains.clone();
+            sent_domains = Some(domains.clone());
+        }
+        let listed = names
+            .iter()
+            .map(|name| Slot {
+                host: Some(name.clone()),
+                ..Slot::default()
+            })
+            .collect();
+        Holding {
+            generation,
+            domain: config.domain.clone(),
+            names,
+            listed,
+            sent_domains,
+            ..Holding::default()
+        }
+    }
+
+    /// Sets a slot's site: its gateway's lane made if new, given the newest key (every slot on it follows), and the
+    /// lane of a gateway no slot names any more dropped (a decision of it in flight then decides its own request only).
+    fn hold(self: &Arc<Self>, h: &mut Holding, id: SlotId, site: Option<SiteKey>) {
+        let old = std::mem::replace(&mut h.slot_mut(id).site, site.clone());
+        let old_gateway = old.as_ref().map(|s| s.gateway_id.clone());
+        if old_gateway != site.as_ref().map(|s| s.gateway_id.clone()) {
+            h.slot_mut(id).refused_for = None;
+        }
+        if let Some(site) = &site {
+            match h.lanes.get(&site.gateway_id) {
+                None => {
+                    let lane = self.new_site(site.clone(), None);
+                    h.lanes.insert(site.gateway_id.clone(), lane);
+                }
+                Some(lane) => {
+                    let mut key = lane.key.lock().unwrap_or_else(|e| e.into_inner());
+                    if *key != *site {
+                        *key = site.clone();
+                        drop(key);
+                        lane.wake.notify_one();
+                    }
+                }
+            }
+            for other in h.slots().into_iter().chain([SlotId::Primary]) {
+                let slot = h.slot_mut(other);
+                if slot
+                    .site
+                    .as_ref()
+                    .is_some_and(|s| s.gateway_id == site.gateway_id && s != site)
+                {
+                    slot.site = Some(site.clone());
+                }
+            }
+        }
+        if let Some(gone) = old_gateway {
+            let named = h.slots().into_iter().chain([SlotId::Primary]).any(|other| {
+                h.slot(other)
+                    .site
+                    .as_ref()
+                    .is_some_and(|s| s.gateway_id == gone)
             });
-        let (sender, settings) = watch::channel(kept);
+            if !named {
+                h.lanes.remove(&gone);
+            }
+        }
+    }
+
+    /// A lane for `key`'s gateway, its settings fetched in the background (`kept`: settings to start from).
+    fn new_site(self: &Arc<Self>, key: SiteKey, kept: Option<Arc<Settings>>) -> Arc<Site> {
+        let loaded = kept.map_or_else(Loaded::default, |settings| Loaded {
+            tried: true,
+            settings: Some(settings),
+        });
+        let (sender, settings) = watch::channel(loaded);
         let site = Arc::new(Site {
-            key,
+            gateway_id: key.gateway_id.clone(),
+            key: Mutex::new(key),
             settings,
             state: Mutex::default(),
             started: Instant::now(),
+            wake: tokio::sync::Notify::new(),
         });
         tokio::spawn(Gate::refresh(
             Arc::downgrade(self),
             Arc::downgrade(&site),
             sender,
         ));
-        *current = Some(site);
-        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = (KeyState::Ok, Reach::Unknown);
-        true
-    }
-
-    fn current(&self) -> Option<Arc<Site>> {
-        self.site.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        site
     }
 
     pub fn status(&self) -> Status {
-        let (key, stilebase) = *self.status.lock().unwrap_or_else(|e| e.into_inner());
-        let connected = self
-            .current()
-            .is_some_and(|site| site.settings.borrow().settings.is_some());
+        let h = self.holding();
+        let connected = h
+            .lanes
+            .values()
+            .any(|site| site.settings.borrow().settings.is_some());
+        let key = match (&h.key, h.refused) {
+            (None, _) => KeyState::Missing,
+            (Some(_), true) => KeyState::Refused,
+            (Some(Key::Install(_)), false) if h.lanes.is_empty() => KeyState::Enrolling,
+            (Some(_), false) => KeyState::Ok,
+        };
+        let sites = h.lanes.len();
+        drop(h);
         Status {
             key,
-            stilebase,
+            stilebase: *self.reach.lock().unwrap_or_else(|e| e.into_inner()),
             connected,
+            sites,
         }
     }
 
-    /// Notes how a call to Stilebase went, for the health checks; a `401` wakes the key's file to be read again.
-    fn heard(&self, site: &Site, answer: Option<u16>) {
-        if !self.is_current(site) {
-            return;
-        }
-        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        status.1 = if answer.is_some() {
+    /// Notes how a call to Stilebase signed with `key` went: for the health checks, and a refused or gone site key
+    /// followed (SPEC section 11).
+    fn heard(self: &Arc<Self>, key: &SiteKey, answer: Option<u16>) {
+        *self.reach.lock().unwrap_or_else(|e| e.into_inner()) = if answer.is_some() {
             Reach::Ok
         } else {
             Reach::Failing
         };
         match answer {
-            Some(401) => {
-                status.0 = KeyState::Refused;
-                drop(status);
-                self.report("Stilebase refused the site key (401): rotated, or wrong");
-                self.refused.notify_one();
-            }
-            Some(200) => status.0 = KeyState::Ok,
+            Some(status @ (401 | 404)) => self.site_refused(key, status),
+            Some(200) => self.accepted(key),
             _ => {}
         }
     }
 
-    fn is_current(&self, site: &Site) -> bool {
-        self.site
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
+    /// A call with a site key was refused (`401`: rotated) or its site is gone (`404`: archived). With a site key of
+    /// the gate's own, a `401` has the key read again; with an install key's, each slot holding it enrolls again as
+    /// soon as the key may, once for each key held.
+    fn site_refused(self: &Arc<Self>, key: &SiteKey, status: u16) {
+        let mut h = self.holding();
+        if h.install.is_none() {
+            if status == 401 && h.primary.site.as_ref() == Some(key) {
+                h.refused = true;
+                drop(h);
+                self.report("Stilebase refused the site key (401): rotated, or wrong");
+                self.refused.notify_one();
+            }
+            return;
+        }
+        for id in h.slots() {
+            let slot = h.slot_mut(id);
+            if slot.site.as_ref() != Some(key) || slot.refused_for.as_ref() == Some(key) {
+                continue;
+            }
+            slot.refused_for = Some(key.clone());
+            slot.refusals += 1;
+            slot.unanswered = true;
+            slot.ask_at = None;
+        }
+    }
+
+    /// A call signed with the site key was answered: a later refusal of it is new, and followed.
+    fn accepted(&self, key: &SiteKey) {
+        let mut h = self.holding();
+        if h.install.is_none() && h.primary.site.as_ref() == Some(key) {
+            h.refused = false;
+        }
+        for id in h.slots() {
+            let slot = h.slot_mut(id);
+            if slot.refused_for.as_ref() == Some(key) {
+                slot.refused_for = None;
+            }
+        }
+    }
+
+    fn holds(&self, site: &Site) -> bool {
+        self.holding()
+            .lanes
+            .get(&site.gateway_id)
             .is_some_and(|s| std::ptr::eq(Arc::as_ptr(s), site))
     }
 
@@ -420,20 +839,20 @@ impl Gate {
 
     fn signed(
         &self,
-        key: &SiteKey,
+        secret: &str,
         method: &str,
         path: &str,
         body: Vec<u8>,
-        settings_call: bool,
+        client_header: bool,
     ) -> Option<http::Request<Full<Bytes>>> {
         let mut request = http::Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.config.api_url))
             .header("content-type", "application/json");
-        for (name, value) in signed_headers(&key.secret, epoch_seconds(), method, path, &body) {
+        for (name, value) in signed_headers(secret, epoch_seconds(), method, path, &body) {
             request = request.header(name, value);
         }
-        if settings_call {
+        if client_header {
             request = request.header(
                 "Stilebase-Client",
                 format!("stilebase-gate/{} gate/proxy", crate::VERSION),
@@ -442,7 +861,8 @@ impl Gate {
         request.body(Full::new(Bytes::from(body))).ok()
     }
 
-    /// Fetches a site's settings, then again every `refresh_seconds` (section 3), while it's the gate's site.
+    /// Fetches a site's settings, then again every `refresh_seconds` (section 3), while the gate holds the site; at
+    /// once when woken (a rotated key).
     async fn refresh(
         gate: std::sync::Weak<Gate>,
         site: std::sync::Weak<Site>,
@@ -452,21 +872,24 @@ impl Gate {
             let (Some(g), Some(s)) = (gate.upgrade(), site.upgrade()) else {
                 return;
             };
-            if !g.is_current(&s) {
+            if !g.holds(&s) {
                 return;
             }
-            let path = format!("/v1/gate/sites/{}/settings", s.key.gateway_id);
-            let request = g.signed(&s.key, "GET", &path, vec![], true);
+            let key = s.key();
+            let path = format!("/v1/gate/sites/{}/settings", key.gateway_id);
+            let request = g.signed(&key.secret, "GET", &path, vec![], true);
             let answer = tokio::time::timeout(SETTINGS_WAIT, call(g.client.clone(), request))
                 .await
                 .ok()
                 .flatten();
-            g.heard(&s, answer.as_ref().map(|(status, _)| *status));
+            g.heard(&key, answer.as_ref().map(|(status, _)| *status));
             let current = sender.borrow().settings.clone();
             let settings = match answer {
                 Some((200, body)) if body.is_object() => Settings::parse(&body).map(Arc::new),
                 Some((404, _)) => {
-                    g.report("Stilebase doesn't know this site key's gateway (404): every request passes");
+                    g.report(
+                        "Stilebase doesn't know this site key's gateway (404): its requests pass",
+                    );
                     None
                 }
                 Some((status, _)) => {
@@ -487,26 +910,278 @@ impl Gate {
                 tried: true,
                 settings,
             });
-            drop((g, s));
-            tokio::time::sleep(Duration::from_secs(every.min(86_400))).await;
+            let wait = tokio::time::sleep(Duration::from_secs(every.min(86_400)));
+            let woken = s.wake.notified();
+            drop(g);
+            tokio::select! {
+                () = wait => {}
+                () = woken => {}
+            }
+            drop(s);
         }
     }
 
-    /// A site's settings, waiting for the first fetch at most until 3 s after the site started.
-    async fn settings_of(site: &Site) -> Option<Arc<Settings>> {
+    /// A site's settings, waiting for the first fetch at most until `deadline`.
+    async fn settings_of(site: &Site, deadline: Instant) -> Option<Arc<Settings>> {
         let mut settings = site.settings.clone();
-        let deadline = site.started + SETTINGS_WAIT;
         let _ = tokio::time::timeout_at(deadline.into(), settings.wait_for(|l| l.tried)).await;
         let loaded = settings.borrow().clone();
         loaded.settings
     }
 
-    /// What to do with this request (section 6).
-    pub async fn check(&self, request: &GateRequest) -> Check {
-        let Some(site) = self.current() else {
+    /// Reports a host when one is due (SPEC section 11): one call at a time, at most one every 10 s. `seen`: the
+    /// request's host when the primary decides it (counted while there's no primary); `holder`: the request's slot.
+    fn enroll(self: &Arc<Self>, h: &mut Holding, seen: Option<&str>, holder: SlotId, now: Instant) {
+        if let Some(host) = seen {
+            if h.primary.site.is_none() {
+                h.see(host, now);
+            }
+        }
+        if h.next_enroll_at.is_some_and(|at| now < at) {
+            return;
+        }
+        if h.enrolling
+            && h.enroll_at
+                .is_some_and(|at| now.duration_since(at) < ENROLL_STUCK)
+        {
+            return;
+        }
+        if h.enroll_at
+            .is_some_and(|at| now.duration_since(at) < ENROLL_EVERY)
+        {
+            return;
+        }
+        let Some(target) = h.enroll_target(holder, now) else {
+            return;
+        };
+        let Some(install) = h.install.clone() else {
+            return;
+        };
+        h.enroll_at = Some(now);
+        h.enrolling = true;
+        let (done, finished) = watch::channel(false);
+        if h.first_enroll.is_none() {
+            h.first_enroll = Some((now, finished));
+        }
+        let generation = h.generation;
+        let gate = self.clone();
+        tokio::spawn(async move {
+            gate.enroll_call(install, target, generation).await;
+            done.send_replace(true);
+        });
+    }
+
+    async fn enroll_call(self: &Arc<Self>, install: InstallKey, host: String, generation: u64) {
+        // each slot's refusals as the call starts: this call answers a refusal followed (if no newer one comes)
+        let (before, own, sent_domains) = {
+            let h = self.holding();
+            let before: Vec<(SlotId, u64, bool)> = h
+                .slots()
+                .into_iter()
+                .map(|id| (id, h.slot(id).refusals, h.slot(id).unanswered))
+                .collect();
+            (before, h.listed_id(&host), h.sent_domains.clone())
+        };
+        let mut body = serde_json::json!({
+            "host": host,
+            "nonce": new_nonce(),
+            // a request's Host is the visitor's: never a first site by its check alone
+            "source": if own.is_some() { "domain" } else { "request" },
+        });
+        if let Some(domains) = sent_domains {
+            body["domains"] = Value::from(domains);
+        }
+        let path = format!("/v1/gate/keys/{}/enroll", install.key_id);
+        let request = self.signed(
+            &install.secret,
+            "POST",
+            &path,
+            body.to_string().into_bytes(),
+            true,
+        );
+        let answer = tokio::time::timeout(
+            SETTINGS_WAIT,
+            call_with_headers(self.client.clone(), request),
+        )
+        .await
+        .ok()
+        .flatten();
+        *self.reach.lock().unwrap_or_else(|e| e.into_inner()) = if answer.is_some() {
+            Reach::Ok
+        } else {
+            Reach::Failing
+        };
+        let mut failed = true;
+        let mut read = None;
+        let ask_again = match &answer {
+            Some((200, retry_after, value)) => {
+                let enrolled = read_enroll_answer(value);
+                failed = !enrolled.readable;
+                if failed {
+                    self.report("Stilebase's answer to the install key's enroll call isn't one this version reads");
+                    failed_retry_seconds(200, retry_after.as_deref())
+                } else {
+                    let seconds = enrolled.ask_again_seconds;
+                    read = Some(enrolled);
+                    seconds
+                }
+            }
+            Some((status, retry_after, _)) => {
+                self.report(&format!(
+                    "Stilebase answered the install key's enroll call {status}"
+                ));
+                failed_retry_seconds(*status, retry_after.as_deref())
+            }
+            None => {
+                self.report("Stilebase's enroll call got no answer");
+                failed_retry_seconds(0, None)
+            }
+        };
+        let refused_key = matches!(answer, Some((401, _, _)));
+        let mut h = self.holding();
+        if h.generation != generation {
+            return; // another key since: this answer is about a key the gate no longer holds
+        }
+        h.enrolling = false;
+        if refused_key {
+            h.refused = true;
+        } else if answer.is_some() {
+            h.refused = false;
+        }
+        if let Some(answer) = &read {
+            for &(id, refusals, unanswered) in &before {
+                let named: Option<EnrollSite> = if id == SlotId::Primary {
+                    answer.primary.clone()
+                } else {
+                    let slot_host = h.slot(id).host.clone().unwrap_or_default();
+                    site_for(&answer.sites, &slot_host).cloned().or_else(|| {
+                        (Some(id) == own)
+                            .then(|| answer.own.clone())
+                            .flatten()
+                            .map(|key| EnrollSite {
+                                host: slot_host.clone(),
+                                key,
+                            })
+                    })
+                };
+                let slot = h.slot(id);
+                let answers = unanswered
+                    && slot.refusals == refusals
+                    && (id == SlotId::Primary || Some(id) == own);
+                match named {
+                    Some(named) => {
+                        if slot.site.as_ref() != Some(&named.key) {
+                            self.hold(&mut h, id, Some(named.key.clone()));
+                        }
+                        if id == SlotId::Primary {
+                            h.primary.host = Some(named.host);
+                        }
+                    }
+                    None if answers && slot.site.is_some() => {
+                        self.hold(&mut h, id, None);
+                        let slot = h.slot_mut(id);
+                        slot.refused_for = None;
+                        slot.ask_at = None;
+                        if id == SlotId::Primary {
+                            slot.host = None;
+                        }
+                    }
+                    None => {}
+                }
+                if answers {
+                    h.slot_mut(id).unanswered = false;
+                }
+            }
+        }
+        let now = Instant::now();
+        let at = now + Duration::from_secs(ask_again);
+        if failed {
+            h.next_enroll_at = Some(at);
+        }
+        if let Some((_, seen)) = h.hosts.iter_mut().find(|(known, _)| *known == host) {
+            seen.due = Some(at);
+        } else if own.is_none() && h.domain.is_none() && h.primary.site.is_none() {
+            h.keep_dropped(&host, Some(at));
+        }
+        for &(id, refusals, _) in &before {
+            let slot = h.slot(id);
+            // a refusal followed while this call was out wins over its retry: asked again
+            if slot.refusals != refusals {
+                continue;
+            }
+            let named = slot.site.is_some() && !slot.unanswered && slot.due(now);
+            let primary_own = id == SlotId::Primary
+                && slot.site.is_some()
+                && slot.host.as_deref() == Some(host.as_str());
+            if Some(id) == own || named || primary_own {
+                h.slot_mut(id).ask_at = Some(at);
+            }
+        }
+        drop(h);
+        if refused_key {
+            self.report("Stilebase refused the install key (401): rotated, or wrong");
+            self.refused.notify_one();
+        }
+    }
+
+    /// What to do with this request (sections 6 and 11).
+    pub async fn check(self: &Arc<Self>, request: &GateRequest) -> Check {
+        if self.config.disabled {
+            return PASS;
+        }
+        // which site decides it, and the host reported with an install key
+        let (holder, host, first) = {
+            let mut h = self.holding();
+            match &h.key {
+                None => return PASS,
+                Some(Key::Site(_)) => (SlotId::Primary, None, None),
+                Some(Key::Install(install)) => {
+                    let secret = install.secret.clone();
+                    let given = normalize_host(request.host.as_deref().unwrap_or_default());
+                    let listed = if h.names.is_empty() {
+                        None
+                    } else {
+                        listed_domain(&given, &h.names)
+                    };
+                    let holder = listed
+                        .as_deref()
+                        .and_then(|d| h.listed_id(d))
+                        .unwrap_or_else(|| h.fallback());
+                    // several sites, no STILEBASE_DOMAIN: a host not listed passes, never reported nor proved
+                    if holder == SlotId::Primary && h.sent_domains.is_some() {
+                        return PASS;
+                    }
+                    let host = listed.or_else(|| h.domain.clone()).unwrap_or(given);
+                    if let Some(proof) =
+                        proof_answer(&secret, &host, &request.method, &request.path)
+                    {
+                        return proof_response(proof);
+                    }
+                    let seen = (holder == SlotId::Primary).then_some(host.as_str());
+                    self.enroll(&mut h, seen, holder, Instant::now());
+                    let first = h
+                        .first_enroll
+                        .clone()
+                        .filter(|_| h.slot(holder).site.is_none());
+                    (holder, Some(host), first)
+                }
+            }
+        };
+        // a cold start waits for its first enroll call and then the settings, within 3 s in all
+        let mut deadline = None;
+        if let Some((at, mut finished)) = first {
+            let until = at + SETTINGS_WAIT;
+            if Instant::now() < until {
+                let _ =
+                    tokio::time::timeout_at(until.into(), finished.wait_for(|done| *done)).await;
+                deadline = Some(until);
+            }
+        }
+        let Some(site) = self.holding().lane_of(holder) else {
             return PASS;
         };
-        let Some(settings) = Gate::settings_of(&site).await else {
+        let deadline = deadline.unwrap_or(site.started + SETTINGS_WAIT);
+        let Some(settings) = Gate::settings_of(&site, deadline).await else {
             return PASS;
         };
         if !settings.enabled {
@@ -575,7 +1250,13 @@ impl Gate {
             (probe, waiting, publish)
         };
 
-        let body = decide_body(request, &settings, self.config.assume_https);
+        let mut body = decide_body(request, &settings, self.config.assume_https);
+        if let (Some(host), Some(object)) = (
+            &host,
+            body.get_mut("request").and_then(Value::as_object_mut),
+        ) {
+            object.insert("host".into(), Value::from(host.clone()));
+        }
         if let Some(mut shared) = waiting {
             // Another request like this one is being asked about: its answer is ours (never remembered here).
             let answer =
@@ -588,9 +1269,10 @@ impl Gate {
         }
 
         let mut probing = Probing { site: &site, probe };
-        let path = format!("/v1/gate/sites/{}/decide", site.key.gateway_id);
+        let signing_key = site.key();
+        let path = format!("/v1/gate/sites/{}/decide", signing_key.gateway_id);
         let call_request = self.signed(
-            &site.key,
+            &signing_key.secret,
             "POST",
             &path,
             body.to_string().into_bytes(),
@@ -602,30 +1284,40 @@ impl Gate {
         ));
         let answer = match tokio::time::timeout(budget, running).await {
             Ok(Ok(Ok(Some((status, value))))) => {
-                self.heard(&site, Some(status));
+                self.heard(&signing_key, Some(status));
                 read_answer(status, &value)
             }
             _ => {
-                self.heard(&site, None);
+                self.heard(&signing_key, None);
                 UNUSABLE
             }
         };
+        // an answer for a site the gate has since left decides its own request only: never counted, never remembered
+        let current = self.holds(&site);
         {
             let mut state = site.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.breaker.record(
-                answer.usable,
-                Instant::now(),
-                probing.probe.take(),
-                &settings,
-            );
+            let probe = probing.probe.take();
+            if current {
+                state
+                    .breaker
+                    .record(answer.usable, Instant::now(), probe, &settings);
+            } else if let Some(id) = probe {
+                if state.breaker.probe.map(|(p, _)| p) == Some(id) {
+                    state.breaker.probe = None;
+                }
+            }
             if publish.is_some() {
                 state.asking.remove(&shared_key);
             }
             // only a plain pass is remembered: one with headers to add or an answer to hold is asked about each time
             let plain = matches!(&answer.decision, Decision::Pass { response_headers, hold: None } if response_headers.is_empty());
-            if let (Some(seconds), false, true, true) =
-                (answer.remember_seconds, paying, plain, rememberable)
-            {
+            if let (Some(seconds), false, true, true, true) = (
+                answer.remember_seconds,
+                paying,
+                plain,
+                rememberable,
+                current,
+            ) {
                 let until = Instant::now() + Duration::from_secs_f64(seconds.min(86_400.0));
                 state.remembered.put(key, until, settings.cache_max_entries);
             }
@@ -674,17 +1366,18 @@ impl Gate {
         }
     }
 
-    /// Settles a held payment now that the site answered (section 7): `Pass` with the headers to add, or what to send
-    /// instead.
-    pub async fn settle(&self, hold: Hold, status: u16, body: &[u8]) -> Check {
+    /// Settles a held payment now that the site answered (section 7), with the site that decided it: `Pass` with the
+    /// headers to add, or what to send instead.
+    pub async fn settle(self: &Arc<Self>, hold: Hold, status: u16, body: &[u8]) -> Check {
         let site = hold.site;
         let mut sent = hold.body;
         if let Some(object) = sent.as_object_mut() {
             object.insert("delivery".into(), delivery(status, body));
         }
-        let path = format!("/v1/gate/sites/{}/settle", site.key.gateway_id);
+        let key = site.key();
+        let path = format!("/v1/gate/sites/{}/settle", key.gateway_id);
         let request = self.signed(
-            &site.key,
+            &key.secret,
             "POST",
             &path,
             sent.to_string().into_bytes(),
@@ -695,11 +1388,11 @@ impl Gate {
                 .await
             {
                 Ok(Some((status, value))) => {
-                    self.heard(&site, Some(status));
+                    self.heard(&key, Some(status));
                     read_answer(status, &value)
                 }
                 _ => {
-                    self.heard(&site, None);
+                    self.heard(&key, None);
                     UNUSABLE
                 }
             };
@@ -758,16 +1451,16 @@ mod tests {
     #[tokio::test]
     async fn a_probe_dropped_before_its_answer_frees_the_breaker() {
         let (_sender, settings_rx) = watch::channel(Loaded::default());
+        let key =
+            crate::signing::parse_site_key(&format!("sbk_{}_{}", "a".repeat(32), "b".repeat(64)))
+                .unwrap();
         let site = Site {
-            key: crate::signing::parse_site_key(&format!(
-                "sbk_{}_{}",
-                "a".repeat(32),
-                "b".repeat(64)
-            ))
-            .unwrap(),
+            gateway_id: key.gateway_id.clone(),
+            key: Mutex::new(key),
             settings: settings_rx,
             state: Mutex::default(),
             started: Instant::now(),
+            wake: tokio::sync::Notify::new(),
         };
         let settings = Settings {
             breaker_failures: 1,

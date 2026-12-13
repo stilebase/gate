@@ -13,13 +13,15 @@ with their SHA-256 on the GitHub release, on tags `v*`), and the install guide f
 
 - **Section 12 in full:** failures before `pass` other than reading the request pass; WebSocket upgrades (a paid one
   `503`).
-- **Install keys** (`sbi_…`, SPEC section 11), `STILEBASE_DOMAIN(S)`, Secrets Manager (`STILEBASE_KEY_SECRET_ARN`).
+- **A test of a held payment settling with its site after the gate moved to another** (an install key's site
+  changing while a paid answer is held): the hold keeps its site (`Hold.site`), but no end-to-end test makes the
+  move happen mid-hold yet.
 - **Capture** (SPEC section 9, AgentView): ignored until then, as SPEC allows.
 - **Upstream TLS:** the server name and certificate name from the site's host (`STILEBASE_UPSTREAM_TLS_NAME`);
   `STILEBASE_UPSTREAM_HEADERS`.
 - **Health, later:** an opt-in restarter for Docker and Compose (a frozen process stops its own watchdog), and a test
   that runs the binary out of file descriptors.
-- **A watchdog that tells a stalled loop from a busy one:** the self-exit is opt-in (`STILEBASE_WATCHDOG_EXIT`)
+- **A watchdog that tells a stalled loop from a busy one** (slice 4): the self-exit is opt-in (`STILEBASE_WATCHDOG_EXIT`)
   because a heartbeat queued behind a flood of requests looks the same as a stalled loop. Later: judge by progress
   (connections accepted, answers finished) before ending the process, then consider it on by default.
 - **What the health checks say to anyone:** their body (the key's state, Stilebase's) answers whoever reaches the
