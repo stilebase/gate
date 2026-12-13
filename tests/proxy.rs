@@ -2771,3 +2771,36 @@ async fn a_101_that_isnt_the_websocket_switch_asked_for_is_never_joined() {
     let (answer, _) = ask_to_switch(gate, "").await;
     assert!(answer.starts_with("http/1.1 101"), "{answer}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_101_to_a_paid_request_that_didnt_ask_is_the_payments_503() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (site, _) = echo_site().await;
+    let gate = gate_with(
+        KEY,
+        "http://127.0.0.1:9",
+        &site,
+        &[("STILEBASE_DISABLED", "1")],
+        std::future::pending(),
+    )
+    .await;
+    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /a HTTP/1.1\r\nHost: shop.example.com\r\nPayment-Signature: {PAYMENT}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut got = vec![0u8; 1024];
+    let n = stream.read(&mut got).await.unwrap();
+    let answer = String::from_utf8_lossy(&got[..n]);
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+    assert!(
+        answer.contains("payment_outcome_unknown")
+            && answer.to_lowercase().contains("retry-after: 5"),
+        "{answer}"
+    );
+}

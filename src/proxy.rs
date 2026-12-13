@@ -927,7 +927,7 @@ impl Proxy {
                     self.gate.report(
                         "the site switched protocols on a request that didn't ask to: answered 503",
                     );
-                    failed(false)
+                    failed(paying)
                 }
             };
         }
