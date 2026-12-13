@@ -287,17 +287,7 @@ async fn start(
         health::start_watchdog(health.clone());
     }
     let gate = Gate::start(config.clone());
-    if let Some(source) = config.key_source.clone() {
-        // read before the first request is taken: none passes unasked for want of a key the file or secret holds
-        let reader = Arc::new(keys::Reader::new(&source).await);
-        keys::first_read(&gate, &reader).await;
-        tokio::spawn(keys::follow(
-            gate.clone(),
-            reader,
-            keys::WITHOUT_KEY,
-            keys::WITH_KEY,
-        ));
-    }
+    // the heartbeat and the checks first: a slow first read of the key never looks like a stalled loop
     tokio::spawn(health::heartbeat(
         health.clone(),
         config.heartbeat_file.clone(),
@@ -312,6 +302,18 @@ async fn start(
                 upstream: health::UpstreamTarget::of(&config),
             },
         );
+    }
+    if let (Some(source), false) = (config.key_source.clone(), config.disabled) {
+        // read before the first request is taken, within a few seconds (the listener already queues connections):
+        // none passes unasked for want of a key the file or secret holds, and a slow secret never holds the site up
+        let reader = Arc::new(keys::Reader::new(&source).await);
+        let _ = tokio::time::timeout(keys::FIRST_READ, keys::first_read(&gate, &reader)).await;
+        tokio::spawn(keys::follow(
+            gate.clone(),
+            reader,
+            keys::WITHOUT_KEY,
+            keys::WITH_KEY,
+        ));
     }
     health::sd_notify("READY=1");
     serve(listener, config, gate, health, shutdown).await;

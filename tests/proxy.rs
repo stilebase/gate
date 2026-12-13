@@ -1924,8 +1924,8 @@ async fn the_key_from_secrets_manager_read_and_followed() {
     *value.lock().unwrap() = None;
     let problem = reader.read().await.unwrap_err();
     assert!(
-        problem.contains("doesn't exist") && !problem.contains("sbi_"),
-        "{problem}"
+        problem.definite && problem.problem.contains("doesn't exist"),
+        "{problem:?}"
     );
 
     // followed by the gate, rotated from an install key to a site key
@@ -1956,4 +1956,157 @@ async fn the_key_from_secrets_manager_read_and_followed() {
         "the site key in use"
     );
     assert_eq!(gate.status().sites, 1);
+}
+
+fn agent_request() -> stilebase_gate::protocol::GateRequest {
+    stilebase_gate::protocol::GateRequest {
+        method: "GET".into(),
+        path: "/listings/2".into(),
+        scheme: "https".into(),
+        headers: vec![("user-agent".into(), GPTBOT.into())],
+        ip: Some("203.0.113.9".into()),
+        host: None,
+    }
+}
+
+fn is_402(check: &stilebase_gate::gate::Check) -> bool {
+    matches!(check, stilebase_gate::gate::Check::Respond(r) if r.status == 402)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_site_key_starts_with_the_breaker_closed() {
+    let rotated_secret = format!("sbsec_{}", "d".repeat(64));
+    let accepted = rotated_secret.clone();
+    let api = Fake::start(move |call| {
+        if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else if signed_with(call, &accepted) {
+            json_answer(json!({"action": "respond", "status": 402, "body": "pay"}))
+        } else {
+            (401, vec![], b"{}".to_vec()) // the old key, rotated away
+        }
+    })
+    .await;
+    let dir = std::env::temp_dir().join(format!("stilebase-gate-breaker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("key");
+    std::fs::write(&file, KEY).unwrap();
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_KEY_FILE", file.display().to_string()),
+        ("STILEBASE_API_URL", api.url()),
+        ("STILEBASE_UPSTREAM", "http://127.0.0.1:9".to_string()),
+    ]);
+    let gate =
+        stilebase_gate::gate::Gate::start(Config::from(|name| env.get(name).cloned()).unwrap());
+    let reader = Arc::new(stilebase_gate::keys::Reader::File(file.clone()));
+    stilebase_gate::keys::first_read(&gate, &reader).await;
+    // the old key refused until the breaker opens
+    for _ in 0..8 {
+        assert!(!is_402(&gate.check(&agent_request()).await));
+    }
+    std::fs::write(
+        &file,
+        format!("sbk_8f14e45fceea467a95751e2a5e4c8a01_{}", "d".repeat(64)),
+    )
+    .unwrap();
+    stilebase_gate::keys::first_read(&gate, &reader).await;
+    assert!(
+        is_402(&gate.check(&agent_request()).await),
+        "decided with the new key at once"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_manager_out_of_reach_never_drops_the_key_in_use() {
+    let reachable = Arc::new(Mutex::new(true));
+    let up = reachable.clone();
+    let aws = Fake::start(move |_| {
+        if *up.lock().unwrap() {
+            (
+                200,
+                vec![("content-type", "application/x-amz-json-1.1".into())],
+                json!({"SecretString": KEY}).to_string().into_bytes(),
+            )
+        } else {
+            (503, vec![], b"unavailable".to_vec())
+        }
+    })
+    .await;
+    let arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:stilebase-key-AbCdEf";
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_UPSTREAM", "http://127.0.0.1:9".to_string()),
+        ("STILEBASE_API_URL", "http://127.0.0.1:9".to_string()),
+    ]);
+    let gate =
+        stilebase_gate::gate::Gate::start(Config::from(|name| env.get(name).cloned()).unwrap());
+    let reader = Arc::new(stilebase_gate::keys::Reader::Secret(
+        stilebase_gate::secrets::SecretReader::for_tests(arn, &aws.url()),
+    ));
+    let every = Duration::from_millis(200);
+    tokio::spawn(stilebase_gate::keys::follow(
+        gate.clone(),
+        reader,
+        every,
+        every,
+    ));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(gate.status().sites, 1);
+    *reachable.lock().unwrap() = false;
+    // well past three failed reads (5 s apart)
+    tokio::time::sleep(Duration::from_millis(12_000)).await;
+    assert!(aws.calls("/").len() >= 3, "read again meanwhile");
+    assert_ne!(
+        gate.status().key,
+        stilebase_gate::gate::KeyState::Missing,
+        "the key in use stays"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_first_read_never_holds_the_health_checks_up() {
+    let aws = Fake::start(|_| {
+        std::thread::sleep(Duration::from_secs(6)); // Secrets Manager out of reach
+        (503, vec![], vec![])
+    })
+    .await;
+    // the SDK's own variables: its endpoint (only this test reads a secret through the configuration) and credentials
+    std::env::set_var("AWS_ENDPOINT_URL_SECRETS_MANAGER", aws.url());
+    std::env::set_var("AWS_ACCESS_KEY_ID", "AKIDTEST");
+    std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret");
+    let site = site().await;
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_UPSTREAM", site.url()),
+        (
+            "STILEBASE_KEY_SECRET_ARN",
+            "arn:aws:secretsmanager:us-east-1:123456789012:secret:slow-AbCdEf".to_string(),
+        ),
+    ]);
+    let config = Config::from(|name| env.get(name).cloned()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let health = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let health_addr = health.local_addr().unwrap();
+    let started = std::time::Instant::now();
+    tokio::spawn(proxy::run(
+        listener,
+        Some(health),
+        config,
+        std::future::pending(),
+    ));
+    let live = tokio::time::timeout(
+        Duration::from_millis(1500),
+        get(health_addr, "/healthz/live", &[]),
+    )
+    .await;
+    assert_eq!(live.expect("answered before the key is read").status, 200);
+    // requests wait for the first read at most 3 s, then pass while it goes on
+    let page = get(addr, "/a", &[("user-agent", GPTBOT)]).await;
+    assert_eq!(page.body, "the page");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!aws.calls("/").is_empty(), "the secret was asked for");
 }

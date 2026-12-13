@@ -12,6 +12,8 @@ use crate::gate::{Gate, KeyState};
 use crate::install::{parse_key, Key};
 use crate::secrets::SecretReader;
 
+/// The first read, before requests are taken, at most this long: past it they're taken and the read goes on.
+pub const FIRST_READ: Duration = Duration::from_secs(3);
 /// The waits between reads: while no key works, and while one does.
 pub const WITHOUT_KEY: Duration = Duration::from_secs(30);
 pub const WITH_KEY: Duration = Duration::from_secs(60);
@@ -45,26 +47,39 @@ impl Reader {
         }
     }
 
-    /// The key, or why there's none (never the content).
-    pub async fn read(&self) -> Result<Key, String> {
+    /// The key, or why there's none (never the content), and whether that's about the key itself: a secret that
+    /// can't be reached (unreachable, throttled, credentials) says nothing about it.
+    pub async fn read(&self) -> Result<Key, (String, bool)> {
+        self.read_text()
+            .await
+            .map_err(|(problem, definite)| (format!("{problem}: every request passes"), definite))
+    }
+
+    async fn read_text(&self) -> Result<Key, (String, bool)> {
         let text = match self {
             Reader::File(path) => {
                 std::fs::read_to_string(path).map_err(|error| match error.kind() {
                     std::io::ErrorKind::NotFound => {
-                        "STILEBASE_KEY_FILE doesn't exist yet: every request passes".to_string()
+                        ("STILEBASE_KEY_FILE doesn't exist yet".to_string(), true)
                     }
-                    _ => "STILEBASE_KEY_FILE can't be read: every request passes".to_string(),
+                    _ => ("STILEBASE_KEY_FILE can't be read".to_string(), true),
                 })?
             }
-            Reader::Secret(secret) => secret.read().await.map_err(str::to_string)?,
+            Reader::Secret(secret) => secret
+                .read()
+                .await
+                .map_err(|unread| (unread.problem.to_string(), unread.definite))?,
         };
         if text.trim().is_empty() {
-            return Err(format!("{} is empty: every request passes", self.name()));
+            return Err((format!("{} is empty", self.name()), true));
         }
         parse_key(&text).ok_or_else(|| {
-            format!(
-                "{} doesn't hold a site key (sbk_…) or an install key (sbi_…): every request passes",
-                self.name()
+            (
+                format!(
+                    "{} doesn't hold a site key (sbk_…) or an install key (sbi_…)",
+                    self.name()
+                ),
+                true,
             )
         })
     }
@@ -95,14 +110,22 @@ pub async fn follow(gate: Arc<Gate>, reader: Arc<Reader>, without: Duration, wit
                     with
                 }
             }
-            Err(problem) if in_use && failed + 1 < FAILED_READS => {
+            // a secret that can't be reached keeps the key in use however long it lasts: an outage of Secrets
+            // Manager never lets agents through
+            Err((problem, false)) if in_use => {
+                gate.report(&format!(
+                    "{problem} (read again soon; the key in use stays meanwhile)"
+                ));
+                RETRY_FAILED
+            }
+            Err((problem, _)) if in_use && failed + 1 < FAILED_READS => {
                 failed += 1;
                 gate.report(&format!(
                     "{problem} (read again soon; the key in use stays meanwhile)"
                 ));
                 RETRY_FAILED
             }
-            Err(problem) => {
+            Err((problem, _)) => {
                 gate.report(&problem);
                 gate.set_key(None);
                 in_use = false;

@@ -48,29 +48,51 @@ impl SecretReader {
         }
     }
 
-    /// The secret's current value, or why there's none (never the value).
-    pub async fn read(&self) -> Result<String, &'static str> {
+    /// The secret's current value, or why there's none (never the value) and whether that says anything about the
+    /// key itself (`definite`: the secret is gone, empty or not text) rather than about reaching it (unreachable,
+    /// throttled, credentials, permissions), which never drops a key in use.
+    pub async fn read(&self) -> Result<String, Unread> {
         let call = self.client.get_secret_value().secret_id(&self.arn).send();
-        let answer = tokio::time::timeout(READ_LIMIT, call).await.map_err(|_| {
-            "STILEBASE_KEY_SECRET_ARN couldn't be read in time: every request passes"
-        })?;
+        let Ok(answer) = tokio::time::timeout(READ_LIMIT, call).await else {
+            return Err(Unread::passing(
+                "STILEBASE_KEY_SECRET_ARN couldn't be read in time",
+            ));
+        };
         match answer {
-            Ok(output) => output
-                .secret_string()
-                .map(str::to_string)
-                .ok_or("STILEBASE_KEY_SECRET_ARN holds no text (a binary secret?): every request passes"),
-            Err(error) => Err(match error.code() {
-                Some("ResourceNotFoundException") => {
-                    "STILEBASE_KEY_SECRET_ARN doesn't exist, or has no value yet: every request passes"
-                }
-                Some("AccessDeniedException") | Some("UnrecognizedClientException") => {
-                    "STILEBASE_KEY_SECRET_ARN: this gate's role may not read the secret (secretsmanager:GetSecretValue): every request passes"
-                }
-                Some("DecryptionFailure") => {
-                    "STILEBASE_KEY_SECRET_ARN: this gate's role may not decrypt the secret (kms:Decrypt): every request passes"
-                }
-                _ => "STILEBASE_KEY_SECRET_ARN couldn't be read (no credentials, or Secrets Manager unreachable): every request passes",
+            Ok(output) => output.secret_string().map(str::to_string).ok_or(Unread {
+                problem: "STILEBASE_KEY_SECRET_ARN holds no text (a binary secret?)",
+                definite: true,
             }),
+            Err(error) => Err(match error.code() {
+                Some("ResourceNotFoundException") => Unread {
+                    problem: "STILEBASE_KEY_SECRET_ARN doesn't exist, or has no value yet",
+                    definite: true,
+                },
+                Some("AccessDeniedException") | Some("UnrecognizedClientException") => {
+                    Unread::passing("STILEBASE_KEY_SECRET_ARN: this gate's role may not read the secret (secretsmanager:GetSecretValue)")
+                }
+                Some("DecryptionFailure") => Unread::passing(
+                    "STILEBASE_KEY_SECRET_ARN: this gate's role may not decrypt the secret (kms:Decrypt)",
+                ),
+                _ => Unread::passing("STILEBASE_KEY_SECRET_ARN couldn't be read (no credentials, or Secrets Manager unreachable)"),
+            }),
+        }
+    }
+}
+
+/// Why the secret wasn't read (never its value).
+#[derive(Clone, Copy, Debug)]
+pub struct Unread {
+    pub problem: &'static str,
+    /// The answer is about the key (gone, empty, not text), not about reaching it.
+    pub definite: bool,
+}
+
+impl Unread {
+    fn passing(problem: &'static str) -> Unread {
+        Unread {
+            problem,
+            definite: false,
         }
     }
 }

@@ -360,7 +360,11 @@ impl Holding {
     }
 
     fn lane_of(&self, id: SlotId) -> Option<Arc<Site>> {
-        let site = self.slot(id).site.as_ref()?;
+        let slot = match id {
+            SlotId::Primary => Some(&self.primary),
+            SlotId::Listed(i) => self.listed.get(i),
+        };
+        let site = slot?.site.as_ref()?;
         self.lanes.get(&site.gateway_id).cloned()
     }
 
@@ -617,7 +621,11 @@ impl Gate {
                     .as_ref()
                     .is_some_and(|i| i.key_id == install.key_id);
                 if same {
-                    // a new secret for the same key: the sites it found stay, and it may enroll again at once
+                    // a new secret for the same key: the sites it found stay, and it may enroll again at once; an
+                    // enroll call out with the old secret no longer counts (a late 401 for it says nothing of this one)
+                    h.generation += 1;
+                    h.enrolling = false;
+                    h.enroll_at = None;
                     h.next_enroll_at = None;
                     h.primary.ask_at = None;
                     for slot in &mut h.listed {
@@ -686,6 +694,9 @@ impl Gate {
                     if *key != *site {
                         *key = site.clone();
                         drop(key);
+                        // the old key's refusals opened the breaker, if anything did: the new key starts it closed
+                        lane.state.lock().unwrap_or_else(|e| e.into_inner()).breaker =
+                            Breaker::default();
                         lane.wake.notify_one();
                     }
                 }
@@ -1130,11 +1141,12 @@ impl Gate {
             return PASS;
         }
         // which site decides it, and the host reported with an install key
-        let (holder, host, first) = {
+        let (holder, host, first, generation) = {
             let mut h = self.holding();
+            let generation = h.generation;
             match &h.key {
                 None => return PASS,
-                Some(Key::Site(_)) => (SlotId::Primary, None, None),
+                Some(Key::Site(_)) => (SlotId::Primary, None, None, generation),
                 Some(Key::Install(install)) => {
                     let secret = install.secret.clone();
                     let given = normalize_host(request.host.as_deref().unwrap_or_default());
@@ -1163,7 +1175,7 @@ impl Gate {
                         .first_enroll
                         .clone()
                         .filter(|_| h.slot(holder).site.is_none());
-                    (holder, Some(host), first)
+                    (holder, Some(host), first, generation)
                 }
             }
         };
@@ -1177,7 +1189,15 @@ impl Gate {
                 deadline = Some(until);
             }
         }
-        let Some(site) = self.holding().lane_of(holder) else {
+        // the key changed while this request waited: it passes rather than be decided by another key's site
+        let site = {
+            let h = self.holding();
+            if h.generation != generation {
+                return PASS;
+            }
+            h.lane_of(holder)
+        };
+        let Some(site) = site else {
             return PASS;
         };
         let deadline = deadline.unwrap_or(site.started + SETTINGS_WAIT);
