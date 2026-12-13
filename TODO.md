@@ -3,15 +3,10 @@
 What's known and not yet done, each with why it waits. Review findings that aren't blocking
 (`.claude/rules/development-workflow.md`) go here.
 
-## Before the first release
+## Before installs are offered
 
-Done: the proxy (SPEC.md, section 12 included), the image's `HEALTHCHECK`, nginx and Caddy in front of it tested in
-CI (`examples/`, `ci/setups/`), the release workflow (`.github/workflows/release.yml`). Left: the install guide for
-each setup (Docker, Compose, Kubernetes, systemd, CloudFront), and the first tag.
-
-- **The release workflow has never run:** it runs only on a tag. The first release (or a pre-release tag such as
-  `v0.1.0-rc.1`, which publishes only under its own version) is its test. The first push creates the
-  `ghcr.io/stilebase/gate` package, private until it's made public in the organization's package settings.
+Released: `v0.1.0` (the release workflow first ran on `v0.1.0-rc.1`; the image is public on `ghcr.io/stilebase/gate`).
+Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, CloudFront).
 
 ## Still to build (each in its own pull request)
 
