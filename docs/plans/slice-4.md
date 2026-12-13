@@ -31,12 +31,12 @@ It goes in **two pull requests**, each with its own review cycles: smaller chang
    - Stilebase's `respond` is answered as it is (a `402` stops the switch);
    - a paid switch is `503` `not_payable`, without `Retry-After`, never sent to the site.
 
-   Switched connections count as open connections for the drain at shutdown and are closed when it ends. They count
-   against the connection limit like any other.
+   Switched connections are counted for the drain at shutdown and closed when it ends.
 3. **The upstream's TLS name and headers** (the proxy plan's "Upstream"):
    - `STILEBASE_UPSTREAM_TLS_NAME`: the name sent in TLS and checked against the site's certificate, for an origin
-     reached by an address or a name its certificate doesn't carry (a load balancer's own name). Without it, the
-     upstream's host, as now. Only with an `https` upstream; set otherwise, a start-up error.
+     reached by an address or a name its certificate doesn't carry (a load balancer's own name). Without it,
+     `STILEBASE_UPSTREAM_HOST` (as CloudFront does, the proxy plan's "Upstream"), else the upstream's own host. Only
+     with an `https` upstream; set otherwise, a start-up error.
    - `STILEBASE_UPSTREAM_HEADERS` (and `STILEBASE_UPSTREAM_HEADERS_FILE`, for a value that is a secret): headers added
      to every request to the site, one `Name: value` per line, for an origin that checks a secret header. These can't
      be set this way, as a start-up error: `Host`, hop-by-hop headers, `X-Forwarded-*`, the payment headers and the

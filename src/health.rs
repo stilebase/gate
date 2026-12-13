@@ -53,6 +53,8 @@ pub struct Health {
     pub closing: AtomicBool,
     /// The self-check's token, random for each process.
     pub token: String,
+    /// Connections accepted and answers finished, counted: a loop still doing these isn't stalled, only busy.
+    progress: AtomicU64,
     upstream: tokio::sync::Mutex<UpstreamCheck>,
 }
 
@@ -67,6 +69,7 @@ impl Health {
             draining: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             token: hex::encode(bytes),
+            progress: AtomicU64::new(0),
             upstream: tokio::sync::Mutex::default(),
         };
         Arc::new(health)
@@ -83,8 +86,18 @@ impl Health {
             draining: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             token: health.token.clone(),
+            progress: AtomicU64::new(0),
             upstream: tokio::sync::Mutex::default(),
         })
+    }
+
+    /// A connection accepted or an answer finished.
+    pub fn moved(&self) {
+        self.progress.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn progress(&self) -> u64 {
+        self.progress.load(Ordering::Relaxed)
     }
 
     /// The event loop is alive now.
@@ -170,6 +183,7 @@ struct Watch {
     tick: Duration,
     last: Instant,
     missing: Duration,
+    progress: u64,
 }
 
 /// A heartbeat older than this is missing (it beats every second).
@@ -181,14 +195,19 @@ impl Watch {
             tick,
             last: now,
             missing: Duration::ZERO,
+            progress: 0,
         }
     }
 
-    /// Whether the loop has now been stalled `limit`, by what the watchdog saw.
-    fn observe(&mut self, now: Instant, age: Duration, limit: Duration) -> bool {
+    /// Whether the loop has now been stalled `limit`, by what the watchdog saw: the heartbeat missing all that time
+    /// and nothing moving either (no connection accepted, no answer finished). A loop that keeps answering is busy,
+    /// its heartbeat queued behind the work, not stalled.
+    fn observe(&mut self, now: Instant, age: Duration, progress: u64, limit: Duration) -> bool {
         let slept = now.saturating_duration_since(self.last);
         self.last = now;
-        if slept > self.tick + Duration::from_secs(2) {
+        let moved = progress != self.progress;
+        self.progress = progress;
+        if slept > self.tick + Duration::from_secs(2) || moved {
             self.missing = Duration::ZERO;
             return false;
         }
@@ -208,7 +227,7 @@ pub fn watchdog(health: Arc<Health>, limit: Duration, stalled: impl FnOnce()) {
     let mut watch = Watch::new(tick, Instant::now());
     loop {
         std::thread::sleep(tick);
-        if watch.observe(Instant::now(), health.age(), limit) {
+        if watch.observe(Instant::now(), health.age(), health.progress(), limit) {
             stalled();
             return;
         }
@@ -827,10 +846,16 @@ mod tests {
         assert!(!watch.observe(
             start + Duration::from_secs(30),
             Duration::from_secs(30),
+            0,
             limit
         ));
         // the loop beats again at once
-        assert!(!watch.observe(start + Duration::from_millis(30_250), Duration::ZERO, limit));
+        assert!(!watch.observe(
+            start + Duration::from_millis(30_250),
+            Duration::ZERO,
+            0,
+            limit
+        ));
         // a loop that really stalls is still caught, after the watchdog has seen it stalled
         let mut at = start + Duration::from_millis(30_250);
         let mut age = Duration::ZERO;
@@ -838,7 +863,7 @@ mod tests {
         for _ in 0..60 {
             at += tick;
             age += tick;
-            fired = watch.observe(at, age, limit);
+            fired = watch.observe(at, age, 0, limit);
             if fired {
                 break;
             }
@@ -846,6 +871,38 @@ mod tests {
         assert!(
             fired && age >= Duration::from_millis(9_750) && age <= Duration::from_millis(10_250),
             "{age:?}"
+        );
+    }
+
+    #[test]
+    fn a_busy_loop_still_answering_isnt_stalled() {
+        let tick = Duration::from_millis(250);
+        let start = Instant::now();
+        let mut watch = Watch::new(tick, start);
+        let limit = Duration::from_secs(10);
+        let (mut at, mut age, mut progress) = (start, Duration::ZERO, 0);
+        // the heartbeat 30 s late, queued behind a flood, but answers keep finishing
+        for _ in 0..120 {
+            at += tick;
+            age += tick;
+            progress += 3;
+            assert!(!watch.observe(at, age, progress, limit), "{age:?}");
+        }
+        // then nothing moves either: stalled, caught after `limit`
+        let stalled_from = age;
+        let mut fired = false;
+        for _ in 0..60 {
+            at += tick;
+            age += tick;
+            fired = watch.observe(at, age, progress, limit);
+            if fired {
+                break;
+            }
+        }
+        let stalled = age - stalled_from;
+        assert!(
+            fired && stalled >= limit - MISSED && stalled <= limit,
+            "{stalled:?}"
         );
     }
 

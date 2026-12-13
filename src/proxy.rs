@@ -4,8 +4,9 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -19,12 +20,11 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::address::header_address;
-use crate::config::Config;
+use crate::config::{Config, Fault};
 use crate::gate::{Check, Gate};
 use crate::health::{self, Health, SELF_CHECK_HEADER};
 use crate::keys;
@@ -110,7 +110,24 @@ pub struct Proxy {
     upstream: Upstream,
     /// The bytes of paid answers held at once, counted as they're read.
     holding: Arc<Semaphore>,
+    /// Connections switched to another protocol: told to close when the drain ends, counted until they do.
+    switched: Switched,
 }
+
+/// What a connection, or a switched one, holds while it's open: the drain waits until none is.
+#[derive(Clone)]
+struct Open(#[allow(dead_code)] mpsc::Sender<()>);
+
+#[derive(Clone)]
+struct Switched {
+    open: Open,
+    close: watch::Receiver<bool>,
+}
+
+/// How far a request's flow got: what a failure inside it is answered by (section 12).
+const DECIDING: u8 = 0;
+const PASSED: u8 = 1;
+const SENT: u8 = 2;
 
 /// When the request last made progress towards the site: sent, or a piece of its body sent.
 #[derive(Clone)]
@@ -234,12 +251,20 @@ fn upstream_client(config: &Config) -> Upstream {
     http.enforce_http(false);
     http.set_nodelay(true);
     http.set_connect_timeout(Some(config.connect_timeout));
+    let mut builder = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http();
+    // the name sent in TLS and checked against the site's certificate, when it isn't the upstream's own host
+    if let Some(name) = config
+        .tls_name
+        .clone()
+        .and_then(|n| rustls::pki_types::ServerName::try_from(n).ok())
+    {
+        builder =
+            builder.with_server_name_resolver(hyper_rustls::FixedServerNameResolver::new(name));
+    }
     let https = Timed {
-        inner: hyper_rustls::HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_or_http()
-            .enable_http1()
-            .wrap_connector(http),
+        inner: builder.enable_http1().wrap_connector(http),
         limit: config.connect_timeout,
     };
     // hyper retries a request only when it was never written to the connection (one the site closed as it was
@@ -341,16 +366,24 @@ async fn serve(
     let units = config
         .hold_budget_bytes
         .clamp(1, Semaphore::MAX_PERMITS as u64);
+    // each connection, and each switched one, holds a sender: the drain is over when the receiver hears none is left
+    let (open, mut all_closed) = mpsc::channel::<()>(1);
+    let (stopping, stop) = watch::channel(false);
+    let (closing, close) = watch::channel(false);
     let proxy = Arc::new(Proxy {
         upstream: upstream_client(&config),
         holding: Arc::new(Semaphore::new(units as usize)),
+        switched: Switched {
+            open: Open(open.clone()),
+            close,
+        },
         config,
         gate,
         health,
     });
-    let graceful = GracefulShutdown::new();
     let accept = |stream: tokio::net::TcpStream, peer: SocketAddr| {
         let _ = stream.set_nodelay(true);
+        proxy.health.moved();
         let serving = proxy.clone();
         let service = service_fn(move |request| {
             let proxy = serving.clone();
@@ -359,10 +392,18 @@ async fn serve(
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(proxy.config.idle_timeout)
-            .serve_connection(TokioIo::new(stream), service);
-        let watched = graceful.watch(connection);
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades();
+        let held = Open(open.clone());
+        let mut stop = stop.clone();
         tokio::spawn(async move {
-            let _ = watched.await;
+            let _held = held;
+            tokio::pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => return,
+                _ = stop.wait_for(|s| *s) => connection.as_mut().graceful_shutdown(),
+            }
+            let _ = connection.await;
         });
     };
     tokio::pin!(shutdown);
@@ -379,6 +420,7 @@ async fn serve(
         }
     }
     health::sd_notify("STOPPING=1");
+    let proxy_last = proxy.config.paid_budget + Duration::from_secs(5);
     let idle = proxy.config.drain_idle;
     proxy.health.closing.store(true, Ordering::Relaxed);
     if !idle.is_zero() {
@@ -404,12 +446,17 @@ async fn serve(
     }
     drop(listener);
     tracing::info!("stopping: requests under way finish first");
-    let last = proxy.config.paid_budget + Duration::from_secs(5);
-    if tokio::time::timeout(last, graceful.shutdown())
-        .await
-        .is_err()
-    {
-        tracing::warn!("requests still under way when the drain ended");
+    let _ = stopping.send(true);
+    drop(open);
+    let switched = proxy.switched.open.clone();
+    drop(proxy);
+    drop(switched);
+    let last = proxy_last;
+    if tokio::time::timeout(last, all_closed.recv()).await.is_err() {
+        tracing::warn!("requests or switched connections still open when the drain ended: closed");
+        let _ = closing.send(true);
+        // they close at once on being told; a moment for them to go
+        let _ = tokio::time::timeout(Duration::from_secs(1), all_closed.recv()).await;
     }
 }
 
@@ -521,6 +568,7 @@ impl Proxy {
         peer: SocketAddr,
     ) -> Response<Body> {
         let mut response = self.clone().handle_one(request, peer).await;
+        self.health.moved();
         if self.health.closing.load(Ordering::Relaxed) {
             response
                 .headers_mut()
@@ -549,27 +597,40 @@ impl Proxy {
             *response.status_mut() = StatusCode::NO_CONTENT;
             return response;
         }
-        let trusted = self.trusted(peer, request.headers());
-        // the origin secret goes no further, whatever it says
-        request.headers_mut().remove(ORIGIN_HEADER);
-        let asked = self.gate_request(&request, peer, trusted);
+        // reading the request: a failure here is answered 503, never sent around the gate (section 12)
+        let read = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.fail_at(Fault::Reading);
+            let trusted = self.trusted(peer, request.headers());
+            // the origin secret goes no further, whatever it says
+            request.headers_mut().remove(ORIGIN_HEADER);
+            let asked = self.gate_request(&request, peer, trusted);
+            (trusted, asked)
+        }));
+        let Ok((trusted, asked)) = read else {
+            self.gate
+                .report("reading a request failed inside the gate: answered 503");
+            let paid = request.headers().keys().any(|n| payment_header(n.as_str()));
+            return failed(paid);
+        };
         // whether it's paid as the gate reads it: the proxy and the gate never disagree
         let paying = asked.payment().is_some();
         let proxy = self.clone();
-        // A panic while handling one request is caught here and answered, never left to end the connection.
-        let running =
-            tokio::spawn(async move { proxy.flow(request, asked, paying, peer, trusted).await });
+        let phase = Arc::new(AtomicU8::new(DECIDING));
+        let reached = phase.clone();
+        // A panic while handling one request is caught here and answered by how far it got, never left to end the
+        // connection.
+        let running = tokio::spawn(async move {
+            proxy
+                .flow(request, asked, paying, peer, trusted, reached)
+                .await
+        });
         if paying {
             // A paid request is answered within its budget, before anything in front gives up on it and goes around;
             // past it, or when its visitor goes, its handling stops: nothing is settled after the agent was told 503
             let _stop = AbortOnDrop(running.abort_handle());
             return match tokio::time::timeout(self.config.paid_budget, running).await {
                 Ok(Ok(response)) => response,
-                Ok(Err(_)) => {
-                    self.gate
-                        .report("handling a request failed inside the gate: answered 503");
-                    failed(true)
-                }
+                Ok(Err(_)) => self.after_failure(&phase, true),
                 Err(_) => {
                     self.gate.report(
                         "a paid request passed its time limit: 503, the payment's outcome unknown",
@@ -580,11 +641,29 @@ impl Proxy {
         }
         match running.await {
             Ok(response) => response,
-            Err(_) => {
-                self.gate
-                    .report("handling a request failed inside the gate: answered 503");
-                failed(false)
-            }
+            Err(_) => self.after_failure(&phase, false),
+        }
+    }
+
+    /// The answer to a failure inside a request's flow, by how far it got: before the site got it, a `502` that sends
+    /// it around the gate (nothing reached the site); after, `503` (it isn't sent twice). A paid one: `503` either way.
+    fn after_failure(&self, phase: &AtomicU8, paying: bool) -> Response<Body> {
+        if phase.load(Ordering::SeqCst) == SENT {
+            self.gate.report(
+                "handling a request failed inside the gate after the site got it: answered 503",
+            );
+            failed(paying)
+        } else {
+            self.gate
+                .report("handling a request failed inside the gate before the site got it");
+            not_sent(paying)
+        }
+    }
+
+    /// A failure a test asked for (`Config::fault`); nothing otherwise.
+    fn fail_at(&self, fault: Fault) {
+        if self.config.fault == Some(fault) {
+            panic!("a failure made for a test: {fault:?}");
         }
     }
 
@@ -673,25 +752,60 @@ impl Proxy {
     }
 
     async fn flow(
-        &self,
-        request: Request<Incoming>,
+        self: Arc<Self>,
+        mut request: Request<Incoming>,
         asked: GateRequest,
         paying: bool,
         peer: SocketAddr,
         trusted_peer: Trust,
+        phase: Arc<AtomicU8>,
     ) -> Response<Body> {
-        let (response_headers, hold) = match self.gate.check(&asked).await {
-            Check::Respond(answer) => return answered(answer),
-            Check::Pass {
+        let switching = switch_asked(request.headers());
+        if paying && switching.is_some() {
+            // a paid switch to another protocol can't be held and settled: never sent, never charged
+            return own(not_payable());
+        }
+        // deciding in its own task: a failure there is Stilebase's kind (section 6), the request passes; a paid one,
+        // with no usable answer, gets the payment's 503
+        let deciding = {
+            let proxy = self.clone();
+            tokio::spawn(async move {
+                proxy.fail_at(Fault::Deciding);
+                proxy.gate.check(&asked).await
+            })
+        };
+        let _stop = AbortOnDrop(deciding.abort_handle());
+        let (response_headers, hold) = match deciding.await {
+            Ok(Check::Respond(answer)) => return answered(answer),
+            Ok(Check::Pass {
                 response_headers,
                 hold,
-            } => (response_headers, hold),
+            }) => (response_headers, hold),
+            Err(_) if paying => {
+                self.gate
+                    .report("deciding a paid request failed inside the gate: answered 503");
+                return own(unknown_payment(UNKNOWN_RETRY));
+            }
+            Err(_) => {
+                self.gate
+                    .report("deciding a request failed inside the gate: it passes");
+                (Headers::new(), None)
+            }
         };
+        phase.store(PASSED, Ordering::SeqCst);
+        self.fail_at(Fault::AfterPass);
+        let visitor_side = switching.as_ref().map(|_| hyper::upgrade::on(&mut request));
         let progress = Progress::now();
-        let Some(sent) = self.upstream_request(request, peer, trusted_peer, progress.clone())
-        else {
+        let Some(sent) = self.upstream_request(
+            request,
+            peer,
+            trusted_peer,
+            progress.clone(),
+            switching.as_ref(),
+        ) else {
             return not_sent(paying);
         };
+        phase.store(SENT, Ordering::SeqCst);
         let asking = self.upstream.request(sent);
         tokio::pin!(asking);
         let timeout = self.config.upstream_timeout;
@@ -720,6 +834,22 @@ impl Proxy {
                 return failed(paying);
             }
         };
+        let mut answer = answer;
+        if answer.status() == StatusCode::SWITCHING_PROTOCOLS {
+            return match (visitor_side, hold) {
+                (Some(visitor_side), None) => {
+                    self.switch(visitor_side, &mut answer, &response_headers)
+                }
+                // a switch the visitor didn't ask for (or a paid one, never sent): nothing to join
+                (_, Some(_)) => own(not_payable()),
+                (None, None) => {
+                    self.gate.report(
+                        "the site switched protocols on a request that didn't ask to: answered 503",
+                    );
+                    failed(false)
+                }
+            };
+        }
         let (mut parts, body) = answer.into_parts();
         drop_hop_by_hop(&mut parts.headers);
         overlay(&mut parts.headers, &response_headers);
@@ -727,9 +857,6 @@ impl Proxy {
             parts.status = never_around(&mut parts.headers, parts.status);
             return Response::from_parts(parts, body.boxed());
         };
-        if parts.status == StatusCode::SWITCHING_PROTOCOLS {
-            return own(not_payable());
-        }
         // the bytes held are counted against the hold budget as they're read, and kept until the answer is sent
         let limit = usize::try_from(hold.max_bytes).unwrap_or(usize::MAX);
         let mut reading = Limited::new(body, limit);
@@ -762,6 +889,7 @@ impl Proxy {
             held.extend_from_slice(&data);
         }
         let held = held.freeze();
+        self.fail_at(Fault::Settling);
         let settled = match self.gate.settle(hold, parts.status.as_u16(), &held).await {
             Check::Respond(answer) => return answered(answer),
             Check::Pass {
@@ -803,6 +931,7 @@ impl Proxy {
         peer: SocketAddr,
         trust: Trust,
         progress: Progress,
+        switching: Option<&HeaderValue>,
     ) -> Option<Request<Sent>> {
         let (mut parts, body) = request.into_parts();
         let target = parts
@@ -820,6 +949,11 @@ impl Proxy {
         parts.version = Version::HTTP_11;
         let headers = &mut parts.headers;
         drop_hop_by_hop(headers);
+        if let Some(protocol) = switching {
+            // the switch the visitor asked for goes on to the site, its own hop-by-hop headers again
+            headers.insert(header::UPGRADE, protocol.clone());
+            headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        }
         let payments: Vec<HeaderName> = headers
             .keys()
             .filter(|name| payment_header(name.as_str()))
@@ -895,6 +1029,10 @@ impl Proxy {
             })
         });
         headers.insert("x-forwarded-proto", proto);
+        // the owner's own headers (an origin that checks a secret one), over any the visitor sent
+        for (name, value) in &self.config.upstream_headers.0 {
+            headers.insert(name.clone(), value.clone());
+        }
         Some(Request::from_parts(
             parts,
             Sent {
@@ -903,4 +1041,57 @@ impl Proxy {
             },
         ))
     }
+
+    /// The site's `101`: both sides switched and joined until either closes, or the drain ends.
+    fn switch(
+        &self,
+        visitor_side: hyper::upgrade::OnUpgrade,
+        answer: &mut Response<Incoming>,
+        response_headers: &Headers,
+    ) -> Response<Body> {
+        let site_side = hyper::upgrade::on(&mut *answer);
+        let protocol = answer.headers().get(header::UPGRADE).cloned();
+        let mut headers = answer.headers().clone();
+        drop_hop_by_hop(&mut headers);
+        overlay(&mut headers, response_headers);
+        if let Some(protocol) = protocol {
+            headers.insert(header::UPGRADE, protocol);
+        }
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        let switched = self.switched.clone();
+        tokio::spawn(async move {
+            let _open = switched.open;
+            let mut close = switched.close;
+            let (Ok(visitor), Ok(site)) = (visitor_side.await, site_side.await) else {
+                return;
+            };
+            let mut visitor = TokioIo::new(visitor);
+            let mut site = TokioIo::new(site);
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut visitor, &mut site) => {}
+                _ = close.wait_for(|c| *c) => {}
+            }
+        });
+        let mut response = Response::new(
+            Full::new(Bytes::new())
+                .map_err(|never| match never {})
+                .boxed(),
+        );
+        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        *response.headers_mut() = headers;
+        response
+    }
+}
+
+/// The protocol a request asks to switch to (`Upgrade`, with `upgrade` among `Connection`'s tokens); None: no switch.
+fn switch_asked(headers: &HeaderMap) -> Option<HeaderValue> {
+    let asked = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"));
+    asked
+        .then(|| headers.get(header::UPGRADE).cloned())
+        .flatten()
 }
