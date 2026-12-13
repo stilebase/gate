@@ -6,7 +6,14 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo build --release --locked && cp target/release/stilebase-gate /stilebase-gate
 
+# the binary alone, for the release's downloads (`--target binary --output type=local`)
+FROM scratch AS binary
+COPY --from=build /stilebase-gate /stilebase-gate
+
 FROM scratch
+LABEL org.opencontainers.image.source="https://github.com/stilebase/gate" \
+      org.opencontainers.image.description="Stilebase's gate as a reverse proxy in front of a site" \
+      org.opencontainers.image.licenses="MIT"
 COPY --from=build /stilebase-gate /stilebase-gate
 # the root certificates AWS's SDK trusts (STILEBASE_KEY_SECRET_ARN); calls to Stilebase carry their own (webpki-roots)
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt

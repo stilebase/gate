@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# The setups test: nginx and Caddy, configured as examples/ shows them, in front of the gate's image, a test site and
+# a fake Stilebase. Checks what SPEC.md section 12 asks of the proxy in front: the way around the gate only when the
+# gate can't be reached, never for a payment, never on an answer.
+#
+# Usage: ci/setups/run.sh   (GATE_IMAGE: the image to test, stilebase-gate by default)
+set -euo pipefail
+cd "$(dirname "$0")"
+
+compose() { docker compose -f compose.yml "$@"; }
+failures=0
+fail() { echo "FAIL: $*"; failures=$((failures + 1)); }
+pass() { echo "ok:   $*"; }
+
+# the examples, their long timeouts shortened (a hung gate shows within seconds, not two minutes)
+mkdir -p out
+sed 's/proxy_read_timeout 120s/proxy_read_timeout 6s/; s/proxy_send_timeout 120s/proxy_send_timeout 6s/' \
+  ../../examples/nginx/stilebase-gate.conf >out/stilebase-gate.conf
+sed 's/response_header_timeout 120s/response_header_timeout 6s/' ../../examples/caddy/Caddyfile >out/Caddyfile
+
+cleanup() {
+  if [ "$failures" -gt 0 ]; then compose logs --tail 50 || true; fi
+  compose down -v --remove-orphans >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+compose up -d --quiet-pull
+PROXIES=(8001 8002)
+NAMES=([8001]=nginx [8002]=caddy)
+
+# GET (or another method) through the proxy on $1; prints "status|x-gated|retry-after|body"
+ask() {
+  local port=$1 method=$2 path=$3
+  shift 3
+  local out
+  rm -f /tmp/setups-headers /tmp/setups-body
+  out=$(curl -s -m 30 -X "$method" -D /tmp/setups-headers -o /tmp/setups-body -w '%{http_code}' "$@" \
+    "http://127.0.0.1:$port$path" || true)
+  local gated retry
+  touch /tmp/setups-headers
+  gated=$(grep -i '^x-gated:' /tmp/setups-headers | tr -d '\r' | awk '{print $2}' || true)
+  retry=$(grep -i '^retry-after:' /tmp/setups-headers | tr -d '\r' | awk '{print $2}' || true)
+  echo "$out|${gated:-}|${retry:-}|$(cat /tmp/setups-body 2>/dev/null)"
+}
+count() { curl -s "http://127.0.0.1:3000/count?path=$1"; }
+expect() { # name got wanted
+  if [ "$2" = "$3" ]; then pass "$1"; else fail "$1: got '$2', wanted '$3'"; fi
+}
+wait_through_gate() { # until both proxies send people through the gate again
+  for _ in $(seq 1 60); do
+    if [ "$(ask 8001 GET /ready | cut -d'|' -f2)" = 1 ] && [ "$(ask 8002 GET /ready | cut -d'|' -f2)" = 1 ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  fail "the gate never came back behind both proxies"
+}
+
+wait_through_gate
+PAID=(-H 'Payment-Signature: eyJ4NDAyVmVyc2lvbiI6Mn0=')
+
+echo "== the gate up"
+for p in "${PROXIES[@]}"; do
+  n=${NAMES[$p]}
+  expect "$n: a page through the gate" "$(ask "$p" GET /a)" "200|1||the page"
+  expect "$n: the gate's 402 reaches the visitor" "$(ask "$p" GET /pay)" "402|||pay"
+  expect "$n: the gate's 403 reaches the visitor" "$(ask "$p" GET /blocked)" "403|||blocked"
+  expect "$n: a paid page, held and settled" "$(ask "$p" GET /paid-$n "${PAID[@]}")" "200|1||the page"
+  before=$(count /500)
+  expect "$n: the site's 500 reaches the visitor" "$(ask "$p" GET /500 | cut -d'|' -f1)" "500"
+  expect "$n: ... once" "$(($(count /500) - before))" "1"
+  expect "$n: ... and the next request still goes through the gate" "$(ask "$p" GET /a | cut -d'|' -f1,2)" "200|1"
+  before=$(count /502)
+  expect "$n: the site's 502 goes out as 503" "$(ask "$p" GET /502 | cut -d'|' -f1)" "503"
+  expect "$n: ... never sent around" "$(($(count /502) - before))" "1"
+done
+
+echo "== the gate can't reach the site (its own 502)"
+compose stop relay >/dev/null
+for p in "${PROXIES[@]}"; do
+  n=${NAMES[$p]}
+  expect "$n: the gate's 502 sends a GET around" "$(ask "$p" GET /b)" "200|||the page"
+  expect "$n: a paid request gets the gate's 503" "$(ask "$p" GET /b "${PAID[@]}" | cut -d'|' -f1,3)" "503|5"
+done
+compose start relay >/dev/null
+
+echo "== the gate stopped"
+compose stop stilebase-gate >/dev/null
+sleep 3
+for p in "${PROXIES[@]}"; do
+  n=${NAMES[$p]}
+  expect "$n: people reach the site" "$(ask "$p" GET /c)" "200|||the page"
+  expect "$n: a payment never goes around" "$(ask "$p" GET /c "${PAID[@]}" | cut -d'|' -f1,3)" "503|5"
+done
+compose start stilebase-gate >/dev/null
+wait_through_gate
+
+echo "== the gate hung (paused: connections accepted, nothing answered)"
+compose pause stilebase-gate >/dev/null
+for p in "${PROXIES[@]}"; do
+  n=${NAMES[$p]}
+  started=$SECONDS
+  expect "$n: people reach the site" "$(ask "$p" GET /d)" "200|||the page"
+  echo "      (within $((SECONDS - started)) s)"
+  expect "$n: a payment never goes around" "$(ask "$p" GET /d "${PAID[@]}" | cut -d'|' -f1,3)" "503|5"
+done
+compose unpause stilebase-gate >/dev/null
+
+if [ "$failures" -gt 0 ]; then
+  echo "$failures check(s) failed"
+  exit 1
+fi
+echo "every check passed"

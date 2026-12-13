@@ -103,6 +103,20 @@ Stilebase. Until it has a site, every request passes. A site key rotated or a si
 - `503` for every other failure, and always for a request carrying a payment.
 - Your site's own `502` and `504` go out as `503`, with your status in `X-Stilebase-Upstream-Status`.
 
+## In front of the gate
+
+Your nginx or Caddy (or load balancer) sends traffic to the gate, and your site directly only when the gate can't be
+reached, never for a request carrying a payment, and never on an answer. Ready-made configurations, tested in CI
+against the real image (`ci/setups/run.sh`: the gate up, stopped, hung, and unable to reach your site):
+
+- [`examples/nginx/stilebase-gate.conf`](examples/nginx/stilebase-gate.conf). nginx has no health checks of its own:
+  run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter, so a hung gate ends itself within 10 s.
+- [`examples/caddy/Caddyfile`](examples/caddy/Caddyfile): Caddy checks the gate every 2 s and stops sending it
+  requests when it fails.
+
+Either way, the proxy's own timeouts must be longer than the gate's paid budget (`STILEBASE_PAID_BUDGET_MS`), and
+nothing in front of the gate may cache the pages it protects.
+
 ## When something fails
 
 Your proxy in front of the gate (CloudFront, nginx, Caddy) may send a request around it, straight to your site, on

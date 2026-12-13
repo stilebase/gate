@@ -32,3 +32,14 @@ jobs:
           persist-credentials: false
       - run: docker build -t stilebase-gate .
       - run: docker run --rm stilebase-gate --version
+
+  # nginx and Caddy, configured as examples/ shows them, in front of the image: the way around the gate only when the
+  # gate can't be reached, never for a payment, never on an answer (SPEC.md section 12).
+  setups:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: docker build -t stilebase-gate .
+      - run: ci/setups/run.sh

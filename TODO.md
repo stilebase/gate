@@ -5,9 +5,13 @@ What's known and not yet done, each with why it waits. Review findings that aren
 
 ## Before the first release
 
-The proxy itself: everything in SPEC.md, section 12 included, with the conformance cases run against the real binary.
-Then the image's `HEALTHCHECK` (`stilebase-gate health --live`), the release workflow (the image to GHCR, the binaries
-with their SHA-256 on the GitHub release, on tags `v*`), and the install guide for each setup.
+Done: the proxy (SPEC.md, section 12 included), the image's `HEALTHCHECK`, nginx and Caddy in front of it tested in
+CI (`examples/`, `ci/setups/`), the release workflow (`.github/workflows/release.yml`). Left: the install guide for
+each setup (Docker, Compose, Kubernetes, systemd, CloudFront), and the first tag.
+
+- **The release workflow has never run:** it runs only on a tag. The first release (or a pre-release tag such as
+  `v0.1.0-rc.1`, which publishes only under its own version) is its test. The first push creates the
+  `ghcr.io/stilebase/gate` package, private until it's made public in the organization's package settings.
 
 ## Still to build (each in its own pull request)
 

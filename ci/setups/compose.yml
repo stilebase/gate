@@ -1,0 +1,55 @@
+# The setups test: nginx and Caddy, as examples/ shows them, in front of the real image. ci/setups/run.sh drives it.
+name: stilebase-setups
+
+networks:
+  setups:
+    ipam:
+      config:
+        - subnet: 10.77.0.0/24
+
+services:
+  stilebase:
+    image: python:3.13-alpine
+    command: ["python", "-u", "/stilebase.py"]
+    volumes:
+      - ./stilebase.py:/stilebase.py:ro
+      - ../../spec/conformance/settings.example.json:/settings.json:ro
+    networks: [setups]
+
+  app:
+    image: python:3.13-alpine
+    command: ["python", "-u", "/site.py"]
+    volumes:
+      - ./site.py:/site.py:ro
+    networks: [setups]
+    ports: ["127.0.0.1:3000:3000"]
+
+  # The gate reaches the site through this relay: stopping it makes the gate's own 502 (the site unreachable from the
+  # gate) while the site stays up for the way around.
+  relay:
+    image: alpine/socat:1.8.0.3
+    command: ["TCP-LISTEN:3000,fork,reuseaddr", "TCP:app:3000"]
+    networks: [setups]
+
+  stilebase-gate:
+    image: ${GATE_IMAGE:-stilebase-gate}
+    environment:
+      STILEBASE_KEY: sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b
+      STILEBASE_API_URL: http://stilebase:9000
+      STILEBASE_UPSTREAM: http://relay:3000
+      STILEBASE_TRUSTED_PROXIES: 10.77.0.0/24
+    networks: [setups]
+
+  nginx:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./out/stilebase-gate.conf:/etc/nginx/conf.d/default.conf:ro
+    networks: [setups]
+    ports: ["127.0.0.1:8001:80"]
+
+  caddy:
+    image: caddy:2.10-alpine
+    volumes:
+      - ./out/Caddyfile:/etc/caddy/Caddyfile:ro
+    networks: [setups]
+    ports: ["127.0.0.1:8002:80"]
