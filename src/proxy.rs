@@ -54,8 +54,21 @@ struct Trust {
     proxy: bool,
 }
 
-/// Headers a proxy puts a visitor's address in: from anyone but the owner's own proxy, a visitor's own.
-const ADDRESS_HEADERS: [&str; 3] = ["x-real-ip", "true-client-ip", "cf-connecting-ip"];
+/// Headers a proxy sets about the visitor (their address, the host and scheme they asked for): from anyone but the
+/// owner's own proxy, a visitor's own.
+const PROXY_HEADERS: [&str; 11] = [
+    "x-real-ip",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "x-client-ip",
+    "fastly-client-ip",
+    "x-cluster-client-ip",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "x-forwarded-ssl",
+    "x-forwarded-scheme",
+    "forwarded",
+];
 
 impl Trust {
     fn any(self) -> bool {
@@ -75,15 +88,6 @@ impl Trust {
     }
 }
 
-/// Headers about the original request a visitor could write: kept only from a trusted peer (the first three never
-/// from a CDN, which passes on a visitor's).
-const FORWARDING: [&str; 5] = [
-    "x-forwarded-host",
-    "x-forwarded-port",
-    "forwarded",
-    "cloudfront-viewer-address",
-    "cloudfront-forwarded-proto",
-];
 /// Hop-by-hop headers: never passed on, either way.
 const HOP_BY_HOP: [&str; 9] = [
     "connection",
@@ -259,7 +263,8 @@ pub async fn run(
     start(listener, health_listener, config, shutdown, false).await;
 }
 
-/// `run`, with the watchdog: a loop stalled 10 s ends the process (the binary's; never in tests).
+/// `run`, with the watchdog when `STILEBASE_WATCHDOG_EXIT` asks for it: a loop stalled 10 s ends the process (the
+/// binary's; never in tests).
 pub async fn run_watched(
     listener: TcpListener,
     health_listener: Option<std::net::TcpListener>,
@@ -278,7 +283,7 @@ async fn start(
 ) {
     let health = Health::new();
     health.beat();
-    if watched {
+    if watched && config.watchdog_exit {
         health::start_watchdog(health.clone());
     }
     let gate = Gate::start(config.clone());
@@ -838,10 +843,26 @@ impl Proxy {
                 headers.insert(name, value);
             }
         }
-        if !trust.proxy {
-            for name in ADDRESS_HEADERS.iter().filter(|n| **n != named) {
-                headers.remove(*name);
-            }
+        // what a visitor could write about themselves: the proxy's headers unless the owner's proxy sent them,
+        // CloudFront's unless the CDN with its secret did, and any of these spelled with underscores (which servers
+        // read as the dashed name, and no proxy sends)
+        let written: Vec<HeaderName> = headers
+            .keys()
+            .filter(|name| {
+                let spelled = name.as_str();
+                let dashed = spelled.replace('_', "-");
+                let proxy_header = PROXY_HEADERS.contains(&dashed.as_str()) && spelled != named;
+                let cdn = is_cdn_header(&dashed);
+                let ours =
+                    dashed == named || dashed == "x-forwarded-for" || dashed == "x-forwarded-proto";
+                (spelled.contains('_') && (proxy_header || cdn || ours))
+                    || (proxy_header && !trust.proxy)
+                    || (cdn && !trust.origin)
+            })
+            .cloned()
+            .collect();
+        for name in written {
+            headers.remove(name);
         }
         // the scheme as a trusted peer said (CloudFront's own header, from the CDN that carries the secret; a proxy of
         // the owner's own passes on a visitor's); otherwise the scheme Stilebase is told (https unless
@@ -863,18 +884,6 @@ impl Proxy {
             })
         });
         headers.insert("x-forwarded-proto", proto);
-        // the owner's proxy sets the forwarding headers itself, a CDN passes on a visitor's (with its usual policy
-        // it forwards the visitor's Host instead); CloudFront-* ones are CloudFront's only with its secret
-        if !trust.proxy {
-            for name in &FORWARDING[..3] {
-                headers.remove(*name);
-            }
-        }
-        if !trust.origin {
-            for name in &FORWARDING[3..] {
-                headers.remove(*name);
-            }
-        }
         Some(Request::from_parts(
             parts,
             Sent {

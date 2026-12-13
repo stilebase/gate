@@ -41,7 +41,11 @@ pub struct Config {
     /// `STILEBASE_ORIGIN_SECRETS`: a connection carrying one in `X-Stilebase-Origin` is a trusted peer.
     pub origin_secrets: OriginSecrets,
     /// Where the health checks are served.
-    pub health_listen: SocketAddr,
+    /// Where the health checks listen; `None`: switched off (`STILEBASE_HEALTH_PORT=off`).
+    pub health_listen: Option<SocketAddr>,
+    /// Whether the watchdog ends a process whose loop stalled (`STILEBASE_WATCHDOG_EXIT`); otherwise it's only
+    /// reported (`/healthz/live`, systemd's watchdog).
+    pub watchdog_exit: bool,
     /// A file the event loop touches each heartbeat, for a timer outside the process.
     pub heartbeat_file: Option<PathBuf>,
     /// On SIGTERM, how long idle connections are left for the client to close; zero: a single gate (no idle wait, its
@@ -203,13 +207,15 @@ impl Config {
             return Err("STILEBASE_ORIGIN_SECRETS must be one or two values (current, next), each 32 to 256 visible ASCII characters, separated by a comma".into());
         }
         let health_port = match get("STILEBASE_HEALTH_PORT").filter(|v| !v.trim().is_empty()) {
-            None => 8081,
-            Some(v) => v
-                .trim()
-                .parse::<u16>()
-                .ok()
-                .filter(|p| *p > 0)
-                .ok_or("STILEBASE_HEALTH_PORT must be a port number")?,
+            None => Some(8081),
+            Some(v) if v.trim().eq_ignore_ascii_case("off") => None,
+            Some(v) => Some(
+                v.trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .ok_or("STILEBASE_HEALTH_PORT must be a port number, or off")?,
+            ),
         };
         let api_text = get("STILEBASE_API_URL").unwrap_or_default();
         let api_url = if api_text.trim().is_empty() {
@@ -247,6 +253,9 @@ impl Config {
         if http::HeaderName::from_bytes(ip_header.as_bytes()).is_err() {
             return Err("STILEBASE_IP_HEADER must be a header name".into());
         }
+        if ip_header.starts_with("cloudfront-") && origin_secrets.is_empty() {
+            return Err(format!("STILEBASE_IP_HEADER={ip_header} is read only on requests carrying the origin secret: set STILEBASE_ORIGIN_SECRETS (and the CDN's X-Stilebase-Origin header)"));
+        }
         let hold_budget_bytes =
             match get("STILEBASE_HOLD_BUDGET_BYTES").filter(|v| !v.trim().is_empty()) {
                 None => default_hold_budget(
@@ -269,14 +278,38 @@ impl Config {
             .map_err(|_| {
                 "STILEBASE_LISTEN must be an address and port, like 0.0.0.0:8080".to_string()
             })?;
-        let health_listen = match get("STILEBASE_HEALTH_LISTEN").filter(|v| !v.trim().is_empty()) {
-            None => SocketAddr::new(listen.ip(), health_port),
-            Some(v) => v.trim().parse::<std::net::IpAddr>().map(|ip| SocketAddr::new(ip, health_port)).map_err(|_| {
+        let health_ip = match get("STILEBASE_HEALTH_LISTEN").filter(|v| !v.trim().is_empty()) {
+            None => listen.ip(),
+            Some(v) => v.trim().parse::<std::net::IpAddr>().map_err(|_| {
                 "STILEBASE_HEALTH_LISTEN must be an address, like 10.0.1.5 (the port is STILEBASE_HEALTH_PORT)".to_string()
             })?,
         };
-        if health_listen.port() == listen.port() {
-            return Err("STILEBASE_HEALTH_PORT must differ from STILEBASE_LISTEN's port".into());
+        let health_listen = health_port.map(|port| SocketAddr::new(health_ip, port));
+        if let Some(port) = health_port {
+            if port == listen.port() {
+                return Err(
+                    "STILEBASE_HEALTH_PORT must differ from STILEBASE_LISTEN's port".into(),
+                );
+            }
+            // a site on this host on the health port: the gate would take the site's port, or the site the gate's
+            let local = upstream.host().is_some_and(|h| {
+                h.eq_ignore_ascii_case("localhost")
+                    || h.trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+            });
+            let upstream_port =
+                upstream
+                    .port_u16()
+                    .unwrap_or(if upstream.scheme_str() == Some("https") {
+                        443
+                    } else {
+                        80
+                    });
+            if local && upstream_port == port {
+                return Err(format!("STILEBASE_HEALTH_PORT is {port}, your site's port on this host: set another one (or off)"));
+            }
         }
         Ok(Config {
             key,
@@ -302,6 +335,7 @@ impl Config {
             key_file,
             origin_secrets: OriginSecrets(origin_secrets),
             health_listen,
+            watchdog_exit: switched_on(get("STILEBASE_WATCHDOG_EXIT").as_deref()),
             heartbeat_file: get("STILEBASE_HEARTBEAT_FILE")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
@@ -449,7 +483,7 @@ mod tests {
             ("STILEBASE_DRAIN_IDLE_S", "0"),
         ])
         .unwrap();
-        assert_eq!(c.health_listen.port(), 9000);
+        assert_eq!(c.health_listen.unwrap().port(), 9000);
         assert_eq!(c.drain_idle, Duration::ZERO);
     }
 

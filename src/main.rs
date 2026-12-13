@@ -28,16 +28,15 @@ fn main() {
         }
     };
     // without its health port the gate still serves the site (the checks it can't answer fail, never the site)
-    let health_listener = match std::net::TcpListener::bind(config.health_listen) {
-        Ok(listener) => Some(listener),
-        Err(error) => {
-            eprintln!(
-                "stilebase-gate: can't serve the health checks on {}: {error}; serving the site without them",
-                config.health_listen
-            );
-            None
-        }
-    };
+    let health_listener = config.health_listen.and_then(|address| {
+        std::net::TcpListener::bind(address)
+            .inspect_err(|error| {
+                eprintln!(
+                    "stilebase-gate: can't serve the health checks on {address}: {error}; serving the site without them"
+                )
+            })
+            .ok()
+    });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -52,7 +51,7 @@ fn main() {
         };
         tracing::info!(
             listen = %config.listen,
-            health = %config.health_listen,
+            health = %config.health_listen.map_or("off".to_string(), |a| a.to_string()),
             upstream = %config.upstream,
             "stilebase-gate {VERSION} serving"
         );

@@ -523,6 +523,9 @@ impl Gate {
             return PASS;
         }
         let key = remember_key(request, &settings.remember_by);
+        // a remembered answer is one visitor's: without their address, one person's pass would be everyone's
+        let rememberable = parse_ip(request.ip.as_deref()).is_some()
+            || !settings.remember_by.iter().any(|n| n == "client_ip");
         let budget = Duration::from_millis(if paying {
             settings.settle_timeout_ms
         } else {
@@ -539,7 +542,7 @@ impl Gate {
         let (probe, waiting, publish) = {
             let now = Instant::now();
             let mut state = site.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !paying && state.remembered.get(&key, now) {
+            if !paying && rememberable && state.remembered.get(&key, now) {
                 return PASS;
             }
             let probe = match state.breaker.admit(now, budget) {
@@ -620,7 +623,9 @@ impl Gate {
             }
             // only a plain pass is remembered: one with headers to add or an answer to hold is asked about each time
             let plain = matches!(&answer.decision, Decision::Pass { response_headers, hold: None } if response_headers.is_empty());
-            if let (Some(seconds), false, true) = (answer.remember_seconds, paying, plain) {
+            if let (Some(seconds), false, true, true) =
+                (answer.remember_seconds, paying, plain, rememberable)
+            {
                 let until = Instant::now() + Duration::from_secs_f64(seconds.min(86_400.0));
                 state.remembered.put(key, until, settings.cache_max_entries);
             }

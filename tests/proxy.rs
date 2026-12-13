@@ -1503,3 +1503,56 @@ async fn a_rotated_key_keeps_its_settings_while_the_new_ones_cant_be_fetched() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn without_the_visitors_address_nothing_is_remembered() {
+    let site = site().await;
+    let api = stilebase(
+        json!({"action": "pass", "remember": {"seconds": 60}}),
+        json!({}),
+    )
+    .await;
+    // through the CDN, an IP header only the owner's proxy sets: decide gets no address
+    let more = [
+        ("STILEBASE_ORIGIN_SECRETS", SECRET),
+        ("STILEBASE_IP_HEADER", "x-real-ip"),
+    ];
+    let gate = gate_with(KEY, &api.url(), &site.url(), &more, std::future::pending()).await;
+    for _ in 0..2 {
+        get(
+            gate,
+            "/listings/2",
+            &[
+                ("x-stilebase-origin", SECRET),
+                ("user-agent", "Mozilla/5.0"),
+            ],
+        )
+        .await;
+    }
+    assert_eq!(
+        api.calls("/decide").len(),
+        2,
+        "each asked: one person's pass is never everyone's"
+    );
+}
+
+#[tokio::test]
+async fn proxy_headers_spelled_with_underscores_or_named_by_others_never_reach_the_site() {
+    let site = site().await;
+    let gate = gate("", &closed_port().await, &site.url()).await;
+    let written = [
+        ("x_real_ip", "10.0.0.1"),
+        ("x_forwarded_host", "evil.example"),
+        ("x_forwarded_for", "10.0.0.2"),
+        ("cloudfront_viewer_address", "10.0.0.3:1"),
+        ("x-client-ip", "10.0.0.4"),
+        ("fastly-client-ip", "10.0.0.5"),
+        ("x-forwarded-ssl", "on"),
+        ("cloudfront-viewer-country", "US"),
+    ];
+    get(gate, "/u", &written).await;
+    let sent = &site.calls("/u")[0].headers;
+    for (name, _) in written {
+        assert!(sent.get(name).is_none(), "{name} reached the site");
+    }
+}

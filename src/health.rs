@@ -415,38 +415,84 @@ async fn serve_check(checks: Arc<Checks>, request: Request<Incoming>) -> Respons
 /// when dropped.
 struct Admitted {
     _permit: tokio::sync::OwnedSemaphorePermit,
-    per_address: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
+    per_address: Arc<std::sync::Mutex<Counts>>,
     from: IpAddr,
+    public: bool,
+}
+
+/// Open health connections: by client, and from public addresses in all.
+#[derive(Default)]
+struct Counts {
+    by_client: std::collections::HashMap<IpAddr, usize>,
+    public: usize,
+}
+
+/// The places public addresses may take: the rest are kept for the load balancer's and orchestrator's own checks,
+/// which come from private addresses.
+const CHECKS_PUBLIC: usize = CHECKS_AT_ONCE * 3 / 4;
+
+/// Who a connection counts against: an IPv6 address by its /64 (one client has a whole one), an IPv4 one as itself.
+fn client_of(from: IpAddr) -> IpAddr {
+    match from.to_canonical() {
+        IpAddr::V6(ip) => {
+            let bits = u128::from(ip) & !((1u128 << 64) - 1);
+            IpAddr::V6(Ipv6Addr::from(bits))
+        }
+        ip => ip,
+    }
+}
+
+/// Whether `from` is a public address (not loopback, private, link-local or unique-local).
+fn is_public(from: IpAddr) -> bool {
+    match from.to_canonical() {
+        IpAddr::V4(ip) => !(ip.is_loopback() || ip.is_private() || ip.is_link_local()),
+        IpAddr::V6(ip) => {
+            let first = ip.segments()[0];
+            !(ip.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80)
+        }
+    }
 }
 
 impl Admitted {
     fn new(
         open: &Arc<tokio::sync::Semaphore>,
-        per_address: &Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
+        counts: &Arc<std::sync::Mutex<Counts>>,
         from: IpAddr,
     ) -> Option<Admitted> {
         let permit = open.clone().try_acquire_owned().ok()?;
-        let mut counts = per_address.lock().unwrap_or_else(|e| e.into_inner());
-        let count = counts.entry(from).or_insert(0);
+        let client = client_of(from);
+        let public = is_public(from);
+        let mut held = counts.lock().unwrap_or_else(|e| e.into_inner());
+        if public && held.public >= CHECKS_PUBLIC {
+            return None;
+        }
+        let count = held.by_client.entry(client).or_insert(0);
         if *count >= CHECKS_PER_ADDRESS {
             return None;
         }
         *count += 1;
+        if public {
+            held.public += 1;
+        }
         Some(Admitted {
             _permit: permit,
-            per_address: per_address.clone(),
-            from,
+            per_address: counts.clone(),
+            from: client,
+            public,
         })
     }
 }
 
 impl Drop for Admitted {
     fn drop(&mut self) {
-        let mut counts = self.per_address.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = counts.get_mut(&self.from) {
+        let mut held = self.per_address.lock().unwrap_or_else(|e| e.into_inner());
+        if self.public {
+            held.public -= 1;
+        }
+        if let Some(count) = held.by_client.get_mut(&self.from) {
             *count -= 1;
             if *count == 0 {
-                counts.remove(&self.from);
+                held.by_client.remove(&self.from);
             }
         }
     }
@@ -469,8 +515,7 @@ pub fn start_checks(listener: std::net::TcpListener, checks: Checks) {
                     return;
                 };
                 let open = Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE));
-                let per_address: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>> =
-                    Arc::default();
+                let per_address: Arc<std::sync::Mutex<Counts>> = Arc::default();
                 // a descriptor held back: freed when the process has run out, so the next check is still taken
                 let mut spare = std::fs::File::open("/").ok();
                 loop {
@@ -529,10 +574,12 @@ pub fn cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let port: u16 = std::env::var("STILEBASE_HEALTH_PORT")
-        .ok()
-        .and_then(|p| p.trim().parse().ok())
-        .unwrap_or(8081);
+    let port_text = std::env::var("STILEBASE_HEALTH_PORT").unwrap_or_default();
+    if port_text.trim().eq_ignore_ascii_case("off") {
+        eprintln!("stilebase-gate health: the health checks are off (STILEBASE_HEALTH_PORT=off)");
+        return 1;
+    }
+    let port: u16 = port_text.trim().parse().unwrap_or(8081);
     // the address the checks listen on: STILEBASE_HEALTH_LISTEN, else STILEBASE_LISTEN's; reached from this host
     let ip = std::env::var("STILEBASE_HEALTH_LISTEN")
         .ok()
@@ -738,6 +785,34 @@ mod tests {
             ("origin.internal", 8443)
         );
         assert_eq!(target.tls_name.as_deref(), Some("origin.internal"));
+    }
+
+    #[test]
+    fn health_connections_count_by_client() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::9".parse().unwrap();
+        assert_eq!(client_of(a), client_of(b), "one /64, one client");
+        assert_ne!(client_of(a), client_of("2001:db8:1:3::1".parse().unwrap()));
+        assert_eq!(
+            client_of("::ffff:10.0.0.1".parse().unwrap()),
+            "10.0.0.1".parse::<IpAddr>().unwrap()
+        );
+        assert!(!is_public("10.1.2.3".parse().unwrap()) && !is_public("fd00::1".parse().unwrap()));
+        assert!(is_public("203.0.113.1".parse().unwrap()) && is_public(a));
+        let open = Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE));
+        let counts = Arc::new(std::sync::Mutex::new(Counts::default()));
+        // public clients fill their share; private addresses still get in
+        let mut held = vec![];
+        for n in 0..CHECKS_AT_ONCE {
+            let from = IpAddr::V4(std::net::Ipv4Addr::from(0xcb00_7100u32 + n as u32));
+            if let Some(place) = Admitted::new(&open, &counts, from) {
+                held.push(place);
+            }
+        }
+        assert_eq!(held.len(), CHECKS_PUBLIC);
+        assert!(Admitted::new(&open, &counts, "10.0.0.7".parse().unwrap()).is_some());
+        drop(held);
+        assert_eq!(counts.lock().unwrap().public, 0);
     }
 
     #[test]
