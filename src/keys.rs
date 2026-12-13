@@ -86,16 +86,39 @@ impl Reader {
 }
 
 /// Reads the key once, before the gate takes requests: none passes for want of a key the file or secret holds.
-pub async fn first_read(gate: &Arc<Gate>, reader: &Reader) {
-    if let Ok(key) = reader.read().await {
-        gate.set_key(Some(key));
+/// Whether it set one.
+pub async fn first_read(gate: &Arc<Gate>, reader: &Reader) -> bool {
+    match reader.read().await {
+        Ok(key) => {
+            gate.set_key(Some(key));
+            true
+        }
+        Err(_) => false,
     }
 }
 
 /// Follows the key while the gate runs.
 pub async fn follow(gate: Arc<Gate>, reader: Arc<Reader>, without: Duration, with: Duration) {
-    let mut in_use = false;
+    follow_from(gate, reader, without, with, false).await;
+}
+
+/// Follows the key after a first read: `in_use`, that read set one, so the next read is a while away and a failure
+/// then is followed as for any key in use (never dropping it at once).
+pub async fn follow_from(
+    gate: Arc<Gate>,
+    reader: Arc<Reader>,
+    without: Duration,
+    with: Duration,
+    in_use: bool,
+) {
+    let mut in_use = in_use;
     let mut failed = 0;
+    if in_use {
+        tokio::select! {
+            () = tokio::time::sleep(with) => {}
+            () = gate.refused.notified() => tokio::time::sleep(AFTER_REFUSAL.min(with)).await,
+        }
+    }
     loop {
         let wait = match reader.read().await {
             Ok(key) => {

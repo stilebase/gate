@@ -307,12 +307,15 @@ async fn start(
         // read before the first request is taken, within a few seconds (the listener already queues connections):
         // none passes unasked for want of a key the file or secret holds, and a slow secret never holds the site up
         let reader = Arc::new(keys::Reader::new(&source).await);
-        let _ = tokio::time::timeout(keys::FIRST_READ, keys::first_read(&gate, &reader)).await;
-        tokio::spawn(keys::follow(
+        let in_use = tokio::time::timeout(keys::FIRST_READ, keys::first_read(&gate, &reader))
+            .await
+            .unwrap_or(false);
+        tokio::spawn(keys::follow_from(
             gate.clone(),
             reader,
             keys::WITHOUT_KEY,
             keys::WITH_KEY,
+            in_use,
         ));
     }
     health::sd_notify("READY=1");

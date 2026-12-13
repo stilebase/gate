@@ -2110,3 +2110,49 @@ async fn a_slow_first_read_never_holds_the_health_checks_up() {
     );
     assert!(!aws.calls("/").is_empty(), "the secret was asked for");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_from_the_first_read_survives_a_failed_read_right_after() {
+    let reads = Arc::new(Mutex::new(0));
+    let counting = reads.clone();
+    let aws = Fake::start(move |_| {
+        let mut n = counting.lock().unwrap();
+        *n += 1;
+        if *n == 1 {
+            (
+                200,
+                vec![("content-type", "application/x-amz-json-1.1".into())],
+                json!({"SecretString": KEY}).to_string().into_bytes(),
+            )
+        } else {
+            (503, vec![], b"unavailable".to_vec()) // a blip just after start
+        }
+    })
+    .await;
+    let arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:stilebase-key-AbCdEf";
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_UPSTREAM", "http://127.0.0.1:9".to_string()),
+        ("STILEBASE_API_URL", "http://127.0.0.1:9".to_string()),
+    ]);
+    let gate =
+        stilebase_gate::gate::Gate::start(Config::from(|name| env.get(name).cloned()).unwrap());
+    let reader = Arc::new(stilebase_gate::keys::Reader::Secret(
+        stilebase_gate::secrets::SecretReader::for_tests(arn, &aws.url()),
+    ));
+    assert!(stilebase_gate::keys::first_read(&gate, &reader).await);
+    let every = Duration::from_millis(200);
+    tokio::spawn(stilebase_gate::keys::follow_from(
+        gate.clone(),
+        reader,
+        every,
+        every,
+        true,
+    ));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(*reads.lock().unwrap() >= 2, "read again, and failed");
+    assert_ne!(
+        gate.status().key,
+        stilebase_gate::gate::KeyState::Missing,
+        "the key in use stays"
+    );
+}
