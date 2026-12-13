@@ -119,6 +119,18 @@ fn reserved_header(name: &str) -> bool {
         || name.starts_with("stilebase-")
 }
 
+/// A `Host` value's host: its port dropped, an IPv6 address out of its brackets, in lower case.
+fn host_of(value: &str) -> String {
+    let host = match value.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => value
+            .rsplit_once(':')
+            .filter(|(_, port)| port.parse::<u16>().is_ok())
+            .map_or(value, |(name, _)| name),
+    };
+    host.to_ascii_lowercase()
+}
+
 /// `Name: value` lines (blank lines and lines starting with `#` skipped); `source` names the variable in errors,
 /// which never carry a value.
 fn parse_upstream_headers(text: &str, source: &str) -> Result<UpstreamHeaders, String> {
@@ -402,14 +414,7 @@ impl Config {
                 )
             }
             Some(name) => Some(name),
-            None if https => upstream_host
-                .as_deref()
-                .map(|h| {
-                    h.rsplit_once(':')
-                        .filter(|(_, p)| p.parse::<u16>().is_ok())
-                        .map_or(h, |(n, _)| n)
-                })
-                .map(|h| h.to_ascii_lowercase()),
+            None if https => upstream_host.as_deref().map(host_of),
             None => None,
         };
         if let Some(name) = &tls_name {
@@ -799,6 +804,18 @@ mod tests {
         // only for https; and a name it can be
         assert!(config(&[("STILEBASE_UPSTREAM", "http://app:3000"), name]).is_err());
         assert!(config(&[tls, ("STILEBASE_UPSTREAM_TLS_NAME", "not a name")]).is_err());
+        // an IPv6 address, bracketed in Host
+        for v6 in ["[2001:db8::1]", "[2001:db8::1]:8443"] {
+            let set = config(&[
+                ("STILEBASE_UPSTREAM", "https://[2001:db8::1]"),
+                ("STILEBASE_UPSTREAM_HOST", v6),
+            ]);
+            assert_eq!(
+                set.unwrap().tls_name.as_deref(),
+                Some("2001:db8::1"),
+                "{v6}"
+            );
+        }
         // an http upstream sends no TLS name, whatever its Host
         assert_eq!(
             config(&[("STILEBASE_UPSTREAM", "http://app:3000"), host])

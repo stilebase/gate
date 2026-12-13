@@ -2332,7 +2332,7 @@ async fn echo_site() -> (String, Arc<Mutex<String>>) {
                 }
                 *seen.lock().unwrap() = String::from_utf8_lossy(&got).to_lowercase();
                 stream
-                    .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\nX-Site: yes\r\n\r\n")
+                    .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Site: yes\r\n\r\n")
                     .await
                     .unwrap();
                 loop {
@@ -2355,7 +2355,7 @@ async fn ask_to_switch(gate: SocketAddr, extra: &str) -> (String, tokio::net::Tc
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
     let request = format!(
-        "GET /chat HTTP/1.1\r\nHost: shop.example.com\r\nUser-Agent: Mozilla/5.0\r\nUpgrade: echo\r\nConnection: Upgrade\r\n{extra}\r\n"
+        "GET /chat HTTP/1.1\r\nHost: shop.example.com\r\nUser-Agent: Mozilla/5.0\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n{extra}\r\n"
     );
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut got = Vec::new();
@@ -2382,12 +2382,12 @@ async fn a_switch_to_another_protocol_passes_and_both_sides_are_joined() {
     let (answer, mut stream) = ask_to_switch(gate, "").await;
     assert!(answer.starts_with("http/1.1 101"), "{answer}");
     assert!(
-        answer.contains("upgrade: echo") && answer.contains("x-a: 1"),
+        answer.contains("upgrade: websocket") && answer.contains("x-a: 1"),
         "{answer}"
     );
     let sent = head.lock().unwrap().clone();
     assert!(
-        sent.contains("upgrade: echo") && sent.contains("connection: upgrade"),
+        sent.contains("upgrade: websocket") && sent.contains("connection: upgrade"),
         "{sent}"
     );
     stream.write_all(b"hello").await.unwrap();
@@ -2401,21 +2401,120 @@ async fn a_switch_to_another_protocol_passes_and_both_sides_are_joined() {
 async fn a_paid_switch_is_never_sent_and_stilebases_answer_stops_one() {
     let (site, head) = echo_site().await;
     let api = stilebase(
-        json!({"action": "respond", "status": 402, "body": "pay"}),
+        json!({"action": "pass", "settle_after": {"max_bytes": 1000}}),
         json!({}),
     )
     .await;
     let gate = gate(KEY, &api.url(), &site).await;
+    // decided first; held, it can't be: never sent, never settled, no retry
     let (answer, _) = ask_to_switch(gate, &format!("Payment-Signature: {PAYMENT}\r\n")).await;
     assert!(answer.starts_with("http/1.1 503"), "{answer}");
     assert!(!answer.contains("retry-after"), "{answer}");
-    assert!(
-        api.calls("/decide").is_empty(),
-        "a paid switch is never decided"
-    );
+    assert_eq!(api.calls("/decide").len(), 1);
+    assert!(api.calls("/settle").is_empty());
+    // Stilebase's own answer stops one, paid or not
+    api.answer(|call| {
+        if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else {
+            json_answer(json!({"action": "respond", "status": 403, "body": "blocked"}))
+        }
+    });
+    let (answer, _) = ask_to_switch(gate, &format!("Payment-Signature: {PAYMENT}\r\n")).await;
+    assert!(answer.starts_with("http/1.1 403"), "{answer}");
     let (answer, _) = ask_to_switch(gate, "").await;
-    assert!(answer.starts_with("http/1.1 402"), "{answer}");
+    assert!(answer.starts_with("http/1.1 403"), "{answer}");
     assert!(head.lock().unwrap().is_empty(), "the site never asked");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paid_switch_through_a_gate_that_passes_everything_goes_on_without_its_payment() {
+    let (site, head) = echo_site().await;
+    let gate = gate_with(
+        KEY,
+        "http://127.0.0.1:9",
+        &site,
+        &[("STILEBASE_DISABLED", "1")],
+        std::future::pending(),
+    )
+    .await;
+    let (answer, _) = ask_to_switch(gate, &format!("Payment-Signature: {PAYMENT}\r\n")).await;
+    assert!(answer.starts_with("http/1.1 101"), "{answer}");
+    let sent = head.lock().unwrap().clone();
+    assert!(!sent.contains("payment-signature"), "{sent}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_switch_to_anything_but_websockets_goes_on_as_a_plain_request() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let site = site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    // h2c: HTTP/2 on the same connection would carry requests the gate never decides
+    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
+    stream
+        .write_all(b"GET /robots.txt HTTP/1.1\r\nHost: shop.example.com\r\nUpgrade: h2c\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n")
+        .await
+        .unwrap();
+    let mut got = vec![0u8; 512];
+    let n = stream.read(&mut got).await.unwrap();
+    let answer = String::from_utf8_lossy(&got[..n]).to_lowercase();
+    assert!(answer.starts_with("http/1.1 200"), "{answer}");
+    let call = &site.calls("/robots.txt")[0];
+    assert!(call.headers.get("upgrade").is_none());
+    assert!(call.headers.get("http2-settings").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_switch_while_draining_keeps_its_connection_header() {
+    let (site, _) = echo_site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let gate = gate_with(
+        KEY,
+        &api.url(),
+        &site,
+        &[("STILEBASE_DRAIN_IDLE_S", "3")],
+        async move {
+            let _ = stopped.await;
+        },
+    )
+    .await;
+    stop.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (answer, _) = ask_to_switch(gate, "").await;
+    assert!(answer.starts_with("http/1.1 101"), "{answer}");
+    assert!(
+        answer.contains("connection: upgrade") && !answer.contains("close"),
+        "{answer}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_switched_connection_where_nothing_moves_is_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (site, _) = echo_site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let gate = gate_with(
+        KEY,
+        &api.url(),
+        &site,
+        &[("STILEBASE_IDLE_TIMEOUT_S", "1")],
+        std::future::pending(),
+    )
+    .await;
+    let (_, mut stream) = ask_to_switch(gate, "").await;
+    // moving keeps it open past the idle time
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        stream.write_all(b"x").await.unwrap();
+        let mut back = [0u8; 1];
+        stream.read_exact(&mut back).await.unwrap();
+    }
+    // then quiet: closed
+    let mut rest = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut rest)).await;
+    assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "{read:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -116,8 +116,9 @@ Your proxy in front of the gate (CloudFront, nginx, Caddy) may send a request ar
   `503`, with its status in `X-Stilebase-Upstream-Status`.
 - A request carrying a payment never gets `502` or `504`.
 
-**WebSockets** and other protocol switches are decided like any request, then joined to your site. A paid one is
-`503` and never reaches your site.
+**WebSockets** are decided like any request, then joined to your site; one where nothing moves for
+`STILEBASE_IDLE_TIMEOUT_S` is closed. A paid one is `503` and never reaches your site. A switch to any other protocol
+(HTTP/2's `h2c` among them) is dropped and the request goes on as plain HTTP: requests over it would never be decided.
 
 ## License
 

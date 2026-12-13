@@ -89,8 +89,9 @@ impl Trust {
 }
 
 /// Hop-by-hop headers: never passed on, either way.
-const HOP_BY_HOP: [&str; 9] = [
+const HOP_BY_HOP: [&str; 10] = [
     "connection",
+    "http2-settings",
     "keep-alive",
     "proxy-connection",
     "te",
@@ -122,6 +123,69 @@ struct Open(#[allow(dead_code)] mpsc::Sender<()>);
 struct Switched {
     open: Open,
     close: watch::Receiver<bool>,
+    /// A joined connection where nothing moved this long is closed (`STILEBASE_IDLE_TIMEOUT_S`).
+    idle: Duration,
+}
+
+/// TCP keepalive on a connection: a peer gone without closing is noticed within minutes.
+fn keep_alive(stream: &tokio::net::TcpStream) {
+    let probes = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&probes);
+}
+
+/// Copies one side of a joined connection to the other, noting each move; at its end, the other side's writing ends.
+async fn pipe(
+    mut from: impl tokio::io::AsyncRead + Unpin,
+    mut to: impl tokio::io::AsyncWrite + Unpin,
+    moved: Progress,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = match from.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        moved.touch();
+        if to.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+        moved.touch();
+    }
+    let _ = to.shutdown().await;
+}
+
+/// Both sides of a switched connection joined until both end, nothing moves for `idle`, or `close` says so.
+async fn join(
+    visitor: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    site: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    idle: Duration,
+    mut close: watch::Receiver<bool>,
+) {
+    let (visitor_reads, visitor_writes) = tokio::io::split(visitor);
+    let (site_reads, site_writes) = tokio::io::split(site);
+    let moved = Progress::now();
+    let both = async {
+        tokio::join!(
+            pipe(visitor_reads, site_writes, moved.clone()),
+            pipe(site_reads, visitor_writes, moved.clone())
+        )
+    };
+    tokio::pin!(both);
+    loop {
+        let quiet_until = moved.last() + idle;
+        tokio::select! {
+            _ = &mut both => return,
+            _ = close.wait_for(|c| *c) => return,
+            () = tokio::time::sleep_until(quiet_until.into()) => {
+                if moved.last() + idle <= Instant::now() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// How far a request's flow got: what a failure inside it is answered by (section 12).
@@ -250,6 +314,7 @@ fn upstream_client(config: &Config) -> Upstream {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
+    http.set_keepalive(Some(Duration::from_secs(60)));
     http.set_connect_timeout(Some(config.connect_timeout));
     let mut builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_webpki_roots()
@@ -376,6 +441,7 @@ async fn serve(
         switched: Switched {
             open: Open(open.clone()),
             close,
+            idle: config.idle_timeout,
         },
         config,
         gate,
@@ -383,6 +449,7 @@ async fn serve(
     });
     let accept = |stream: tokio::net::TcpStream, peer: SocketAddr| {
         let _ = stream.set_nodelay(true);
+        keep_alive(&stream);
         proxy.health.moved();
         let serving = proxy.clone();
         let service = service_fn(move |request| {
@@ -569,7 +636,10 @@ impl Proxy {
     ) -> Response<Body> {
         let mut response = self.clone().handle_one(request, peer).await;
         self.health.moved();
-        if self.health.closing.load(Ordering::Relaxed) {
+        // a switch keeps its `Connection: upgrade` (a client fails one without it); the connection ends with the switch
+        if self.health.closing.load(Ordering::Relaxed)
+            && response.status() != StatusCode::SWITCHING_PROTOCOLS
+        {
             response
                 .headers_mut()
                 .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -761,10 +831,6 @@ impl Proxy {
         phase: Arc<AtomicU8>,
     ) -> Response<Body> {
         let switching = switch_asked(request.headers());
-        if paying && switching.is_some() {
-            // a paid switch to another protocol can't be held and settled: never sent, never charged
-            return own(not_payable());
-        }
         // deciding in its own task: a failure there is Stilebase's kind (section 6), the request passes; a paid one,
         // with no usable answer, gets the payment's 503
         let deciding = {
@@ -792,6 +858,10 @@ impl Proxy {
                 (Headers::new(), None)
             }
         };
+        if switching.is_some() && hold.is_some() {
+            // a paid switch to another protocol can't be held and settled: never sent, never charged
+            return own(not_payable());
+        }
         phase.store(PASSED, Ordering::SeqCst);
         self.fail_at(Fault::AfterPass);
         let visitor_side = switching.as_ref().map(|_| hyper::upgrade::on(&mut request));
@@ -1061,16 +1131,16 @@ impl Proxy {
         let switched = self.switched.clone();
         tokio::spawn(async move {
             let _open = switched.open;
-            let mut close = switched.close;
             let (Ok(visitor), Ok(site)) = (visitor_side.await, site_side.await) else {
                 return;
             };
-            let mut visitor = TokioIo::new(visitor);
-            let mut site = TokioIo::new(site);
-            tokio::select! {
-                _ = tokio::io::copy_bidirectional(&mut visitor, &mut site) => {}
-                _ = close.wait_for(|c| *c) => {}
-            }
+            join(
+                TokioIo::new(visitor),
+                TokioIo::new(site),
+                switched.idle,
+                switched.close,
+            )
+            .await;
         });
         let mut response = Response::new(
             Full::new(Bytes::new())
@@ -1083,7 +1153,9 @@ impl Proxy {
     }
 }
 
-/// The protocol a request asks to switch to (`Upgrade`, with `upgrade` among `Connection`'s tokens); None: no switch.
+/// A WebSocket switch the request asks for (`Upgrade: websocket`, with `upgrade` among `Connection`'s tokens); None:
+/// no switch. Only WebSockets are joined: a switch to another protocol is dropped and the request goes on as it is,
+/// since a switch to HTTP/2 (`h2c`) would carry requests the gate never decides.
 fn switch_asked(headers: &HeaderMap) -> Option<HeaderValue> {
     let asked = headers
         .get_all(header::CONNECTION)
@@ -1091,7 +1163,17 @@ fn switch_asked(headers: &HeaderMap) -> Option<HeaderValue> {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .any(|t| t.trim().eq_ignore_ascii_case("upgrade"));
-    asked
-        .then(|| headers.get(header::UPGRADE).cloned())
-        .flatten()
+    let upgrades: Vec<&HeaderValue> = headers.get_all(header::UPGRADE).iter().collect();
+    match upgrades.as_slice() {
+        [one]
+            if asked
+                && one
+                    .as_bytes()
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(b"websocket") =>
+        {
+            Some(HeaderValue::from_static("websocket"))
+        }
+        _ => None,
+    }
 }

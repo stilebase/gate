@@ -299,8 +299,9 @@ impl UpstreamTarget {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-        // the name the proxy's own connections check the certificate against: the upstream URL's host
-        let tls_name = https.then(|| host.clone());
+        // the name the proxy's own connections check the certificate against (STILEBASE_UPSTREAM_TLS_NAME, else
+        // STILEBASE_UPSTREAM_HOST), else the upstream URL's host
+        let tls_name = https.then(|| config.tls_name.clone().unwrap_or_else(|| host.clone()));
         UpstreamTarget {
             port: authority.port_u16().unwrap_or(if https { 443 } else { 80 }),
             host,
@@ -805,7 +806,28 @@ mod tests {
             (target.host.as_str(), target.port),
             ("origin.internal", 8443)
         );
-        assert_eq!(target.tls_name.as_deref(), Some("origin.internal"));
+        // the proxy's: STILEBASE_UPSTREAM_HOST, else STILEBASE_UPSTREAM_TLS_NAME over it, else the upstream's host
+        assert_eq!(target.tls_name.as_deref(), Some("www.shop.example"));
+        assert_eq!(target.tls_name, config.tls_name);
+        let named = crate::config::Config::from(|name| match name {
+            "STILEBASE_UPSTREAM" => Some("https://10.0.0.5".into()),
+            "STILEBASE_UPSTREAM_TLS_NAME" => Some("origin.example.net".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            UpstreamTarget::of(&named).tls_name.as_deref(),
+            Some("origin.example.net")
+        );
+        let bare = crate::config::Config::from(|name| match name {
+            "STILEBASE_UPSTREAM" => Some("https://origin.internal".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            UpstreamTarget::of(&bare).tls_name.as_deref(),
+            Some("origin.internal")
+        );
     }
 
     #[test]
