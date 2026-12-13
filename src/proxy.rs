@@ -287,18 +287,7 @@ async fn start(
         health::start_watchdog(health.clone());
     }
     let gate = Gate::start(config.clone());
-    if let Some(path) = config.key_file.clone() {
-        // read before the first request is taken: none passes unasked for want of a key the file holds
-        if let Ok(key) = keys::read_key(&path) {
-            gate.set_key(Some(key));
-        }
-        tokio::spawn(keys::follow(
-            gate.clone(),
-            path,
-            keys::WITHOUT_KEY,
-            keys::WITH_KEY,
-        ));
-    }
+    // the heartbeat and the checks first: a slow first read of the key never looks like a stalled loop
     tokio::spawn(health::heartbeat(
         health.clone(),
         config.heartbeat_file.clone(),
@@ -313,6 +302,21 @@ async fn start(
                 upstream: health::UpstreamTarget::of(&config),
             },
         );
+    }
+    if let (Some(source), false) = (config.key_source.clone(), config.disabled) {
+        // read before the first request is taken, within a few seconds (the listener already queues connections):
+        // none passes unasked for want of a key the file or secret holds, and a slow secret never holds the site up
+        let reader = Arc::new(keys::Reader::new(&source).await);
+        let in_use = tokio::time::timeout(keys::FIRST_READ, keys::first_read(&gate, &reader))
+            .await
+            .unwrap_or(false);
+        tokio::spawn(keys::follow_from(
+            gate.clone(),
+            reader,
+            keys::WITHOUT_KEY,
+            keys::WITH_KEY,
+            in_use,
+        ));
     }
     health::sd_notify("READY=1");
     serve(listener, config, gate, health, shutdown).await;
@@ -658,6 +662,13 @@ impl Proxy {
                 })
                 .collect(),
             ip: self.client_ip(request.headers(), peer, trust),
+            // the Host the visitor asked for (an absolute target's authority when there's none)
+            host: request
+                .headers()
+                .get(http::header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .map(str::to_string)
+                .or_else(|| request.uri().authority().map(|a| a.as_str().to_string())),
         }
     }
 

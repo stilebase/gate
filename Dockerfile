@@ -1,6 +1,6 @@
 # The gate's image: a static binary on nothing (no shell, no package manager). Built natively for each architecture.
 FROM rust:1-alpine AS build
-RUN apk add --no-cache musl-dev
+RUN apk add --no-cache musl-dev ca-certificates
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -8,6 +8,8 @@ RUN cargo build --release --locked && cp target/release/stilebase-gate /stilebas
 
 FROM scratch
 COPY --from=build /stilebase-gate /stilebase-gate
+# the root certificates AWS's SDK trusts (STILEBASE_KEY_SECRET_ARN); calls to Stilebase carry their own (webpki-roots)
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 USER 65534:65534
 # the site's port, and the health checks' (never the site's)
 EXPOSE 8080 8081

@@ -221,9 +221,11 @@ struct Got {
 async fn get(gate: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Got {
     let client: Client<HttpConnector, Full<Bytes>> =
         Client::builder(TokioExecutor::new()).build(HttpConnector::new());
-    let mut request = Request::builder()
-        .uri(format!("http://{gate}{path}"))
-        .header("host", "shop.example.com");
+    let mut request = Request::builder().uri(format!("http://{gate}{path}"));
+    // shop.example.com unless the request names its own host
+    if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) {
+        request = request.header("host", "shop.example.com");
+    }
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
@@ -1144,7 +1146,7 @@ async fn a_key_file_filled_in_later_and_rotated_is_followed() {
     let followed = Duration::from_millis(300);
     tokio::spawn(stilebase_gate::keys::follow(
         gate.clone(),
-        file.clone(),
+        Arc::new(stilebase_gate::keys::Reader::File(file.clone())),
         followed,
         followed * 2,
     ));
@@ -1240,7 +1242,7 @@ async fn a_key_in_use_stays_through_a_failed_read_of_its_file() {
     let every = Duration::from_millis(200);
     tokio::spawn(stilebase_gate::keys::follow(
         gate.clone(),
-        file.clone(),
+        Arc::new(stilebase_gate::keys::Reader::File(file.clone())),
         every,
         every,
     ));
@@ -1469,7 +1471,7 @@ async fn a_rotated_key_keeps_its_settings_while_the_new_ones_cant_be_fetched() {
     let every = Duration::from_millis(200);
     tokio::spawn(stilebase_gate::keys::follow(
         gate.clone(),
-        file.clone(),
+        Arc::new(stilebase_gate::keys::Reader::File(file.clone())),
         every,
         every,
     ));
@@ -1490,6 +1492,7 @@ async fn a_rotated_key_keeps_its_settings_while_the_new_ones_cant_be_fetched() {
         scheme: "https".into(),
         headers: vec![("user-agent".into(), GPTBOT.into())],
         ip: Some("203.0.113.9".into()),
+        host: None,
     };
     let started = std::time::Instant::now();
     let check = gate.check(&request).await;
@@ -1555,4 +1558,646 @@ async fn proxy_headers_spelled_with_underscores_or_named_by_others_never_reach_t
     for (name, _) in written {
         assert!(sent.get(name).is_none(), "{name} reached the site");
     }
+}
+
+// Install keys (SPEC section 11)
+
+const INSTALL: &str = "sbi_6f1c2b3a4d5e4f608a7b9c0d1e2f3a4b_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2b";
+const INSTALL_ID: &str = "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+const INSTALL_SECRET: &str =
+    "sbisec_5b9e2f0c7a1d4e8b3c6f9a2d5e8b1c4f7a0d3e6b9c2f5a8d1e4b7c0f3a6d9e2b";
+const KEY_B: &str = "sbk_c9f0f895fb984b919f7a3d0e6b2a4c11_a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+const GATEWAY_B: &str = "c9f0f895-fb98-4b91-9f7a-3d0e6b2a4c11";
+
+fn site_of(host: &str, gateway: &str, key: &str) -> Value {
+    json!({"host": host, "gateway_id": gateway, "site_key": key})
+}
+
+/// A fake Stilebase for an install key: enroll answers from `enroll`; settings for any site; `decide` answers GPTBot
+/// 402 with the deciding gateway in the body, and passes everyone else.
+async fn install_api(enroll: impl Fn(&Call) -> Value + Send + Sync + 'static) -> Fake {
+    Fake::start(move |call| {
+        if call.path.ends_with("/enroll") {
+            json_answer(enroll(call))
+        } else if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else if call.path.ends_with("/decide") {
+            let gateway = call.path.split('/').nth(4).unwrap_or_default().to_string();
+            if String::from_utf8_lossy(&call.body).contains("GPTBot") {
+                json_answer(json!({"action": "respond", "status": 402, "body": gateway}))
+            } else {
+                json_answer(json!({"action": "pass"}))
+            }
+        } else {
+            json_answer(json!({}))
+        }
+    })
+    .await
+}
+
+/// Whether a call was signed with `secret` (section 2).
+fn signed_with(call: &Call, secret: &str) -> bool {
+    let timestamp: u64 = call.headers["stilebase-timestamp"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let path = call.path.split('?').next().unwrap();
+    let method = if call.path.ends_with("/settings") {
+        "GET"
+    } else {
+        "POST"
+    };
+    let [_, signature] =
+        stilebase_gate::signing::signed_headers(secret, timestamp, method, path, &call.body);
+    call.headers["stilebase-signature"].to_str().unwrap() == signature.1
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_install_key_with_its_domain_enrolls_proves_it_and_decides_with_that_sites_key() {
+    let site = site().await;
+    // ready for its own domain; the key's primary is another site, never taken
+    let api = install_api(|_| {
+        json!({"status": "ready", "retry_seconds": 3600, "gateway_id": GATEWAY, "site_key": KEY,
+               "primary": site_of("other.example", GATEWAY_B, KEY_B)})
+    })
+    .await;
+    let more = [("STILEBASE_DOMAIN", "Shop.Example.com")];
+    let gate = gate_with(
+        INSTALL,
+        &api.url(),
+        &site.url(),
+        &more,
+        std::future::pending(),
+    )
+    .await;
+    // the very first request waits for the enroll call and the settings
+    let first = get(gate, "/listings/2", &[("user-agent", GPTBOT)]).await;
+    assert_eq!(
+        (first.status, first.body.as_ref()),
+        (402, GATEWAY.as_bytes())
+    );
+    let enroll = &api.calls("/enroll")[0];
+    assert_eq!(enroll.path, format!("/v1/gate/keys/{INSTALL_ID}/enroll"));
+    assert!(
+        signed_with(enroll, INSTALL_SECRET),
+        "signed with the install key's secret"
+    );
+    let sent = enroll.json();
+    assert_eq!(
+        (sent["host"].as_str(), sent["source"].as_str()),
+        (Some("shop.example.com"), Some("domain"))
+    );
+    let nonce = sent["nonce"].as_str().unwrap();
+    assert!(nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(sent.get("domains").is_none());
+    // decided with the site key Stilebase handed back, the host reported with it
+    let decide = &api.calls("/decide")[0];
+    assert!(signed_with(
+        decide,
+        KEY.split('_')
+            .next_back()
+            .map(|s| format!("sbsec_{s}"))
+            .unwrap()
+            .as_str()
+    ));
+    assert_eq!(decide.json()["request"]["host"], "shop.example.com");
+    assert!(!String::from_utf8_lossy(&decide.body).contains(INSTALL_SECRET));
+
+    // the proof, answered by the gate itself, for any visitor's Host
+    let n = "abc-123";
+    let s = stilebase_gate::install::hmac_hex(
+        INSTALL_SECRET,
+        &format!("challenge:shop.example.com:{n}"),
+    );
+    let decides = api.calls("/decide").len();
+    let proof = get(
+        gate,
+        &format!("/.well-known/stilebase-verify.txt?n={n}&s={s}"),
+        &[("host", "anything.example")],
+    )
+    .await;
+    assert_eq!(proof.status, 200);
+    let expected =
+        stilebase_gate::install::hmac_hex(INSTALL_SECRET, &format!("verify:shop.example.com:{n}"));
+    assert_eq!(proof.body, format!("stilebase-verify={expected}"));
+    assert_eq!(header(&proof, "cache-control"), Some("no-store"));
+    assert_eq!(
+        api.calls("/decide").len(),
+        decides,
+        "no call to Stilebase for the proof"
+    );
+    assert!(site.calls("stilebase-verify").is_empty());
+    // a wrong one goes on to the site
+    let wrong = get(
+        gate,
+        &format!(
+            "/.well-known/stilebase-verify.txt?n={n}&s={}",
+            "0".repeat(64)
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(wrong.body, "the page");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_install_key_without_a_domain_decides_every_host_with_the_keys_primary() {
+    let site = site().await;
+    let api = install_api(|_| {
+        json!({"status": "waiting", "retry_seconds": 600, "reason": "add it?",
+               "primary": site_of("example.com", GATEWAY, KEY)})
+    })
+    .await;
+    let gate = gate(INSTALL, &api.url(), &site.url()).await;
+    let first = get(gate, "/a", &[("user-agent", GPTBOT)]).await;
+    assert_eq!(
+        (first.status, first.body.as_ref()),
+        (402, GATEWAY.as_bytes())
+    );
+    let sent = api.calls("/enroll")[0].json();
+    assert_eq!(
+        (sent["host"].as_str(), sent["source"].as_str()),
+        (Some("shop.example.com"), Some("request"))
+    );
+    // another Host picks nothing: still the primary, and no more enroll calls
+    let other = get(
+        gate,
+        "/b",
+        &[("user-agent", GPTBOT), ("host", "evil.example")],
+    )
+    .await;
+    assert_eq!(
+        (other.status, other.body.as_ref()),
+        (402, GATEWAY.as_bytes())
+    );
+    assert_eq!(
+        api.calls("/decide")[1].json()["request"]["host"],
+        "evil.example"
+    );
+    assert_eq!(api.calls("/enroll").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_install_key_without_a_site_lets_everyone_through_and_asks_at_most_every_ten_seconds() {
+    let site = site().await;
+    let api =
+        install_api(|_| json!({"status": "waiting", "retry_seconds": 600, "reason": "add it?"}))
+            .await;
+    let (gate, health) = gate_and_health(
+        INSTALL,
+        &api.url(),
+        &site.url(),
+        &[],
+        std::future::pending(),
+    )
+    .await;
+    let got = get(gate, "/a", &[("user-agent", GPTBOT)]).await;
+    assert_eq!(got.body, "the page");
+    for host in ["made-up-1.example", "made-up-2.example"] {
+        get(gate, "/a", &[("user-agent", GPTBOT), ("host", host)]).await;
+    }
+    assert_eq!(
+        api.calls("/enroll").len(),
+        1,
+        "one call, then at most one every 10 s"
+    );
+    assert!(api.calls("/decide").is_empty());
+    let checks = get(health, "/healthz", &[]).await;
+    let body: Value = serde_json::from_slice(&checks.body).unwrap();
+    assert_eq!(
+        (body["key"].as_str(), body["sites"].as_u64()),
+        (Some("enrolling"), Some(0))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn several_domains_each_decided_with_their_own_site_and_others_pass_unreported() {
+    let site = site().await;
+    let api = install_api(|_| {
+        json!({"status": "verifying", "retry_seconds": 3600,
+               "sites": [site_of("shop.example.com", GATEWAY, KEY), site_of("b.example.com", GATEWAY_B, KEY_B)],
+               "primary": site_of("primary.example", GATEWAY_B, KEY_B)})
+    })
+    .await;
+    let more = [("STILEBASE_DOMAINS", "shop.example.com, b.example.com")];
+    let gate = gate_with(
+        INSTALL,
+        &api.url(),
+        &site.url(),
+        &more,
+        std::future::pending(),
+    )
+    .await;
+    let a = get(gate, "/x", &[("user-agent", GPTBOT)]).await;
+    assert_eq!((a.status, a.body.as_ref()), (402, GATEWAY.as_bytes()));
+    let b = get(
+        gate,
+        "/x",
+        &[("user-agent", GPTBOT), ("host", "www.b.example.com")],
+    )
+    .await;
+    assert_eq!(
+        (b.status, b.body.as_ref()),
+        (402, GATEWAY_B.as_bytes()),
+        "the www. twin is b's"
+    );
+    let other = get(
+        gate,
+        "/x",
+        &[("user-agent", GPTBOT), ("host", "primary.example")],
+    )
+    .await;
+    assert_eq!(
+        other.body, "the page",
+        "not listed: passes, never the key's primary"
+    );
+    // nor proved: a visitor picks the Host
+    let n = "n1";
+    let s = stilebase_gate::install::hmac_hex(
+        INSTALL_SECRET,
+        &format!("challenge:primary.example:{n}"),
+    );
+    let unlisted = format!("/.well-known/stilebase-verify.txt?n={n}&s={s}");
+    assert_eq!(
+        get(gate, &unlisted, &[("host", "primary.example")])
+            .await
+            .body,
+        "the page"
+    );
+    let decides = api.calls("/decide");
+    assert_eq!(decides.len(), 2);
+    assert_eq!(decides[1].json()["request"]["host"], "b.example.com");
+    let enrolls = api.calls("/enroll");
+    assert_eq!(enrolls.len(), 1, "one call taught every listed site");
+    let sent = enrolls[0].json();
+    assert_eq!(
+        sent["domains"],
+        json!(["shop.example.com", "b.example.com"])
+    );
+    assert_eq!(
+        (sent["host"].as_str(), sent["source"].as_str()),
+        (Some("shop.example.com"), Some("domain"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_site_key_is_enrolled_again_and_the_new_key_used() {
+    let site = site().await;
+    let rotated = format!("sbk_8f14e45fceea467a95751e2a5e4c8a01_{}", "d".repeat(64));
+    let rotated_secret = format!("sbsec_{}", "d".repeat(64));
+    let enrolls = Arc::new(Mutex::new(0));
+    let counting = enrolls.clone();
+    let (first, second) = (KEY.to_string(), rotated.clone());
+    let accepted = rotated_secret.clone();
+    let api = Fake::start(move |call| {
+        if call.path.ends_with("/enroll") {
+            let mut n = counting.lock().unwrap();
+            *n += 1;
+            let key = if *n == 1 { &first } else { &second };
+            json_answer(json!({"status": "ready", "retry_seconds": 3600, "gateway_id": GATEWAY, "site_key": key}))
+        } else if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else if signed_with(call, &accepted) {
+            json_answer(json!({"action": "respond", "status": 402, "body": "pay"}))
+        } else {
+            (401, vec![], b"{}".to_vec()) // the site's key was rotated
+        }
+    })
+    .await;
+    let more = [("STILEBASE_DOMAIN", "shop.example.com")];
+    let gate = gate_with(
+        INSTALL,
+        &api.url(),
+        &site.url(),
+        &more,
+        std::future::pending(),
+    )
+    .await;
+    let refused = get(gate, "/a", &[("user-agent", GPTBOT)]).await;
+    assert_eq!(refused.body, "the page", "refused: the request passes");
+    // enroll calls are at most every 10 s
+    tokio::time::sleep(Duration::from_millis(10_200)).await;
+    get(gate, "/a", &[("user-agent", GPTBOT)]).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        *enrolls.lock().unwrap(),
+        2,
+        "enrolled again after the refusal"
+    );
+    let paid = get(gate, "/a", &[("user-agent", GPTBOT)]).await;
+    assert_eq!(paid.status, 402, "decided with the new key");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_from_secrets_manager_read_and_followed() {
+    let value = Arc::new(Mutex::new(Some(INSTALL.to_string())));
+    let current = value.clone();
+    let aws = Fake::start(move |call| {
+        assert_eq!(
+            call.headers["x-amz-target"],
+            "secretsmanager.GetSecretValue"
+        );
+        assert!(call.headers.contains_key("authorization"), "signed");
+        match current.lock().unwrap().clone() {
+            Some(secret) => (
+                200,
+                vec![("content-type", "application/x-amz-json-1.1".into())],
+                json!({"ARN": "arn", "Name": "key", "SecretString": secret})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            None => (
+                400,
+                vec![("content-type", "application/x-amz-json-1.1".into())],
+                json!({"__type": "ResourceNotFoundException", "message": "no"})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        }
+    })
+    .await;
+    let arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:stilebase-key-AbCdEf";
+    let reader = stilebase_gate::secrets::SecretReader::for_tests(arn, &aws.url());
+    assert!(matches!(reader.read().await.as_deref(), Ok(INSTALL)));
+    assert_eq!(aws.calls("/")[0].json()["SecretId"], arn);
+    *value.lock().unwrap() = None;
+    let problem = reader.read().await.unwrap_err();
+    assert!(
+        problem.definite && problem.problem.contains("doesn't exist"),
+        "{problem:?}"
+    );
+
+    // followed by the gate, rotated from an install key to a site key
+    *value.lock().unwrap() = Some(INSTALL.to_string());
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_UPSTREAM", "http://127.0.0.1:9".to_string()),
+        ("STILEBASE_API_URL", "http://127.0.0.1:9".to_string()),
+    ]);
+    let gate =
+        stilebase_gate::gate::Gate::start(Config::from(|name| env.get(name).cloned()).unwrap());
+    let reader = Arc::new(stilebase_gate::keys::Reader::Secret(
+        stilebase_gate::secrets::SecretReader::for_tests(arn, &aws.url()),
+    ));
+    let every = Duration::from_millis(200);
+    tokio::spawn(stilebase_gate::keys::follow(
+        gate.clone(),
+        reader,
+        every,
+        every,
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(gate.status().key, stilebase_gate::gate::KeyState::Enrolling);
+    *value.lock().unwrap() = Some(KEY.to_string());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_ne!(
+        gate.status().key,
+        stilebase_gate::gate::KeyState::Enrolling,
+        "the site key in use"
+    );
+    assert_eq!(gate.status().sites, 1);
+}
+
+fn agent_request() -> stilebase_gate::protocol::GateRequest {
+    stilebase_gate::protocol::GateRequest {
+        method: "GET".into(),
+        path: "/listings/2".into(),
+        scheme: "https".into(),
+        headers: vec![("user-agent".into(), GPTBOT.into())],
+        ip: Some("203.0.113.9".into()),
+        host: None,
+    }
+}
+
+fn is_402(check: &stilebase_gate::gate::Check) -> bool {
+    matches!(check, stilebase_gate::gate::Check::Respond(r) if r.status == 402)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_site_key_starts_with_the_breaker_closed() {
+    let rotated_secret = format!("sbsec_{}", "d".repeat(64));
+    let accepted = rotated_secret.clone();
+    let api = Fake::start(move |call| {
+        if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else if signed_with(call, &accepted) {
+            json_answer(json!({"action": "respond", "status": 402, "body": "pay"}))
+        } else {
+            (401, vec![], b"{}".to_vec()) // the old key, rotated away
+        }
+    })
+    .await;
+    let dir = std::env::temp_dir().join(format!("stilebase-gate-breaker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("key");
+    std::fs::write(&file, KEY).unwrap();
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_KEY_FILE", file.display().to_string()),
+        ("STILEBASE_API_URL", api.url()),
+        ("STILEBASE_UPSTREAM", "http://127.0.0.1:9".to_string()),
+    ]);
+    let gate =
+        stilebase_gate::gate::Gate::start(Config::from(|name| env.get(name).cloned()).unwrap());
+    let reader = Arc::new(stilebase_gate::keys::Reader::File(file.clone()));
+    stilebase_gate::keys::first_read(&gate, &reader).await;
+    // the old key refused until the breaker opens
+    for _ in 0..8 {
+        assert!(!is_402(&gate.check(&agent_request()).await));
+    }
+    std::fs::write(
+        &file,
+        format!("sbk_8f14e45fceea467a95751e2a5e4c8a01_{}", "d".repeat(64)),
+    )
+    .unwrap();
+    stilebase_gate::keys::first_read(&gate, &reader).await;
+    assert!(
+        is_402(&gate.check(&agent_request()).await),
+        "decided with the new key at once"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_manager_out_of_reach_never_drops_the_key_in_use() {
+    let reachable = Arc::new(Mutex::new(true));
+    let up = reachable.clone();
+    let aws = Fake::start(move |_| {
+        if *up.lock().unwrap() {
+            (
+                200,
+                vec![("content-type", "application/x-amz-json-1.1".into())],
+                json!({"SecretString": KEY}).to_string().into_bytes(),
+            )
+        } else {
+            (503, vec![], b"unavailable".to_vec())
+        }
+    })
+    .await;
+    let arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:stilebase-key-AbCdEf";
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_UPSTREAM", "http://127.0.0.1:9".to_string()),
+        ("STILEBASE_API_URL", "http://127.0.0.1:9".to_string()),
+    ]);
+    let gate =
+        stilebase_gate::gate::Gate::start(Config::from(|name| env.get(name).cloned()).unwrap());
+    let reader = Arc::new(stilebase_gate::keys::Reader::Secret(
+        stilebase_gate::secrets::SecretReader::for_tests(arn, &aws.url()),
+    ));
+    let every = Duration::from_millis(200);
+    tokio::spawn(stilebase_gate::keys::follow(
+        gate.clone(),
+        reader,
+        every,
+        every,
+    ));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(gate.status().sites, 1);
+    *reachable.lock().unwrap() = false;
+    // well past three failed reads (5 s apart)
+    tokio::time::sleep(Duration::from_millis(12_000)).await;
+    assert!(aws.calls("/").len() >= 3, "read again meanwhile");
+    assert_ne!(
+        gate.status().key,
+        stilebase_gate::gate::KeyState::Missing,
+        "the key in use stays"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_first_read_never_holds_the_health_checks_up() {
+    let aws = Fake::start(|_| {
+        std::thread::sleep(Duration::from_secs(6)); // Secrets Manager out of reach
+        (503, vec![], vec![])
+    })
+    .await;
+    // the SDK's own variables: its endpoint (only this test reads a secret through the configuration) and credentials
+    std::env::set_var("AWS_ENDPOINT_URL_SECRETS_MANAGER", aws.url());
+    std::env::set_var("AWS_ACCESS_KEY_ID", "AKIDTEST");
+    std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret");
+    let site = site().await;
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_UPSTREAM", site.url()),
+        (
+            "STILEBASE_KEY_SECRET_ARN",
+            "arn:aws:secretsmanager:us-east-1:123456789012:secret:slow-AbCdEf".to_string(),
+        ),
+    ]);
+    let config = Config::from(|name| env.get(name).cloned()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let health = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let health_addr = health.local_addr().unwrap();
+    let started = std::time::Instant::now();
+    tokio::spawn(proxy::run(
+        listener,
+        Some(health),
+        config,
+        std::future::pending(),
+    ));
+    let live = tokio::time::timeout(
+        Duration::from_millis(1500),
+        get(health_addr, "/healthz/live", &[]),
+    )
+    .await;
+    assert_eq!(live.expect("answered before the key is read").status, 200);
+    // requests wait for the first read at most 3 s, then pass while it goes on
+    let page = get(addr, "/a", &[("user-agent", GPTBOT)]).await;
+    assert_eq!(page.body, "the page");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!aws.calls("/").is_empty(), "the secret was asked for");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_from_the_first_read_survives_a_failed_read_right_after() {
+    let reads = Arc::new(Mutex::new(0));
+    let counting = reads.clone();
+    let aws = Fake::start(move |_| {
+        let mut n = counting.lock().unwrap();
+        *n += 1;
+        if *n == 1 {
+            (
+                200,
+                vec![("content-type", "application/x-amz-json-1.1".into())],
+                json!({"SecretString": KEY}).to_string().into_bytes(),
+            )
+        } else {
+            (503, vec![], b"unavailable".to_vec()) // a blip just after start
+        }
+    })
+    .await;
+    let arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:stilebase-key-AbCdEf";
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_UPSTREAM", "http://127.0.0.1:9".to_string()),
+        ("STILEBASE_API_URL", "http://127.0.0.1:9".to_string()),
+    ]);
+    let gate =
+        stilebase_gate::gate::Gate::start(Config::from(|name| env.get(name).cloned()).unwrap());
+    let reader = Arc::new(stilebase_gate::keys::Reader::Secret(
+        stilebase_gate::secrets::SecretReader::for_tests(arn, &aws.url()),
+    ));
+    assert!(stilebase_gate::keys::first_read(&gate, &reader).await);
+    let every = Duration::from_millis(200);
+    tokio::spawn(stilebase_gate::keys::follow_from(
+        gate.clone(),
+        reader,
+        every,
+        every,
+        true,
+    ));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(*reads.lock().unwrap() >= 2, "read again, and failed");
+    assert_ne!(
+        gate.status().key,
+        stilebase_gate::gate::KeyState::Missing,
+        "the key in use stays"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_install_key_reports_its_host_again_at_once() {
+    let site = site().await;
+    let new_secret = format!("sbisec_{}", "e".repeat(64));
+    let accepted = new_secret.clone();
+    let api = Fake::start(move |call| {
+        if call.path.ends_with("/enroll") {
+            if signed_with(call, &accepted) {
+                json_answer(
+                    json!({"status": "waiting", "retry_seconds": 600, "reason": "add it?",
+                                   "primary": site_of("example.com", GATEWAY, KEY)}),
+                )
+            } else {
+                (401, vec![], b"{}".to_vec()) // the old secret, rotated away: no Retry-After, an hour's wait
+            }
+        } else if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else {
+            json_answer(json!({"action": "respond", "status": 402, "body": "pay"}))
+        }
+    })
+    .await;
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_KEY", INSTALL.to_string()),
+        ("STILEBASE_API_URL", api.url()),
+        ("STILEBASE_UPSTREAM", site.url()),
+    ]);
+    let gate =
+        stilebase_gate::gate::Gate::start(Config::from(|name| env.get(name).cloned()).unwrap());
+    let mut request = agent_request();
+    request.host = Some("shop.example.com".into());
+    assert!(!is_402(&gate.check(&request).await), "refused: passes");
+    assert_eq!(gate.status().key, stilebase_gate::gate::KeyState::Refused);
+    // the owner rotates it: the same key, a new secret
+    let rotated = format!("sbi_6f1c2b3a4d5e4f608a7b9c0d1e2f3a4b_{}", "e".repeat(64));
+    gate.set_key(stilebase_gate::install::parse_key(&rotated));
+    gate.check(&request).await; // reports its host again at once (in the background)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        is_402(&gate.check(&request).await),
+        "enrolled again, decided with the primary"
+    );
+    assert_eq!(api.calls("/enroll").len(), 2);
 }
