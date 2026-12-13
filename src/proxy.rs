@@ -831,8 +831,9 @@ impl Proxy {
         phase: Arc<AtomicU8>,
     ) -> Response<Body> {
         let switching = switch_asked(request.headers());
-        // deciding in its own task: a failure there is Stilebase's kind (section 6), the request passes; a paid one,
-        // with no usable answer, gets the payment's 503
+        // deciding in its own task: a failure of the gate's own code there is answered 503, never passed (it reads
+        // what the visitor sent: a request made to make the gate fail never gets a page free); Stilebase's own
+        // failures are answered inside `check`, where the request passes (section 6)
         let deciding = {
             let proxy = self.clone();
             tokio::spawn(async move {
@@ -847,15 +848,10 @@ impl Proxy {
                 response_headers,
                 hold,
             }) => (response_headers, hold),
-            Err(_) if paying => {
-                self.gate
-                    .report("deciding a paid request failed inside the gate: answered 503");
-                return own(unknown_payment(UNKNOWN_RETRY));
-            }
             Err(_) => {
                 self.gate
-                    .report("deciding a request failed inside the gate: it passes");
-                (Headers::new(), None)
+                    .report("deciding a request failed inside the gate: answered 503");
+                return failed(paying);
             }
         };
         if switching.is_some() && hold.is_some() {

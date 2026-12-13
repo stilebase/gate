@@ -15,15 +15,15 @@ It goes in **two pull requests**, each with its own review cycles: smaller chang
 1. **Failures before `pass` pass** (SPEC section 12, `proxy_answers.statuses`). Today any failure inside a request's
    handling is answered `503` (`gate_failed`). SPEC's split:
    - a failure **reading or parsing the request** (before the flow reaches a decision): `503` `gate_failed`, as now;
-   - a failure **deciding** (the gate's own code between reading the request and `pass`, Stilebase's answer included):
-     Stilebase failed (section 6), so the request **passes**;
+   - a failure of the gate's own code **deciding**: `503` `gate_failed` too (decided in review: that code reads what
+     the visitor sent, so a request made to make it fail never gets a page free); Stilebase failing still passes, as
+     section 6 says;
    - a failure **between `pass` and sending** the request on: `502` `unreachable` without a payment (nothing reached
      the site, so going around repeats nothing), `503` `unknown_payment` with one;
    - a failure **after the site got the request**: `503`, as now.
 
-   How: the decision runs in its own task, so its failure is caught where the request still exists and the request
-   goes on. The request's flow marks how far it got (decided, sent), and the handler that catches a failure answers by
-   that mark.
+   How: the request's flow marks how far it got (deciding, passed, sent), and the handler that catches a failure
+   answers by that mark.
 2. **WebSockets and other protocol switches** (SPEC section 7, `proxy_answers`):
    - a request asking to switch protocols (`Upgrade` with `Connection: upgrade`) is decided like any other;
    - on `pass` it goes to the site with its `Upgrade` and `Connection` kept (today they're dropped as hop-by-hop), and

@@ -2266,8 +2266,13 @@ async fn every_failure_is_answered_by_how_far_the_request_got() {
             "unknown_payment",
             false,
         ),
-        // deciding: Stilebase's kind of failure, the request passes; a payment gets its 503
-        (Fault::Deciding, None, "unknown_payment", false),
+        // deciding, the gate's own code: 503, never passed (a request made to make it fail gets no page free)
+        (
+            Fault::Deciding,
+            Some("gate_failed"),
+            "unknown_payment",
+            false,
+        ),
         // between pass and sending: nothing reached the site, 502 sends it around; a payment's 503
         (
             Fault::AfterPass,

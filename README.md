@@ -110,8 +110,9 @@ Your proxy in front of the gate (CloudFront, nginx, Caddy) may send a request ar
 
 - `502` (`Stilebase-Gate: unreachable`) only for a request without a payment that never reached your site: your site
   couldn't be connected to, or the gate failed between deciding and sending it on.
-- A failure while deciding is treated as Stilebase failing: the request passes. A failure reading the request is
-  `503`, never sent around.
+- Stilebase failing (unreachable, slow, an error, an answer the gate can't read): the request passes. The gate's own
+  failure reading or deciding the request is `503`, never sent around: a request made to make the gate fail gets no
+  page.
 - After your site got the request, a failure is `503`: it isn't sent twice. Your site's own `502` and `504` go out as
   `503`, with its status in `X-Stilebase-Upstream-Status`.
 - A request carrying a payment never gets `502` or `504`.
