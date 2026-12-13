@@ -42,8 +42,8 @@ It goes in **two pull requests**, each with its own review cycles: smaller chang
      be set this way, as a start-up error: `Host`, hop-by-hop headers, `X-Forwarded-*`, the payment headers and the
      gate's own. Their values never reach a log line or an error message.
 4. **A watchdog that tells a stalled gate from a busy one** (decided in slice 3). The process ends only when the
-   heartbeat is late **and** nothing moved in that time while work was waiting: no connection accepted, no answer
-   finished, connections or requests in flight. A gate busy with a flood keeps finishing answers, so it's left
+   heartbeat is late **and** no answer finished in that time (connections accepted don't count: they're accepted
+   off the workers, so they'd count while every worker is stuck). A gate busy with a flood keeps finishing answers, so it's left
    running. Still opt-in (`STILEBASE_WATCHDOG_EXIT=1`, set by every shipped setup). Whether it's on by default is
    decided after the load test of the proxy plan's step 5.
 5. **Tests, and the TODO's test:**
