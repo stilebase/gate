@@ -7,6 +7,11 @@
 #                        STILEBASE_UPSTREAM_TLS_NAME), `header_up Host ...` (its STILEBASE_UPSTREAM_HOST) and a
 #                        `header_up` line for each of its STILEBASE_UPSTREAM_HEADERS
 #   :80                  your site's address (Caddy then gets its certificate)
+# Caddy needs the gate's health port (STILEBASE_HEALTH_PORT, 8081), reachable from Caddy: without it Caddy's checks
+# fail and it takes a working gate out for good (people and agents then reach your site without it). Never set the
+# port off, or bind it (STILEBASE_HEALTH_LISTEN) where Caddy can't reach it.
+# If Caddy itself sits behind a load balancer or CDN, set Caddy's `trusted_proxies` (and `client_ip_headers`) in its
+# global options, so {client_ip} below is the visitor's address and not the load balancer's.
 # Give the gate Caddy's address in STILEBASE_TRUSTED_PROXIES, so it reads the visitor's address from
 # X-Forwarded-For. Run the gate with STILEBASE_WATCHDOG_EXIT=1 and a restarter (Docker's --restart, systemd): a gate
 # whose loop stalls ends itself within 10 s and is restarted, instead of staying out of the path.
@@ -32,8 +37,8 @@
 
 # Address headers set or cleared, to the gate and around it alike.
 (stilebase_headers) {
-	header_up X-Real-IP {remote_host}
-	header_up X-Forwarded-For {remote_host}
+	header_up X-Real-IP {client_ip}
+	header_up X-Forwarded-For {client_ip}
 	header_up -Forwarded
 	header_up -X-Forwarded-Port
 	header_up -X-Forwarded-Ssl
@@ -56,8 +61,15 @@
 	header_up -True_Client_IP
 	header_up -CF_Connecting_IP
 	header_up -X_Client_IP
+	header_up -X_Forwarded_Port
+	header_up -X_Forwarded_Ssl
+	header_up -X_Forwarded_Scheme
+	header_up -Fastly_Client_IP
+	header_up -X_Cluster_Client_IP
 	header_up -Payment_Signature
 	header_up -X_Payment
+	# CloudFront's headers (CloudFront-Viewer-Address...): only CloudFront with the gate's origin secret may set them
+	header_up -CloudFront-*
 }
 
 (stilebase_gate) {

@@ -102,6 +102,10 @@ for p in "${PROXIES[@]}"; do
   n=${NAMES[$p]}
   expect "$n: people reach the site" "$(ask "$p" GET /c)" "200|||the page"
   expect "$n: a payment never goes around" "$(ask "$p" GET /c "${PAID[@]}")" '503||5|{"error":"payment_outcome_unknown"}'
+  around=$(ask "$p" GET /headers -H 'X-Real-IP: 127.0.0.1' -H 'X_Real_IP: 127.0.0.1' -H 'X-Forwarded-For: 127.0.0.9' \
+    -H 'CloudFront-Viewer-Address: 127.0.0.1:1' | cut -d'|' -f4-)
+  expect "$n: around the gate, address headers a visitor writes never reach the site either" \
+    "$(echo "$around" | grep -c -e 'x-real-ip=127' -e '127\.0\.0\.9' || true)" "0"
   # nginx keeps the body and sends it around (nothing reached the gate); Caddy can't send a body twice: 503
   want=$([ "$n" = nginx ] && echo "200|the page" || echo '503|{"error":"gate_failed"}')
   expect "$n: a POST while the gate is down" "$(ask "$p" POST /post-$n -d x=1 | cut -d'|' -f1,4)" "$want"
