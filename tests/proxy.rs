@@ -2156,3 +2156,48 @@ async fn a_key_from_the_first_read_survives_a_failed_read_right_after() {
         "the key in use stays"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_install_key_reports_its_host_again_at_once() {
+    let site = site().await;
+    let new_secret = format!("sbisec_{}", "e".repeat(64));
+    let accepted = new_secret.clone();
+    let api = Fake::start(move |call| {
+        if call.path.ends_with("/enroll") {
+            if signed_with(call, &accepted) {
+                json_answer(
+                    json!({"status": "waiting", "retry_seconds": 600, "reason": "add it?",
+                                   "primary": site_of("example.com", GATEWAY, KEY)}),
+                )
+            } else {
+                (401, vec![], b"{}".to_vec()) // the old secret, rotated away: no Retry-After, an hour's wait
+            }
+        } else if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else {
+            json_answer(json!({"action": "respond", "status": 402, "body": "pay"}))
+        }
+    })
+    .await;
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_KEY", INSTALL.to_string()),
+        ("STILEBASE_API_URL", api.url()),
+        ("STILEBASE_UPSTREAM", site.url()),
+    ]);
+    let gate =
+        stilebase_gate::gate::Gate::start(Config::from(|name| env.get(name).cloned()).unwrap());
+    let mut request = agent_request();
+    request.host = Some("shop.example.com".into());
+    assert!(!is_402(&gate.check(&request).await), "refused: passes");
+    assert_eq!(gate.status().key, stilebase_gate::gate::KeyState::Refused);
+    // the owner rotates it: the same key, a new secret
+    let rotated = format!("sbi_6f1c2b3a4d5e4f608a7b9c0d1e2f3a4b_{}", "e".repeat(64));
+    gate.set_key(stilebase_gate::install::parse_key(&rotated));
+    gate.check(&request).await; // reports its host again at once (in the background)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        is_402(&gate.check(&request).await),
+        "enrolled again, decided with the primary"
+    );
+    assert_eq!(api.calls("/enroll").len(), 2);
+}

@@ -631,6 +631,13 @@ impl Gate {
                     for slot in &mut h.listed {
                         slot.ask_at = None;
                     }
+                    // and the hosts seen: a wait the old secret's refusal set says nothing of the new one
+                    for (_, seen) in &mut h.hosts {
+                        seen.due = None;
+                    }
+                    for (_, due) in &mut h.dropped {
+                        *due = None;
+                    }
                 } else {
                     let generation = h.generation + 1;
                     *h = self.install_holding(generation);
