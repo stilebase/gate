@@ -53,7 +53,8 @@ pub struct Health {
     pub closing: AtomicBool,
     /// The self-check's token, random for each process.
     pub token: String,
-    /// Connections accepted and answers finished, counted: a loop still doing these isn't stalled, only busy.
+    /// Answers finished, counted: a loop still finishing them isn't stalled, only busy. (Not connections accepted:
+    /// they're accepted off the workers, so they'd count while every worker is stuck.)
     progress: AtomicU64,
     upstream: tokio::sync::Mutex<UpstreamCheck>,
 }
@@ -91,7 +92,7 @@ impl Health {
         })
     }
 
-    /// A connection accepted or an answer finished.
+    /// An answer finished.
     pub fn moved(&self) {
         self.progress.fetch_add(1, Ordering::Relaxed);
     }

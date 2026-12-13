@@ -2634,7 +2634,15 @@ async fn the_owners_headers_go_to_the_site_over_the_visitors() {
         std::future::pending(),
     )
     .await;
-    get(gate, "/a", &[("x-origin-secret", "a guess")]).await;
+    get(
+        gate,
+        "/a",
+        &[
+            ("x-origin-secret", "a guess"),
+            ("x_origin_secret", "another"),
+        ],
+    )
+    .await;
     let call = &site.calls("/a")[0];
     let sent: Vec<&str> = call
         .headers
@@ -2643,6 +2651,7 @@ async fn the_owners_headers_go_to_the_site_over_the_visitors() {
         .map(|v| v.to_str().unwrap())
         .collect();
     assert_eq!(sent, ["the owners"]);
+    assert!(call.headers.get("x_origin_secret").is_none());
     assert_eq!(call.headers["x-env"], "prod");
     // never to Stilebase
     let decided = api.calls("/decide")[0].json();
@@ -2688,4 +2697,15 @@ async fn a_held_payment_settles_with_its_own_site_after_the_gate_moved_to_anothe
         signed_with(settled, &secret),
         "signed with the site that decided it"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_before_pass_is_never_sent_around() {
+    // a crash where the flow hasn't passed yet: 503, never the 502 that sends it around
+    let site = site().await;
+    let api = stilebase(json!({"action": "pass"}), json!({})).await;
+    let gate = gate_failing(stilebase_gate::config::Fault::Flow, &api.url(), &site.url()).await;
+    let got = get(gate, "/listings/2", &[("user-agent", GPTBOT)]).await;
+    is_answer(&got, "gate_failed");
+    assert!(site.calls("/listings/2").is_empty());
 }

@@ -450,7 +450,6 @@ async fn serve(
     let accept = |stream: tokio::net::TcpStream, peer: SocketAddr| {
         let _ = stream.set_nodelay(true);
         keep_alive(&stream);
-        proxy.health.moved();
         let serving = proxy.clone();
         let service = service_fn(move |request| {
             let proxy = serving.clone();
@@ -715,18 +714,23 @@ impl Proxy {
         }
     }
 
-    /// The answer to a failure inside a request's flow, by how far it got: before the site got it, a `502` that sends
-    /// it around the gate (nothing reached the site); after, `503` (it isn't sent twice). A paid one: `503` either way.
+    /// The answer to a failure inside a request's flow, by how far it got: passed and not yet sent, a `502` that sends
+    /// it around the gate (nothing reached the site); before pass or after sending, `503`. A paid one: `503` always.
     fn after_failure(&self, phase: &AtomicU8, paying: bool) -> Response<Body> {
-        if phase.load(Ordering::SeqCst) == SENT {
-            self.gate.report(
-                "handling a request failed inside the gate after the site got it: answered 503",
-            );
-            failed(paying)
-        } else {
-            self.gate
-                .report("handling a request failed inside the gate before the site got it");
-            not_sent(paying)
+        match phase.load(Ordering::SeqCst) {
+            // passed, never sent: nothing reached the site, so going around repeats nothing
+            PASSED => {
+                self.gate
+                    .report("handling a request failed inside the gate before the site got it");
+                not_sent(paying)
+            }
+            // before pass (never around: a request made to make the gate fail gets no page), or after the site got
+            // it (never twice)
+            _ => {
+                self.gate
+                    .report("handling a request failed inside the gate: answered 503");
+                failed(paying)
+            }
         }
     }
 
@@ -830,6 +834,7 @@ impl Proxy {
         trusted_peer: Trust,
         phase: Arc<AtomicU8>,
     ) -> Response<Body> {
+        self.fail_at(Fault::Flow);
         let switching = switch_asked(request.headers());
         // deciding in its own task: a failure of the gate's own code there is answered 503, never passed (it reads
         // what the visitor sent: a request made to make the gate fail never gets a page free); Stilebase's own
@@ -1096,7 +1101,18 @@ impl Proxy {
         });
         headers.insert("x-forwarded-proto", proto);
         // the owner's own headers (an origin that checks a secret one), over any the visitor sent
+        // any spelling of theirs with underscores, which many servers read as the same header, goes too
         for (name, value) in &self.config.upstream_headers.0 {
+            let spelled: Vec<HeaderName> = headers
+                .keys()
+                .filter(|n| {
+                    n.as_str().contains('_') && n.as_str().replace('_', "-") == name.as_str()
+                })
+                .cloned()
+                .collect();
+            for other in spelled {
+                headers.remove(other);
+            }
             headers.insert(name.clone(), value.clone());
         }
         Some(Request::from_parts(

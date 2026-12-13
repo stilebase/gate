@@ -41,7 +41,7 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | `STILEBASE_HOLD_BUDGET_BYTES` | a quarter of the memory | The most bytes of paid answers held at once, counted as they're read until each is sent; past it, a paid request gets `503` |
 | `STILEBASE_ORIGIN_SECRETS` | | For a CDN whose addresses are shared (CloudFront): a current and a next secret (32 to 256 characters, comma-separated) the CDN adds as `X-Stilebase-Origin`. A request carrying one is trusted like one from `STILEBASE_TRUSTED_PROXIES`; the header goes no further. Behind CloudFront, set `STILEBASE_IP_HEADER=CloudFront-Viewer-Address` |
 | `STILEBASE_HEALTH_PORT` | `8081` | The health checks' port (below), never your site's; `off` turns them off (and the image's `HEALTHCHECK` then fails) |
-| `STILEBASE_WATCHDOG_EXIT` | off | `1`: a gate whose loop stalls for 10 s, accepting no connection and finishing no answer, exits to be restarted |
+| `STILEBASE_WATCHDOG_EXIT` | off | `1`: a gate whose loop stalls for 10 s, finishing no answer, exits to be restarted |
 | `STILEBASE_HEALTH_LISTEN` | `STILEBASE_LISTEN`'s | The address the health checks listen on: a private one, where only your load balancer or orchestrator reaches it |
 | `STILEBASE_HEARTBEAT_FILE` | | A file the gate writes every second, for a timer outside it |
 | `STILEBASE_IDLE_TIMEOUT_S` | `150` | A client connection idle this long is closed: keep it above the keep-alive of whatever is in front |
@@ -61,7 +61,7 @@ JSON body says `key`: `missing`, `enrolling` (an install key without a site yet)
 - `/healthz/upstream`: also your site reachable (TCP and TLS, at most every 5 s; failing after 3 failures in a row).
 
 A stalled loop shows as `/healthz/live` failing after 5 s; with `STILEBASE_WATCHDOG_EXIT=1` the gate also exits after
-10 s in which it accepted no connection and finished no answer. A gate only overloaded keeps finishing answers, so it's
+10 s in which it finished no answer. A gate only overloaded keeps finishing answers, so it's
 left running. Off by default for now; the setups we publish turn it on. Under
 systemd the gate sends `READY=1`, `WATCHDOG=1` and `STOPPING=1` (`Type=notify`; `WatchdogSec=` restarts it the same
 way, so set it generously, or not at all).

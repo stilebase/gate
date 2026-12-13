@@ -76,6 +76,8 @@ pub struct Config {
 pub enum Fault {
     /// Reading the request, before anything is decided.
     Reading,
+    /// In the request's flow, before it's decided (outside the decision itself).
+    Flow,
     /// Deciding.
     Deciding,
     /// Between `pass` and sending the request on.
