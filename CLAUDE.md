@@ -16,6 +16,9 @@ customers. The gate talks only to Stilebase's public API.
 - `src/`: the gate. One binary, `stilebase-gate`.
 - `spec/`: a pinned copy of stilebase/sdk's `SPEC.md` and `conformance/` (`spec/README.md`). Never edited here.
 - `Dockerfile`: the image, `FROM scratch`, a static (musl) binary.
+- `examples/`: nginx and Caddy in front of the gate, as the install page shows them. `ci/setups/run.sh` tests them
+  against the real image (CI's `setups` job); a change to one is a change to what owners run.
+- `.github/workflows/release.yml`: a release, on a tag `v<version>` (`.claude/rules/development-workflow.md`).
 
 ## Build & test
 
@@ -24,7 +27,8 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 docker build -t stilebase-gate . && docker run --rm stilebase-gate --version
 ```
 
-CI (`.github/workflows/ci.yml`) runs the checks and builds the image natively on amd64 and arm64.
+CI (`.github/workflows/ci.yml`) runs the checks, builds the image natively on amd64 and arm64, and runs
+`ci/setups/run.sh` (Docker needed; about a minute).
 
 ## Rules the gate keeps
 

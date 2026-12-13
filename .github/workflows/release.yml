@@ -1,0 +1,172 @@
+name: Release
+
+# A release is a tag `v<version>` on main, matching Cargo.toml's version, pushed by a maintainer. It publishes:
+# - the image, amd64 and arm64, to ghcr.io/stilebase/gate (`<version>`; for a final release also `<major>.<minor>`
+#   and `latest`), with build provenance;
+# - the static binaries (x86_64 and aarch64, musl) on the GitHub release, each with its SHA-256 and provenance.
+# Every check runs again first; nothing is published unless all pass.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      final: ${{ steps.version.outputs.final }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: version
+        name: The tag matches Cargo.toml and is on main
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          cargo_version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "$version" != "$cargo_version" ]; then
+            echo "::error::tag $tag doesn't match Cargo.toml's version $cargo_version"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag $tag isn't on main"
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          # a pre-release (0.2.0-rc.1) gets no moving tags
+          if [[ "$version" == *-* ]]; then echo "final=false"; else echo "final=true"; fi >>"$GITHUB_OUTPUT"
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  setups:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: docker build -t stilebase-gate .
+      - run: ci/setups/run.sh
+
+  # Each architecture built natively (no emulation): the image pushed by digest, the binary from the same build.
+  build:
+    needs: [check, setups]
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux/amd64
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          provenance: mode=max
+          sbom: true
+          outputs: type=image,name=ghcr.io/stilebase/gate,push-by-digest=true,name-canonical=true,push=true
+      - name: The digest, for the release's manifest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          mkdir -p digests
+          echo "$DIGEST" >"digests/${{ matrix.arch }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          retention-days: 1
+      - name: The binary, from the same build
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          docker buildx build --platform ${{ matrix.platform }} --target binary --output type=local,dest=out .
+          name="stilebase-gate-${VERSION}-linux-${{ matrix.arch }}"
+          mkdir -p dist
+          mv out/stilebase-gate "dist/$name"
+          (cd dist && sha256sum "$name" >"$name.sha256")
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/stilebase-gate-*-linux-${{ matrix.arch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.arch }}
+          path: dist/
+          retention-days: 1
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: The image, both architectures under the release's tags
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          FINAL: ${{ needs.check.outputs.final }}
+        run: |
+          image=ghcr.io/stilebase/gate
+          tags=(-t "$image:$VERSION")
+          if [ "$FINAL" = true ]; then
+            tags+=(-t "$image:${VERSION%.*}" -t "$image:latest")
+          fi
+          sources=()
+          for f in digests/*; do sources+=("$image@$(cat "$f")"); done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$image:$VERSION"
+      - name: The GitHub release, with the binaries and their SHA-256
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.check.outputs.version }}
+          FINAL: ${{ needs.check.outputs.final }}
+        run: |
+          flags=(--verify-tag --generate-notes --title "v$VERSION")
+          if [ "$FINAL" != true ]; then flags+=(--prerelease); fi
+          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" "${flags[@]}"

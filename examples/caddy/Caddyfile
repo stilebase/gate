@@ -1,0 +1,148 @@
+# Caddy in front of stilebase-gate, with your site as the way around the gate when the gate can't be reached.
+#
+# Replace:
+#   stilebase-gate:8080  where the gate listens (STILEBASE_LISTEN); 8081 is its health port (STILEBASE_HEALTH_PORT)
+#   app:3000             your site, reached the way the gate reaches it (its STILEBASE_UPSTREAM): for an https site
+#                        `reverse_proxy https://...` with `transport http { tls_server_name ... }` (as the gate's
+#                        STILEBASE_UPSTREAM_TLS_NAME), `header_up Host ...` (its STILEBASE_UPSTREAM_HOST) and a
+#                        `header_up` line for each of its STILEBASE_UPSTREAM_HEADERS
+#   :80                  your site's address (Caddy then gets its certificate)
+# Caddy needs the gate's health port (STILEBASE_HEALTH_PORT, 8081), reachable from Caddy: without it Caddy's checks
+# fail and it takes a working gate out for good (people and agents then reach your site without it). Never set the
+# port off, or bind it (STILEBASE_HEALTH_LISTEN) where Caddy can't reach it.
+# If Caddy itself sits behind a load balancer or CDN, set Caddy's `trusted_proxies` (and `client_ip_headers`) in its
+# global options, so {client_ip} below is the visitor's address and not the load balancer's.
+# Give the gate Caddy's address in STILEBASE_TRUSTED_PROXIES, so it reads the visitor's address from
+# X-Forwarded-For. Run the gate with STILEBASE_WATCHDOG_EXIT=1 and a restarter (Docker's --restart, systemd): a gate
+# whose loop stalls ends itself within 10 s and is restarted, instead of staying out of the path.
+#
+# What it does (SPEC.md section 12):
+# - Every request goes to the gate first. Caddy checks the gate every 2 s (/healthz, which also fails when the gate is
+#   stalled; not /healthz/upstream: your site restarting shouldn't take the gate out) and stops sending it requests
+#   when it fails twice. A gate flooded past answering its check
+#   is taken out too, and people (and agents) reach your site directly until it recovers: never breaking your site
+#   wins over charging during a flood. Put a rate limit in front for that.
+# - Only when the gate can't be reached (down, refused, failing its checks, no answer, or its own 502 marked
+#   Stilebase-Gate: unreachable) does a GET or HEAD go to your site directly. Other methods get 503 with Retry-After
+#   while the gate can't be reached: Caddy can't send their body on a second time, and one the gate took may already
+#   have reached your site. If forms and API writes must stay up while the gate is down, use nginx (examples/nginx),
+#   which keeps the body, or run two gates. Never on an answer: the gate's 402, 403 and 503 reach the visitor, and so
+#   does your site's own 500, once.
+# - A request carrying a payment never goes around the gate: it gets 503 with Retry-After (the payment's outcome
+#   unknown: the gate may have settled it), and the agent tries again with the same payment.
+# - Address headers a visitor could write (X-Real-IP, Forwarded, X-Forwarded-Host...) are set or cleared here: the
+#   gate trusts what Caddy sends it.
+# - No cache in front of the gate on the pages it protects: a cached page is served to every agent after, and the
+#   gate never hears of them.
+
+# Address headers set or cleared, to the gate and around it alike.
+(stilebase_headers) {
+	header_up X-Real-IP {client_ip}
+	header_up X-Forwarded-For {client_ip}
+	header_up -Forwarded
+	header_up -X-Forwarded-Port
+	header_up -X-Forwarded-Ssl
+	header_up -X-Forwarded-Scheme
+	header_up -True-Client-IP
+	header_up -CF-Connecting-IP
+	header_up -X-Client-IP
+	header_up -Fastly-Client-IP
+	header_up -X-Cluster-Client-IP
+}
+
+# On the way around only: header names spelled with underscores, which many servers read as the dashed names and the
+# gate removes (the gate itself reads them, so they still reach it)
+(stilebase_around) {
+	import stilebase_headers
+	header_up -X_Forwarded_For
+	header_up -X_Forwarded_Host
+	header_up -X_Forwarded_Proto
+	header_up -X_Real_IP
+	header_up -True_Client_IP
+	header_up -CF_Connecting_IP
+	header_up -X_Client_IP
+	header_up -X_Forwarded_Port
+	header_up -X_Forwarded_Ssl
+	header_up -X_Forwarded_Scheme
+	header_up -Fastly_Client_IP
+	header_up -X_Cluster_Client_IP
+	header_up -Payment_Signature
+	header_up -X_Payment
+	# CloudFront's headers (CloudFront-Viewer-Address...): only CloudFront with the gate's origin secret may set them
+	header_up -CloudFront-*
+}
+
+(stilebase_gate) {
+	import stilebase_headers
+	health_uri /healthz
+	health_port 8081
+	health_interval 2s
+	# longer than the gate's own limit on the check (its self-check and a connection to your site)
+	health_timeout 5s
+	health_fails 2
+	transport http {
+		dial_timeout 2s
+		# longer than the gate's paid budget (STILEBASE_PAID_BUDGET_MS) and its upstream timeout
+		response_header_timeout 120s
+	}
+}
+
+:80 {
+	@read method GET HEAD
+	@paid expression `{header.Payment-Signature} != "" || {header.X-Payment} != "" || {header.Payment_Signature} != "" || {header.X_Payment} != ""`
+
+	handle @read {
+		reverse_proxy stilebase-gate:8080 {
+			import stilebase_gate
+			# the gate's own 502: nothing reached your site, so the request goes around
+			@unreachable {
+				status 502
+				header Stilebase-Gate unreachable
+			}
+			handle_response @unreachable {
+				reverse_proxy app:3000 {
+					import stilebase_around
+				}
+			}
+		}
+	}
+
+	handle {
+		reverse_proxy stilebase-gate:8080 {
+			import stilebase_gate
+			# the gate's own 502 for a request with a body: 503, never 502 (a CDN in front sends a 502 around Caddy)
+			@unreachable {
+				status 502
+				header Stilebase-Gate unreachable
+			}
+			handle_response @unreachable {
+				header Retry-After 5
+				header Cache-Control no-store
+				header Content-Type application/json
+				respond `{"error":"gate_failed"}` 503
+			}
+		}
+	}
+
+	# Caddy's own errors reaching the gate: it's down, failing its checks, or gave no answer
+	handle_errors 502 503 504 {
+		handle @paid {
+			header Retry-After 5
+			header Cache-Control no-store
+			header Content-Type application/json
+			respond `{"error":"payment_outcome_unknown"}` 503
+		}
+		handle @read {
+			reverse_proxy app:3000 {
+				import stilebase_around
+			}
+		}
+		# other methods: 503, never 502 (a CDN in front sends a 502 around Caddy too)
+		handle {
+			header Retry-After 5
+			header Cache-Control no-store
+			header Content-Type application/json
+			respond `{"error":"gate_failed"}` 503
+		}
+	}
+}

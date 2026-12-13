@@ -5,9 +5,13 @@ What's known and not yet done, each with why it waits. Review findings that aren
 
 ## Before the first release
 
-The proxy itself: everything in SPEC.md, section 12 included, with the conformance cases run against the real binary.
-Then the image's `HEALTHCHECK` (`stilebase-gate health --live`), the release workflow (the image to GHCR, the binaries
-with their SHA-256 on the GitHub release, on tags `v*`), and the install guide for each setup.
+Done: the proxy (SPEC.md, section 12 included), the image's `HEALTHCHECK`, nginx and Caddy in front of it tested in
+CI (`examples/`, `ci/setups/`), the release workflow (`.github/workflows/release.yml`). Left: the install guide for
+each setup (Docker, Compose, Kubernetes, systemd, CloudFront), and the first tag.
+
+- **The release workflow has never run:** it runs only on a tag. The first release (or a pre-release tag such as
+  `v0.1.0-rc.1`, which publishes only under its own version) is its test. The first push creates the
+  `ghcr.io/stilebase/gate` package, private until it's made public in the organization's package settings.
 
 ## Still to build (each in its own pull request)
 
@@ -22,6 +26,10 @@ with their SHA-256 on the GitHub release, on tags `v*`), and the install guide f
   worth it only if such a crash is ever seen.
 - **A cap on joined WebSocket connections:** each holds two sockets until it closes or goes idle
   (`STILEBASE_IDLE_TIMEOUT_S`); no limit on how many at once yet.
+- **Caddy takes out a gate too busy to answer its check** (`/healthz`, whose self-check allows 1 s): during
+  a flood, requests then reach the site without the gate. The proxy plan accepts this (its "Overload": never breaking
+  the site wins; a rate limit in front is the answer, and `examples/caddy/Caddyfile` says so). Worth revisiting with
+  the load test: a check that a busy gate still passes, and only a stalled one fails.
 - **What the health checks say to anyone:** their body (the key's state, Stilebase's) answers whoever reaches the
   port. Load balancers and orchestrators check from other hosts, and the install check reads the body, so the port
   stays open by default; `STILEBASE_HEALTH_LISTEN` binds it to a private address. Later: the details only to local
