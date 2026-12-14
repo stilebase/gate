@@ -20,11 +20,12 @@ use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-/// The share of places kept free by closing connections that never sent a request: a tenth.
-const FREE_SHARE: usize = 10;
+/// The share of places kept free by closing connections that never sent a request: a quarter.
+const FREE_SHARE: usize = 4;
 
-/// A connection silent this long since it was accepted may be closed when places run short.
-pub const GRACE: Duration = Duration::from_secs(1);
+/// A connection silent this long since it was accepted may be closed when places run short. A client sends its
+/// request as soon as it's connected, so one that waited in the listener's queue has it there when it's accepted.
+pub const GRACE: Duration = Duration::from_millis(250);
 
 /// A connection still sending its first request's headers this long after it was accepted may be closed when places
 /// run short: a client, or a proxy, sends them at once.
@@ -212,7 +213,7 @@ impl Places {
         }
     }
 
-    /// Closes enough connections that never sent a request to keep a tenth of the places free, counting those
+    /// Closes enough connections that never sent a request to keep a quarter of the places free, counting those
     /// already told; at most every [`LOOK_AGAIN`].
     fn reclaim_if_short(&self) {
         let short = self
@@ -467,10 +468,10 @@ mod tests {
         }
         tokio::time::sleep(GRACE + Duration::from_millis(50)).await;
         places.reclaim_if_short();
-        assert_eq!(places.closing.load(Ordering::SeqCst), 1); // a tenth of 10
+        assert_eq!(places.closing.load(Ordering::SeqCst), 2); // a quarter of 10
         tokio::time::sleep(LOOK_AGAIN + Duration::from_millis(10)).await;
-        places.reclaim_if_short(); // the one told still closing: nobody else told
-        assert_eq!(places.closing.load(Ordering::SeqCst), 1);
+        places.reclaim_if_short(); // those told still closing: nobody else told
+        assert_eq!(places.closing.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

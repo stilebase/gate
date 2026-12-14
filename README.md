@@ -39,7 +39,7 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | `STILEBASE_IP_HEADER` | `x-forwarded-for` | The header your proxy puts the visitor's address in |
 | `STILEBASE_PAID_BUDGET_MS` | `25000` | The most time a request carrying a payment takes in all: below your CDN's origin timeout |
 | `STILEBASE_HOLD_BUDGET_BYTES` | a quarter of the memory | The most bytes of paid answers held at once, counted as they're read until each is sent; past it, a paid request gets `503` |
-| `STILEBASE_MAX_CONNECTIONS` | sized to the memory | The most connections served at once, open WebSockets included (at most half of them); past it, new connections wait to be accepted, and connections that never sent a request (silent a second, or still sending their first headers after 10 s) are closed to make room. By default what the memory holds at 128 KiB each, after 32 MiB for the gate, 64 KiB for each call to Stilebase and the hold budget (counted up to half): 2,688 for 512 MiB; with no memory limit, a quarter of the host's. From 64 to 65,536. The gate raises its open-files limit to match, within the hard limit |
+| `STILEBASE_MAX_CONNECTIONS` | sized to the memory | The most connections served at once, open WebSockets included (at most half of them); past it, new connections wait to be accepted, and connections that never sent a request (silent a quarter of a second, or still sending their first headers after 10 s) are closed to make room. By default what the memory holds at 128 KiB each, after 32 MiB for the gate, 64 KiB for each call to Stilebase and the hold budget (counted up to half): 2,688 for 512 MiB; with no memory limit, a quarter of the host's. From 64 to 65,536. The gate raises its open-files limit to match, within the hard limit |
 | `STILEBASE_MAX_CALLS` | 256 | The most calls to Stilebase under way at once, an eighth of them kept for settings and settling; a request that gets no turn within half its time limit is decided as when Stilebase can't be reached (never counted against it) |
 | `STILEBASE_ORIGIN_SECRETS` | | For a CDN whose addresses are shared (CloudFront): a current and a next secret (32 to 256 characters, comma-separated) the CDN adds as `X-Stilebase-Origin`. A request carrying one is trusted like one from `STILEBASE_TRUSTED_PROXIES`; the header goes no further. Behind CloudFront, set `STILEBASE_IP_HEADER=CloudFront-Viewer-Address` |
 | `STILEBASE_HEALTH_PORT` | `8081` | The health checks' port (below), never your site's; `off` turns them off (and the image's `HEALTHCHECK` then fails) |
@@ -129,7 +129,7 @@ nothing in front of the gate may cache the pages it protects.
 **Connections at once and open files.** From 0.1.2 the gate caps the connections it serves at once, sized to its
 memory (`STILEBASE_MAX_CONNECTIONS`: 2,688 for 512 MiB), as nginx's `worker_connections` does:
 - past the cap, new connections wait to be accepted, so the gate never runs out of memory or files;
-- when places run short, connections that never sent a request are closed, the oldest first: silent for a second,
+- when places run short, connections that never sent a request are closed, the oldest first: silent for a quarter of a second,
   or still sending their first headers after 10 s. Connections that send nothing can't hold the gate full; a
   connection that has sent a request (your proxy's pooled ones) is never closed this way;
 - open WebSockets keep their connection's place, and at most half the places may be WebSockets (a switch past that

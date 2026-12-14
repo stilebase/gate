@@ -3,7 +3,7 @@
 **Status:** built on `feature/raise-nofile` (approved December 14, 2026). Release 0.1.2.
 
 **As built, where it differs:**
-- Only connections that never sent a request are closed under pressure: silent a second after being accepted
+- Only connections that never sent a request are closed under pressure: silent a quarter of a second after being accepted
   (`places::GRACE`), or still sending their first headers after 10 s (`places::SLOW_HEADERS`). A keep-alive
   connection that has sent a request is never closed this way (a proxy could be sending its next request as it's
   closed: the answer would be lost). This replaces the shorter first-request timeout under pressure.
