@@ -1,10 +1,22 @@
-"""A fake Stilebase for the setups test: the example settings, and decide/settle by path."""
+"""A fake Stilebase for the setups test: the example settings, and decide/settle by path.
+
+For the load cases (load.sh): GET /control?delay_ms=N&hang=0|1 sets how decides are answered (slow, or never within
+a gate's time limit), GET /counts gives the decides answered by each gate's address, /control?reset=1 clears them.
+"""
 
 import json
+import threading
+import time
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 with open("/settings.json") as f:
     SETTINGS = f.read().encode()
+
+control = {"delay_ms": 0, "hang": False}
+decides: Counter = Counter()
+lock = threading.Lock()
 
 
 def answer(path: str, headers: list) -> dict:
@@ -29,12 +41,32 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
-        self.send(SETTINGS)
+        url = urlsplit(self.path)
+        if url.path == "/control":
+            query = parse_qs(url.query)
+            with lock:
+                if "delay_ms" in query:
+                    control["delay_ms"] = int(query["delay_ms"][0])
+                if "hang" in query:
+                    control["hang"] = query["hang"][0] == "1"
+                if "reset" in query:
+                    decides.clear()
+            self.send(json.dumps(control).encode())
+        elif url.path == "/counts":
+            with lock:
+                self.send(json.dumps(dict(decides)).encode())
+        else:
+            self.send(SETTINGS)
 
     def do_POST(self) -> None:
         length = int(self.headers.get("content-length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
         if self.path.endswith("/decide"):
+            with lock:
+                delay, hang = control["delay_ms"], control["hang"]
+            time.sleep(60 if hang else delay / 1000)
+            with lock:
+                decides[self.client_address[0]] += 1
             self.send(json.dumps(answer(body["request"]["path"], body.get("headers", []))).encode())
         else:
             self.send(json.dumps({"action": "pass", "response_headers": {"payment-response": "receipt"}}).encode())
@@ -43,4 +75,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 9000), Handler).serve_forever()
+class Server(ThreadingHTTPServer):
+    request_queue_size = 4096  # never the bottleneck: the gates' calls at once under load
+    daemon_threads = True
+
+
+Server(("0.0.0.0", 9000), Handler).serve_forever()

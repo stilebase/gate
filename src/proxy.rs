@@ -29,7 +29,7 @@ use crate::gate::{Check, Gate};
 use crate::health::{self, Health, SELF_CHECK_HEADER};
 use crate::keys;
 use crate::limits;
-use crate::places::{Place, Places, WebSocketShare};
+use crate::places::{Place, Places, Turn, WebSocketShare};
 use crate::protocol::{
     body_allowed, gate_failed, not_payable, unknown_payment, unreachable, GateRequest, Headers,
     Respond, UNKNOWN_RETRY,
@@ -113,7 +113,7 @@ pub struct Proxy {
     upstream: Upstream,
     /// The bytes of paid answers held at once, counted as they're read.
     holding: Arc<Semaphore>,
-    /// Connections served at once (`STILEBASE_MAX_CONNECTIONS`, `limits.rs`), WebSockets included (`places.rs`).
+    /// Connections served at once (`STILEBASE_MAX_REQUESTS`, `limits.rs`), WebSockets included (`places.rs`).
     places: Arc<Places>,
     /// Connections switched to another protocol: told to close when the drain ends, counted until they do.
     switched: Switched,
@@ -484,11 +484,12 @@ async fn serve(
     let proxy = Arc::new(Proxy {
         upstream: upstream_client(&config),
         holding: Arc::new(Semaphore::new(units as usize)),
-        places: Places::new(
-            config
-                .max_connections
-                .unwrap_or(limits::UNKNOWN_MEMORY_CONNECTIONS as usize),
-        ),
+        places: {
+            let requests = config
+                .max_requests
+                .unwrap_or(limits::UNKNOWN_MEMORY_REQUESTS as usize);
+            Places::new(requests, limits::connections_for(requests as u64) as usize)
+        },
         switched: Switched {
             open: Open(open.clone()),
             close,
@@ -503,14 +504,22 @@ async fn serve(
         let _ = stream.set_nodelay(true);
         keep_alive(&stream);
         let serving = proxy.clone();
-        let own = Owned {
-            place: Arc::new(Mutex::new(Some(place))),
-        };
-        let kept = own.place.clone();
+        let place = Arc::new(Mutex::new(Some(place)));
+        let kept = place.clone();
         let service = service_fn(move |mut request: Request<Incoming>| {
             let proxy = serving.clone();
-            request.extensions_mut().insert(own.clone());
-            async move { Ok::<_, Infallible>(proxy.handle(request, peer).await) }
+            let place = place.clone();
+            async move {
+                // a turn once the headers are in: an idle connection holds none
+                let turn = Arc::new(Mutex::new(Some(proxy.places.turn().await)));
+                request.extensions_mut().insert(Owned {
+                    place,
+                    turn: turn.clone(),
+                });
+                let response = proxy.handle(request, peer).await;
+                // given back once the answer has been sent (the body dropped), unless a WebSocket took it
+                Ok::<_, Infallible>(response.map(|body| WithTurn { body, _turn: turn }.boxed()))
+            }
         });
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
@@ -535,8 +544,8 @@ async fn serve(
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            accepted = accept_then_place(&proxy.places, &listener) => match accepted {
-                Ok((stream, peer, place)) => accept(stream, peer, place),
+            (place, accepted) = place_then_accept(&proxy.places, &listener) => match accepted {
+                Ok((stream, peer)) => accept(stream, peer, place),
                 Err(error) => {
                     proxy.gate.report(&format!("accepting a connection failed: {error}"));
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -559,8 +568,8 @@ async fn serve(
         tokio::pin!(until);
         loop {
             tokio::select! {
-                accepted = accept_then_place(&proxy.places, &listener) => match accepted {
-                    Ok((stream, peer, place)) => accept(stream, peer, place),
+                (place, accepted) = place_then_accept(&proxy.places, &listener) => match accepted {
+                    Ok((stream, peer)) => accept(stream, peer, place),
                     Err(error) => {
                         proxy.gate.report(&format!("accepting a connection failed: {error}"));
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -586,21 +595,47 @@ async fn serve(
     }
 }
 
-/// The next connection, then its place: while every place is busy it waits, accepted, and the ones after it wait in
-/// the listener's queue. Its wait is what the health checks time (`Places::full_for`).
-async fn accept_then_place(
+/// A place (waiting while every one is taken: new connections wait in the listener's queue), then the next
+/// connection. Cancel-safe: a shutdown or drain racing it never drops an accepted connection.
+async fn place_then_accept(
     places: &Arc<Places>,
     listener: &tokio::net::TcpListener,
-) -> std::io::Result<(tokio::net::TcpStream, SocketAddr, Place)> {
-    let (stream, peer) = listener.accept().await?;
+) -> (Place, std::io::Result<(tokio::net::TcpStream, SocketAddr)>) {
     let place = places.take().await;
-    Ok((stream, peer, place))
+    (place, listener.accept().await)
 }
 
-/// A connection's place, as its requests see it: a WebSocket takes it over.
+/// A request's turn and its connection's place: a WebSocket takes both over.
 #[derive(Clone)]
 struct Owned {
     place: Arc<Mutex<Option<Place>>>,
+    turn: Arc<Mutex<Option<Turn>>>,
+}
+
+/// An answer's body, holding its request's turn until it's sent (dropped).
+struct WithTurn {
+    body: Body,
+    _turn: Arc<Mutex<Option<Turn>>>,
+}
+
+impl hyper::body::Body for WithTurn {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, hyper::Error>>> {
+        std::pin::Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
 }
 
 /// A payment header, also as spelled with underscores (`X_Payment`), which many servers read as the same header.
@@ -958,8 +993,8 @@ impl Proxy {
         }
         phase.store(PASSED, Ordering::SeqCst);
         self.fail_at(Fault::AfterPass);
-        // a WebSocket keeps its connection's place; at most half the places are WebSockets: refused before the site
-        // sees it
+        // a WebSocket keeps its request's turn and its connection's place; at most half the turns are WebSockets:
+        // refused before the site sees it
         let joining = match &switching {
             Some(_) => match (
                 self.places.websocket(),
@@ -968,7 +1003,7 @@ impl Proxy {
                 (Some(share), Some(owned)) => Some((share, owned)),
                 _ => {
                     self.gate
-                        .report("half the places are WebSockets: a switch answered 503");
+                        .report("half the turns are WebSockets: a switch answered 503");
                     return busy();
                 }
             },
@@ -1259,18 +1294,19 @@ impl Proxy {
             headers.insert(header::UPGRADE, protocol);
         }
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-        // the joined connection keeps its HTTP connection's place while it's open
-        let (share, place) = match joining {
+        // the joined connection keeps its request's turn and its HTTP connection's place while it's open
+        let (share, place, turn) = match joining {
             Some((share, owned)) => {
                 let place = owned.place.lock().unwrap_or_else(|e| e.into_inner()).take();
-                (Some(share), place)
+                let turn = owned.turn.lock().unwrap_or_else(|e| e.into_inner()).take();
+                (Some(share), place, turn)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let switched = self.switched.clone();
         tokio::spawn(async move {
             let _open = switched.open;
-            let _held = (share, place);
+            let _held = (share, place, turn);
             let (Ok(visitor), Ok(site)) = (visitor_side.await, site_side.await) else {
                 return;
             };

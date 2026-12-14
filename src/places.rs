@@ -1,93 +1,103 @@
-//! Places: the connections the proxy serves at once (docs/plans/connections.md, section 2).
+//! Places: the requests the proxy serves at once, and the connections it keeps (docs/plans/connections.md).
 //!
-//! Each connection takes a place before it's accepted; while none is free, new connections wait in the listener's
-//! queue, so the gate never runs out of memory or files. Connections aren't closed to make room (closing one at the
-//! wrong moment loses a request already on its way, which the proxy in front would then send around the gate). A
-//! WebSocket keeps its connection's place; at most half the places may be WebSockets. Places full for long show in
-//! the health checks ([`Places::full_for`]), so a proxy that checks them routes around a gate held full.
+//! A request takes a turn once its headers have arrived and gives it back when its answer has been sent; while none
+//! is free it waits. Connections are capped apart, at twice the turns ([`crate::limits::connections_for`]): past
+//! them, new connections wait in the listener's queue. An idle kept-alive connection (a proxy's pool) holds no turn,
+//! so a proxy's idle connections can never keep its own requests out. A WebSocket keeps its request's turn and its
+//! connection while it's open; at most half the turns may be WebSockets. Nothing else changes when the gate is full: a
+//! full gate is healthy, and says how full it is (`/metrics`), so an autoscaler adds gates.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub struct Places {
     cap: usize,
-    base: Instant,
-    rooms: Arc<Semaphore>,
+    turns: Arc<Semaphore>,
+    connection_cap: usize,
+    connections: Arc<Semaphore>,
+    websocket_cap: usize,
     websockets: Arc<Semaphore>,
-    /// Since when every place has been taken with a connection waiting, in milliseconds since `base` plus one (0:
-    /// not full).
-    full_since: AtomicU64,
 }
 
 /// A connection's place: given back when dropped (the connection, or the WebSocket it became, closed).
 pub struct Place(#[allow(dead_code)] OwnedSemaphorePermit);
 
-/// A WebSocket's share of the places, held while it's joined.
+/// A request's turn: given back when dropped (its answer sent, or the WebSocket it became closed).
+pub struct Turn(#[allow(dead_code)] OwnedSemaphorePermit);
+
+/// A WebSocket's share of the turns, held while it's joined.
 pub struct WebSocketShare(#[allow(dead_code)] OwnedSemaphorePermit);
 
 impl Places {
-    pub fn new(cap: usize) -> Arc<Places> {
+    /// `cap` requests at once, with `connections` kept.
+    pub fn new(cap: usize, connections: usize) -> Arc<Places> {
         let cap = cap.clamp(1, Semaphore::MAX_PERMITS);
+        let connection_cap = connections.clamp(cap, Semaphore::MAX_PERMITS);
+        let websocket_cap = (cap / 2).max(1);
         Arc::new(Places {
             cap,
-            base: Instant::now(),
-            rooms: Arc::new(Semaphore::new(cap)),
-            websockets: Arc::new(Semaphore::new((cap / 2).max(1))),
-            full_since: AtomicU64::new(0),
+            turns: Arc::new(Semaphore::new(cap)),
+            connection_cap,
+            connections: Arc::new(Semaphore::new(connection_cap)),
+            websocket_cap,
+            websockets: Arc::new(Semaphore::new(websocket_cap)),
         })
     }
 
-    fn now(&self) -> u64 {
-        u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-
-    /// The most connections served at once.
+    /// The most requests served at once.
     pub fn cap(&self) -> usize {
         self.cap
     }
 
-    /// Places free now.
-    pub fn free(&self) -> usize {
-        self.rooms.available_permits()
+    /// The most connections kept.
+    pub fn connection_cap(&self) -> usize {
+        self.connection_cap
     }
 
-    /// Every place taken.
+    /// Requests served now, open WebSockets among them.
+    pub fn open(&self) -> usize {
+        self.cap - self.turns.available_permits()
+    }
+
+    /// Connections open now.
+    pub fn open_connections(&self) -> usize {
+        self.connection_cap - self.connections.available_permits()
+    }
+
+    /// Open WebSockets now.
+    pub fn open_websockets(&self) -> usize {
+        self.websocket_cap - self.websockets.available_permits()
+    }
+
+    /// Every turn taken.
     pub fn full(&self) -> bool {
-        self.free() == 0
+        self.turns.available_permits() == 0
     }
 
-    /// How long connections have waited for a place without a break: since a connection last found one free at once
-    /// (None: the last one did). Connections served as places free up, each after a wait, still count as waiting.
-    pub fn full_for(&self) -> Option<Duration> {
-        match self.full_since.load(Ordering::SeqCst) {
-            0 => None,
-            since => Some(Duration::from_millis(self.now().saturating_sub(since - 1))),
-        }
-    }
-
-    /// A place for the next connection, waiting while none is free.
+    /// A place for the next connection, waiting while none is free. Cancel-safe: a wait dropped takes nothing.
     pub async fn take(self: &Arc<Self>) -> Place {
-        if let Ok(room) = self.rooms.clone().try_acquire_owned() {
-            self.full_since.store(0, Ordering::SeqCst);
-            return Place(room);
-        }
-        let _ =
-            self.full_since
-                .compare_exchange(0, self.now() + 1, Ordering::SeqCst, Ordering::SeqCst);
-        let room = self
-            .rooms
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("never closed");
-        // still counted as full: only a place found free at once ends it
-        Place(room)
+        Place(
+            self.connections
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("never closed"),
+        )
     }
 
-    /// A WebSocket's share, or None when half the places are WebSockets already.
+    /// A turn for a request, waiting while none is free.
+    pub async fn turn(self: &Arc<Self>) -> Turn {
+        Turn(
+            self.turns
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("never closed"),
+        )
+    }
+
+    /// A WebSocket's share, or None when half the turns are WebSockets already.
     pub fn websocket(&self) -> Option<WebSocketShare> {
         self.websockets
             .clone()
@@ -100,51 +110,52 @@ impl Places {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[tokio::test]
-    async fn a_connection_waits_while_every_place_is_taken_and_full_counts_from_then() {
-        let places = Places::new(1);
-        let first = places.take().await;
-        assert!(places.full() && places.full_for().is_none()); // full, but nobody waiting
+    async fn a_request_waits_while_every_turn_is_taken() {
+        let places = Places::new(1, 2);
+        let first = places.turn().await;
+        assert!(places.full());
         let waiting = {
             let places = places.clone();
-            tokio::spawn(async move { places.take().await })
+            tokio::spawn(async move { places.turn().await })
         };
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiting.is_finished());
-        assert!(places
-            .full_for()
-            .is_some_and(|d| d >= Duration::from_millis(40)));
         drop(first);
-        let second = tokio::time::timeout(Duration::from_secs(1), waiting)
+        tokio::time::timeout(Duration::from_secs(1), waiting)
             .await
-            .expect("a place once one is free")
+            .expect("a turn once one is free")
             .unwrap();
-        // served after a wait: still full
-        assert!(places.full_for().is_some());
-        drop(second);
-        let _third = places.take().await; // found free at once: the wait is over
-        assert!(places.full_for().is_none());
     }
 
     #[tokio::test]
-    async fn at_most_half_the_places_are_websockets() {
-        let places = Places::new(4);
+    async fn connections_are_counted_apart_from_turns() {
+        let places = Places::new(2, 4);
+        let _a = places.take().await;
+        let _b = places.take().await;
+        let _c = places.take().await;
+        assert_eq!((places.open_connections(), places.open()), (3, 0));
+        let _turn = places.turn().await;
+        assert_eq!(
+            (places.open(), places.cap(), places.connection_cap()),
+            (1, 2, 4)
+        );
+        // never fewer connections than turns
+        assert_eq!(Places::new(8, 2).connection_cap(), 8);
+    }
+
+    #[tokio::test]
+    async fn at_most_half_the_turns_are_websockets() {
+        let places = Places::new(4, 8);
         let a = places.websocket();
         let b = places.websocket();
         assert!(a.is_some() && b.is_some());
+        assert_eq!(places.open_websockets(), 2);
         assert!(places.websocket().is_none());
         drop(a);
         assert!(places.websocket().is_some());
-        assert!(Places::new(1).websocket().is_some());
-    }
-
-    #[tokio::test]
-    async fn a_place_given_back_is_free_again() {
-        let places = Places::new(2);
-        let place = places.take().await;
-        assert_eq!(places.free(), 1);
-        drop(place);
-        assert_eq!(places.free(), 2);
+        assert!(Places::new(1, 2).websocket().is_some());
     }
 }

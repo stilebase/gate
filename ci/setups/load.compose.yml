@@ -1,0 +1,50 @@
+# The load cases (ci/setups/load.sh) on top of compose.yml: a second gate, the load client, the proxies' examples with
+# both gates and least-connections balancing (as README "Running more than one gate" says), and each gate's cap,
+# memory and open-files limit set by the case.
+x-gate: &gate
+  image: ${GATE_IMAGE:-stilebase-gate}
+  environment:
+    STILEBASE_KEY: sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b
+    STILEBASE_API_URL: http://stilebase:9000
+    STILEBASE_UPSTREAM: http://relay:3000
+    STILEBASE_TRUSTED_PROXIES: 10.77.0.10, 10.77.0.11
+    STILEBASE_WATCHDOG_EXIT: "1"
+    # empty: sized to the memory
+    STILEBASE_MAX_REQUESTS: ${GATE_CAP-64}
+    # longer than Caddy takes to see a draining gate (two failed checks 2 s apart)
+    STILEBASE_DRAIN_IDLE_S: "8"
+  mem_limit: ${GATE_MEM:-256m}
+  ulimits:
+    nofile:
+      soft: ${GATE_NOFILE:-1048576}
+      hard: ${GATE_NOFILE:-1048576}
+  stop_grace_period: 60s
+  restart: unless-stopped
+  networks: [setups]
+
+services:
+  stilebase:
+    ports: ["127.0.0.1:9000:9000"]
+
+  stilebase-gate: *gate
+
+  stilebase-gate-2:
+    <<: *gate
+    profiles: [two]
+
+  nginx:
+    volumes:
+      - ./out/load-nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+  caddy:
+    volumes:
+      - ./out/load-Caddyfile:/etc/caddy/Caddyfile:ro
+
+  loader:
+    image: python:3.13.11-alpine
+    volumes:
+      - ./loader.py:/loader.py:ro
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    networks: [setups]
+    profiles: [load]

@@ -27,19 +27,13 @@ fn main() {
             std::process::exit(2);
         }
     };
-    // before any connection: the connections served at once, and the open files they need
-    let wanted = config.max_connections.map_or_else(
-        || {
-            limits::connections_for(
-                config::own_memory(),
-                config.hold_budget_bytes,
-                config.max_calls as u64,
-            )
-        },
+    // before any connection: the requests served at once, the connections kept, and the open files they need
+    let wanted = config.max_requests.map_or_else(
+        || limits::requests_for(config::own_memory(), config.hold_budget_bytes),
         |n| n as u64,
     );
-    let prepared = limits::prepare(wanted, config.max_calls as u64);
-    config.max_connections = Some(prepared.connections as usize);
+    let prepared = limits::prepare(wanted);
+    config.max_requests = Some(prepared.requests as usize);
     // without its health port the gate still serves the site (the checks it can't answer fail, never the site)
     let health_listener = config.health_listen.and_then(|address| {
         std::net::TcpListener::bind(address)
@@ -55,7 +49,7 @@ fn main() {
         .build()
         .expect("a runtime");
     runtime.block_on(async move {
-        let backlog = limits::backlog(prepared.connections);
+        let backlog = limits::backlog(limits::connections_for(prepared.requests));
         let listener = match limits::listen(config.listen, backlog) {
             Ok(listener) => listener,
             Err(error) => {
@@ -72,18 +66,19 @@ fn main() {
         if let Some(error) = &prepared.error {
             tracing::warn!(open_files = prepared.files, %error, "can't raise the open-files limit");
         }
-        if prepared.connections < wanted {
+        if prepared.requests < wanted {
             tracing::warn!(
                 open_files = prepared.files,
-                connections = prepared.connections,
+                requests = prepared.requests,
                 wanted,
-                "the open-files limit holds fewer connections at once than the memory would: raise the hard limit (docker run --ulimit nofile=1048576, LimitNOFILE=1048576)"
+                "the open-files limit holds fewer requests at once than the memory would: raise the hard limit (docker run --ulimit nofile=1048576, LimitNOFILE=1048576)"
             );
         } else {
             tracing::info!(
                 open_files = prepared.files,
-                connections = prepared.connections,
-                "connections at once (more wait to be accepted)"
+                requests = prepared.requests,
+                connections = limits::connections_for(prepared.requests),
+                "requests at once (more wait their turn); connections kept"
             );
         }
         let mut terminate =

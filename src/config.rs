@@ -50,11 +50,9 @@ pub struct Config {
     pub paid_budget: Duration,
     /// The most bytes of paid answers held at once.
     pub hold_budget_bytes: u64,
-    /// `STILEBASE_MAX_CONNECTIONS`: the most connections served at once (more wait to be accepted); None: sized at
+    /// `STILEBASE_MAX_REQUESTS`: the most requests served at once (more wait their turn); None: sized at
     /// start from the memory and the open-files limit (`limits.rs`).
-    pub max_connections: Option<usize>,
-    /// `STILEBASE_MAX_CALLS`: the most calls to Stilebase under way at once (256).
-    pub max_calls: usize,
+    pub max_requests: Option<usize>,
     /// `STILEBASE_ORIGIN_SECRETS`: a connection carrying one in `X-Stilebase-Origin` is a trusted peer.
     pub origin_secrets: OriginSecrets,
     /// Where the health checks are served.
@@ -515,25 +513,15 @@ impl Config {
                     .filter(|b| *b > 0)
                     .ok_or("STILEBASE_HOLD_BUDGET_BYTES must be a positive number of bytes")?,
             };
-        let max_connections =
-            match get("STILEBASE_MAX_CONNECTIONS").filter(|v| !v.trim().is_empty()) {
-                None => None,
-                Some(v) => Some(
-                    v.trim()
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|n| (1..=1 << 20).contains(n))
-                        .ok_or("STILEBASE_MAX_CONNECTIONS must be a number from 1 to 1048576")?,
-                ),
-            };
-        let max_calls = match get("STILEBASE_MAX_CALLS").filter(|v| !v.trim().is_empty()) {
-            None => crate::gate::MAX_CALLS,
-            Some(v) => v
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (1..=4096).contains(n))
-                .ok_or("STILEBASE_MAX_CALLS must be a number from 1 to 4096")?,
+        let max_requests = match get("STILEBASE_MAX_REQUESTS").filter(|v| !v.trim().is_empty()) {
+            None => None,
+            Some(v) => Some(
+                v.trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=1 << 20).contains(n))
+                    .ok_or("STILEBASE_MAX_REQUESTS must be a number from 1 to 1048576")?,
+            ),
         };
         let listen: SocketAddr = get("STILEBASE_LISTEN")
             .filter(|v| !v.trim().is_empty())
@@ -602,8 +590,7 @@ impl Config {
             ip_header,
             paid_budget: millis(&get, "STILEBASE_PAID_BUDGET_MS", 25_000)?,
             hold_budget_bytes,
-            max_connections,
-            max_calls,
+            max_requests,
             key_source,
             origin_secrets: OriginSecrets(origin_secrets),
             health_listen,

@@ -459,7 +459,7 @@ impl Holding {
 
 pub struct Gate {
     config: Config,
-    client: Calls,
+    client: HttpsClient,
     holding: Mutex<Holding>,
     reach: Mutex<Reach>,
     warned: Mutex<HashMap<String, Instant>>,
@@ -481,29 +481,7 @@ fn epoch_seconds() -> u64 {
         .unwrap_or(0)
 }
 
-/// The most calls to Stilebase under way at once, from one gate, by default (`STILEBASE_MAX_CALLS`): a flood of
-/// visitors never becomes a flood of connections to Stilebase.
-pub const MAX_CALLS: usize = 256;
-
-/// The client for Stilebase, with the turns of the decisions under way at once. Only decisions queue: one comes with
-/// every visitor, so a flood of visitors would be a flood of calls. Settings, enrolling and settling never wait for a
-/// turn (a few a site, and payments already made, bounded by the hold budget).
-#[derive(Clone)]
-struct Calls {
-    client: HttpsClient,
-    turns: Arc<tokio::sync::Semaphore>,
-}
-
-impl Calls {
-    fn new(max_calls: usize) -> Calls {
-        Calls {
-            client: https_client(max_calls),
-            turns: Arc::new(tokio::sync::Semaphore::new(max_calls.max(1))),
-        }
-    }
-}
-
-fn https_client(max_calls: usize) -> HttpsClient {
+fn https_client() -> HttpsClient {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
@@ -515,7 +493,6 @@ fn https_client(max_calls: usize) -> HttpsClient {
         .wrap_connector(http);
     Client::builder(TokioExecutor::new())
         .pool_idle_timeout(KEEP_ALIVE)
-        .pool_max_idle_per_host(max_calls)
         .pool_timer(TokioTimer::new())
         .build(https)
 }
@@ -523,28 +500,10 @@ fn https_client(max_calls: usize) -> HttpsClient {
 /// A call's outcome: the HTTP status, its `Retry-After`, and the body read as JSON (Null when it isn't), or None
 /// when there was no answer.
 async fn call_with_headers(
-    calls: Calls,
-    request: Option<http::Request<Full<Bytes>>>,
-) -> Option<(u16, Option<String>, Value)> {
-    call_in_turn(calls.client, request?).await
-}
-
-/// A call that takes no turn (a settle).
-async fn call_unqueued(
-    calls: Calls,
-    request: Option<http::Request<Full<Bytes>>>,
-) -> Option<(u16, Value)> {
-    call_in_turn(calls.client, request?)
-        .await
-        .map(|(status, _, value)| (status, value))
-}
-
-/// [`call_with_headers`] for a call that has its turn already.
-async fn call_in_turn(
     client: HttpsClient,
-    request: http::Request<Full<Bytes>>,
+    request: Option<http::Request<Full<Bytes>>>,
 ) -> Option<(u16, Option<String>, Value)> {
-    let answer = client.request(request).await.ok()?;
+    let answer = client.request(request?).await.ok()?;
     let status = answer.status().as_u16();
     let retry_after = answer
         .headers()
@@ -563,8 +522,11 @@ async fn call_in_turn(
     ))
 }
 
-async fn call(calls: Calls, request: Option<http::Request<Full<Bytes>>>) -> Option<(u16, Value)> {
-    call_with_headers(calls, request)
+async fn call(
+    client: HttpsClient,
+    request: Option<http::Request<Full<Bytes>>>,
+) -> Option<(u16, Value)> {
+    call_with_headers(client, request)
         .await
         .map(|(status, _, value)| (status, value))
 }
@@ -585,10 +547,9 @@ impl Gate {
     /// A gate for `config`, with `STILEBASE_KEY` if it holds one (a key file or secret is followed by `keys.rs`).
     pub fn start(config: Config) -> Arc<Gate> {
         let key = config.key.clone();
-        let max_calls = config.max_calls;
         let gate = Arc::new(Gate {
             config,
-            client: Calls::new(max_calls),
+            client: https_client(),
             holding: Mutex::default(),
             reach: Mutex::new(Reach::Unknown),
             warned: Mutex::default(),
@@ -1344,58 +1305,14 @@ impl Gate {
             body.to_string().into_bytes(),
             false,
         );
-        // a turn among the calls under way, within half the budget: none, and the request is decided as when
-        // Stilebase can't be reached, though nothing was sent and nothing counts against Stilebase (the breaker, its
-        // reach): waiting here is the gate's own queue
-        let asked_at = Instant::now();
-        let Ok(Ok(turn)) =
-            tokio::time::timeout(budget / 2, self.client.turns.clone().acquire_owned()).await
-        else {
-            {
-                let mut state = site.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(id) = probing.probe.take() {
-                    if state.breaker.probe.map(|(p, _)| p) == Some(id) {
-                        state.breaker.probe = None;
-                    }
-                }
-                if publish.is_some() {
-                    state.asking.remove(&shared_key);
-                }
-            }
-            if let Some(sender) = publish {
-                sender.send_replace(Some(UNUSABLE));
-            }
-            self.report("too many calls to Stilebase at once: the request was decided as if it couldn't be reached");
-            return self.obey(UNUSABLE, &site, &settings, body, paying);
-        };
-        let left = budget.saturating_sub(asked_at.elapsed());
-        let self_client = self.client.client.clone();
-        let running = tokio::spawn(async move {
-            let _turn = turn;
-            match call_request {
-                Some(request) => {
-                    tokio::time::timeout(BACKGROUND.max(budget), call_in_turn(self_client, request))
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|(status, _, value)| (status, value))
-                }
-                None => None,
-            }
-        });
-        // the wait for a turn shortened the call's time: missing that shortened time is the gate's own queue, never
-        // counted against Stilebase (its reach, the breaker)
-        let shortened = left + Duration::from_millis(5) < budget;
-        let mut queued_miss = false;
-        let answer = match tokio::time::timeout(left, running).await {
-            Ok(Ok(Some((status, value)))) => {
+        let running = tokio::spawn(tokio::time::timeout(
+            BACKGROUND.max(budget),
+            call(self.client.clone(), call_request),
+        ));
+        let answer = match tokio::time::timeout(budget, running).await {
+            Ok(Ok(Ok(Some((status, value))))) => {
                 self.heard(&signing_key, Some(status));
                 read_answer(status, &value)
-            }
-            // only a call that ran out of the time its wait left it: a failure (refused, unreadable) counts
-            Err(_) if shortened => {
-                queued_miss = true;
-                UNUSABLE
             }
             _ => {
                 self.heard(&signing_key, None);
@@ -1407,7 +1324,7 @@ impl Gate {
         {
             let mut state = site.state.lock().unwrap_or_else(|e| e.into_inner());
             let probe = probing.probe.take();
-            if current && !queued_miss {
+            if current {
                 state
                     .breaker
                     .record(answer.usable, Instant::now(), probe, &settings);
@@ -1494,9 +1411,7 @@ impl Gate {
             false,
         );
         let answer =
-            // never queued for a turn: a settle is a payment already made, and paid requests are bounded by the hold
-            // budget
-            match tokio::time::timeout(hold.settle_timeout, call_unqueued(self.client.clone(), request))
+            match tokio::time::timeout(hold.settle_timeout, call(self.client.clone(), request))
                 .await
             {
                 Ok(Some((status, value))) => {

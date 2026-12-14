@@ -1,7 +1,19 @@
 # Connections at once: a gate that never falls over, scaled out by adding gates
 
-**Status:** revised plan, December 14, 2026, waiting for approval. It replaces the first plan (approved the same
-day), built on `feature/raise-nofile` through five review cycles that didn't converge. Release 0.1.2.
+**Status:** approved and built on `feature/raise-nofile`, December 14, 2026. It replaces the first plan (approved the
+same day), built through five review cycles that didn't converge. Release 0.1.2.
+
+**As built, where it differs (found by the load cases, decided with the user):**
+- **The cap is on requests in flight, not connections.** A cap on connections deadlocked behind nginx and Caddy: the
+  connections back in their idle pools held every place, while their next requests waited in the listener's queue
+  behind them (until nginx dropped idle ones after 60 s, then gave up at 120 s and sent the request around the gate:
+  58 of 302 in the burst case). A request now takes a turn once its headers are in and gives it back when its answer
+  is sent; connections are capped apart at twice the requests (`limits::connections_for`), so a proxy's idle pool
+  never keeps its own requests out. `STILEBASE_MAX_REQUESTS` replaces `STILEBASE_MAX_CONNECTIONS` (never released).
+  Each request is counted with five files (its connection, an idle one, the site's, the call's, a spare): a hard
+  limit of 1,024 holds 128.
+- `/metrics` gives `stilebase_gate_requests`, `_requests_max`, `_connections`, `_connections_max`, `_websockets`;
+  `/healthz`'s body `"requests": {"open", "max", "full"}`.
 
 ## What went wrong with the first plan
 

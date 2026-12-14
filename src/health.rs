@@ -36,8 +36,6 @@ pub const WATCHDOG: Duration = Duration::from_secs(10);
 /// The header a self-check request carries, with the process's own token: answered by the proxy itself.
 pub const SELF_CHECK_HEADER: &str = "stilebase-gate-self-check";
 
-/// How long every place may stay taken, with connections waiting, before `/healthz` fails.
-pub const FULL_FOR: Duration = Duration::from_secs(10);
 /// The upstream is connected to at most this often by the health thread.
 const UPSTREAM_EVERY: Duration = Duration::from_secs(5);
 /// Health connections open at once, at most, in all and from one address; and how long each may take to ask.
@@ -69,7 +67,7 @@ pub struct Health {
     /// When an answer last finished, in milliseconds since `base` plus one (0: none yet).
     moved_at: AtomicU64,
     upstream: tokio::sync::Mutex<UpstreamCheck>,
-    /// The proxy's places, once it serves: whether every one is taken, for the checks' body.
+    /// The proxy's places, once it serves: how full they are, for the checks' body and `/metrics`.
     pub places: std::sync::OnceLock<Arc<crate::places::Places>>,
 }
 
@@ -408,15 +406,48 @@ impl Checks {
         check.failures < UPSTREAM_FAILURES
     }
 
-    /// Every place taken for longer than [`FULL_FOR`]: busy connections hold them (slow readers, long requests), and
-    /// new ones wait unserved. The proxy in front then routes around the gate, as it would around a gate out of
-    /// files: the site stays up.
-    fn overloaded(&self) -> bool {
-        self.health
-            .places
-            .get()
-            .and_then(|p| p.full_for())
-            .is_some_and(|d| d > FULL_FOR)
+    /// The connections served now and at most, for an autoscaler (Prometheus' text format). A full gate is healthy:
+    /// it serves what it holds and the rest wait; more gates are the answer to a full one.
+    pub fn metrics(&self) -> String {
+        let (requests, max, connections, connections_max, websockets) =
+            self.health.places.get().map_or((0, 0, 0, 0, 0), |p| {
+                (
+                    p.open(),
+                    p.cap(),
+                    p.open_connections(),
+                    p.connection_cap(),
+                    p.open_websockets(),
+                )
+            });
+        let mut out = String::new();
+        for (name, help, value) in [
+            (
+                "stilebase_gate_requests",
+                "Requests served now, open WebSockets among them.",
+                requests,
+            ),
+            (
+                "stilebase_gate_requests_max",
+                "The most requests served at once; past it, requests wait their turn.",
+                max,
+            ),
+            (
+                "stilebase_gate_connections",
+                "Connections open now, idle kept-alive ones among them.",
+                connections,
+            ),
+            (
+                "stilebase_gate_connections_max",
+                "The most connections kept; past it, connections wait to be accepted.",
+                connections_max,
+            ),
+            ("stilebase_gate_websockets", "Open WebSockets.", websockets),
+        ] {
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+            ));
+        }
+        out
     }
 
     /// The status and body for `path`; None: not a check.
@@ -426,16 +457,10 @@ impl Checks {
         let ok = match path {
             "/healthz/live" => self.health.fresh(BUSY_LIVE),
             "/healthz/ready" => fresh && !draining,
-            "/healthz" => {
-                fresh
-                    && !draining
-                    && !self.overloaded()
-                    && self_check(self.proxy, &self.health.token).await
-            }
+            "/healthz" => fresh && !draining && self_check(self.proxy, &self.health.token).await,
             "/healthz/upstream" => {
                 fresh
                     && !draining
-                    && !self.overloaded()
                     && self_check(self.proxy, &self.health.token).await
                     && self.upstream_ok().await
             }
@@ -458,8 +483,12 @@ impl Checks {
                 Reach::Failing => "failing",
             },
             "connected": status.connected,
-            // every place taken: busy, never failing (more connections wait to be accepted)
-            "connections": if self.overloaded() { "overloaded" } else if self.health.places.get().is_some_and(|p| p.full()) { "full" } else { "ok" },
+            // every turn taken: busy, never failing (more requests wait their turn)
+            "requests": self.health.places.get().map(|p| json!({
+                "open": p.open(),
+                "max": p.cap(),
+                "full": p.full(),
+            })),
             "version": crate::VERSION,
         });
         let code = if ok {
@@ -472,6 +501,18 @@ impl Checks {
 }
 
 async fn serve_check(checks: Arc<Checks>, request: Request<Incoming>) -> Response<Full<Bytes>> {
+    if request.uri().path() == "/metrics" {
+        let mut response = Response::new(Full::new(Bytes::from(checks.metrics())));
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/plain; version=0.0.4"),
+        );
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+        return response;
+    }
     let (status, body) = checks
         .answer(request.uri().path())
         .await

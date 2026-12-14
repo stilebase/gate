@@ -40,15 +40,16 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   Telling the two apart needs the crash caught inside the decision, around the reading of Stilebase's answer alone;
   worth it only if such a crash is ever seen.
 - **Reclaiming connections under pressure** (docs/plans/connections.md, left out of 0.1.2): connections that do
-  nothing hold their places until `STILEBASE_IDLE_TIMEOUT_S`; with every place held, `/healthz` fails after 10 s and
-  the proxy in front routes around. Closing them to make room needs care three reviews found hard: never close one
-  whose request is on its way (peek the socket for waiting bytes; drop rather than wind down one with partial
-  headers; count those told under the same lock as the places), and keep-alive ones only where the client retries.
-  Waits: a load-test rig with real proxies (nginx, Caddy, CloudFront-like) in front, to prove no request is lost.
+  nothing hold their places until `STILEBASE_IDLE_TIMEOUT_S`. Matters only for a gate reachable without a proxy in
+  front (README says to keep the port private). Closing them to make room needs care three reviews found hard: never
+  close one whose request is on its way (peek the socket for waiting bytes; drop rather than wind down one with
+  partial headers), and keep-alive ones only where the client retries. Waits: a gate that must face clients directly.
+- **Per-address limits on connections:** one client can take many places. A rate limit in front is the answer for
+  now.
 - **The site client's buffers:** a fast site's answer to a slow reader is buffered up to hyper's own limit (about
-  400 KiB) on the site side, past the 128 KiB a connection is sized for; capping it broke answers with large
+  400 KiB) on the site side, past the 192 KiB a connection is sized for; capping it broke answers with large
   headers. Waits: a separate limit for the body's buffering.
-- **Kernel socket buffers aren't capped:** the 128 KiB a connection is sized for covers what's usual; a slow reader
+- **Kernel socket buffers aren't capped:** the 192 KiB a connection is sized for covers what's usual; a slow reader
   of a large page can grow a socket's buffers past it (the kernel's autotuning). Waits: a slow-reader test watching
   memory.stat's `sock`.
 - **Caddy takes out a gate whose loop is too slow to answer its check** (`/healthz`, 1 s): from 0.1.2 the self-check

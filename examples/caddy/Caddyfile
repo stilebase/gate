@@ -7,8 +7,8 @@
 #                        STILEBASE_UPSTREAM_TLS_NAME), `header_up Host ...` (its STILEBASE_UPSTREAM_HOST) and a
 #                        `header_up` line for each of its STILEBASE_UPSTREAM_HEADERS
 #   :80                  your site's address (Caddy then gets its certificate)
-# From 0.1.2 the gate caps its connections at once and raises its own open-files limit (README, "In front of the
-# gate").
+# From 0.1.2 the gate caps its requests at once and raises its own open-files limit (README, "In front of the
+# gate"). With several gates, balance by least connections (README, "Running more than one gate").
 # Caddy needs the gate's health port (STILEBASE_HEALTH_PORT, 8081), reachable from Caddy: without it Caddy's checks
 # fail and it takes a working gate out for good (people and agents then reach your site without it). Never set the
 # port off, or bind it (STILEBASE_HEALTH_LISTEN) where Caddy can't reach it.

@@ -1,0 +1,125 @@
+"""The load client for ci/setups/load.sh: agents' requests at a proxy, each answer sorted by where it came from.
+
+Every path starts with /pay, which the fake Stilebase answers 402. So an answer is:
+- asked: the gate asked Stilebase (402);
+- unasked: the site's page through the gate, never asked (the site saw the gate's relay: the breaker open, fail open);
+- around: the site's page straight from the proxy, around the gate (the site saw the proxy's address);
+- error: anything else (the proxy's own error, a reset, a timeout).
+
+Usage: python loader.py --target nginx:80 --concurrency 200 --seconds 20 [--health stilebase-gate:8081] [--fresh]
+Prints one JSON object: the totals, the slowest answers, and each second's (for the breaker case).
+"""
+
+import argparse
+import asyncio
+import json
+import time
+from collections import Counter, defaultdict
+
+PROXIES = {"10.77.0.10", "10.77.0.11"}
+
+
+async def one(host: str, port: int, path: str, timeout: float) -> tuple[str, float]:
+    started = time.monotonic()
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
+        try:
+            writer.write(
+                f"GET {path} HTTP/1.1\r\nHost: shop.example.com\r\nUser-Agent: LoadAgent/1.0\r\n"
+                f"Connection: close\r\n\r\n".encode()
+            )
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.read(-1), timeout)
+        finally:
+            writer.close()
+    except asyncio.TimeoutError:
+        return "error:timeout", time.monotonic() - started
+    except OSError as e:
+        return f"error:{type(e).__name__}", time.monotonic() - started
+    took = time.monotonic() - started
+    head = raw.split(b"\r\n\r\n", 1)[0].decode("latin-1").split("\r\n")
+    if not head or len(head[0].split(" ")) < 2:
+        return "error:empty", took
+    status = head[0].split(" ")[1]
+    headers = {}
+    for line in head[1:]:
+        name, _, value = line.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    if status == "402":
+        return "asked", took
+    if status == "200" and "x-peer" in headers:
+        return ("around" if headers["x-peer"] in PROXIES else "unasked"), took
+    return f"error:{status}", took
+
+
+async def health_watch(target: str, stop: asyncio.Event, out: Counter) -> None:
+    host, port = target.rsplit(":", 1)
+    while not stop.is_set():
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, int(port)), 3)
+            writer.write(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.read(-1), 3)
+            writer.close()
+            out["200" if raw.startswith(b"HTTP/1.1 200") else "failing"] += 1
+        except (OSError, asyncio.TimeoutError):
+            out["failing"] += 1
+        await asyncio.sleep(0.25)
+
+
+async def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--concurrency", type=int, required=True)
+    parser.add_argument("--seconds", type=float, required=True)
+    parser.add_argument("--timeout", type=float, default=150)
+    parser.add_argument("--health")
+    parser.add_argument("--tag", default="r")
+    args = parser.parse_args()
+    host, port = args.target.rsplit(":", 1)
+    totals: Counter = Counter()
+    by_second: dict[int, Counter] = defaultdict(Counter)
+    slowest_by_second: dict[int, float] = defaultdict(float)
+    took_all: list[float] = []
+    health: Counter = Counter()
+    stop = asyncio.Event()
+    start = time.monotonic()
+    end = start + args.seconds
+    n = 0
+
+    async def worker() -> None:
+        nonlocal n
+        while time.monotonic() < end:
+            n += 1
+            sent_at = int(time.monotonic() - start)
+            kind, took = await one(host, int(port), f"/pay-{args.tag}-{n}", args.timeout)
+            totals[kind] += 1
+            by_second[sent_at][kind] += 1
+            slowest_by_second[sent_at] = max(slowest_by_second[sent_at], took)
+            took_all.append(took)
+
+    watching = asyncio.create_task(health_watch(args.health, stop, health)) if args.health else None
+    await asyncio.gather(*(worker() for _ in range(args.concurrency)))
+    stop.set()
+    if watching:
+        await watching
+    took_all.sort()
+    print(
+        json.dumps(
+            {
+                "totals": dict(totals),
+                "requests": len(took_all),
+                "p50_s": round(took_all[len(took_all) // 2], 3) if took_all else None,
+                "p99_s": round(took_all[int(len(took_all) * 0.99)], 3) if took_all else None,
+                "max_s": round(took_all[-1], 3) if took_all else None,
+                "health": dict(health),
+                "seconds": {
+                    s: {"kinds": dict(c), "slowest_s": round(slowest_by_second[s], 3)}
+                    for s, c in sorted(by_second.items())
+                },
+            }
+        )
+    )
+
+
+asyncio.run(main())

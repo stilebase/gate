@@ -2806,7 +2806,43 @@ async fn a_101_to_a_paid_request_that_didnt_ask_is_the_payments_503() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn past_the_connection_cap_a_connection_waits_while_every_one_is_busy() {
+async fn an_idle_kept_alive_connection_never_keeps_a_request_out() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let site = Fake::start(|_| (200, vec![], b"the page".to_vec())).await;
+    let gate = gate_with(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[("STILEBASE_MAX_REQUESTS", "1")], // one request at once, two connections
+        std::future::pending(),
+    )
+    .await;
+    // a proxy's pooled connection: one request answered, then left open and idle
+    let mut pooled = tokio::net::TcpStream::connect(gate).await.unwrap();
+    pooled
+        .write_all(b"GET /a HTTP/1.1\r\nhost: shop.example.com\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buffer = [0u8; 4096];
+    let n = pooled.read(&mut buffer).await.unwrap();
+    assert!(String::from_utf8_lossy(&buffer[..n]).starts_with("HTTP/1.1 200"));
+    // the proxy's next request, on a new connection, is served at once (the idle one holds no turn)
+    let mut fresh = tokio::net::TcpStream::connect(gate).await.unwrap();
+    fresh
+        .write_all(b"GET /b HTTP/1.1\r\nhost: shop.example.com\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), fresh.read_to_end(&mut answer))
+        .await
+        .expect("served at once, beside the idle connection")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"));
+    drop(pooled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn past_the_request_cap_a_request_waits_while_every_one_is_busy() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let site = Fake::start(|call| {
         if call.path == "/slow" {
@@ -2820,13 +2856,13 @@ async fn past_the_connection_cap_a_connection_waits_while_every_one_is_busy() {
         &closed_port().await,
         &site.url(),
         &[
-            ("STILEBASE_MAX_CONNECTIONS", "1"),
+            ("STILEBASE_MAX_REQUESTS", "1"),
             ("STILEBASE_UPSTREAM_TIMEOUT_MS", "5000"),
         ],
         std::future::pending(),
     )
     .await;
-    // the one place busy with a slow page
+    // the one turn busy with a slow page
     let mut first = tokio::net::TcpStream::connect(gate).await.unwrap();
     first
         .write_all(b"GET /slow HTTP/1.1\r\nhost: shop.example.com\r\nconnection: close\r\n\r\n")
@@ -2842,7 +2878,7 @@ async fn past_the_connection_cap_a_connection_waits_while_every_one_is_busy() {
     let mut answer = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), second.read_to_end(&mut answer))
         .await
-        .expect("served once the place is free")
+        .expect("served once the turn is free")
         .unwrap();
     assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"));
     // it waited for the slow page, never closed it
@@ -2857,42 +2893,31 @@ async fn past_the_connection_cap_a_connection_waits_while_every_one_is_busy() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn calls_queued_for_a_turn_never_open_the_breaker() {
+async fn many_requests_at_once_are_all_asked_about_none_passes_unasked() {
     let site = site().await;
-    // Stilebase answers within the budget (1 s), but a call that waited for its turn misses what's left of it
+    // a slow Stilebase, within the budget: every request waits for its own answer
     let api = Fake::start(|call| {
         if call.path.ends_with("/settings") {
             json_answer(settings())
         } else {
-            std::thread::sleep(Duration::from_millis(700));
+            std::thread::sleep(Duration::from_millis(300));
             json_answer(json!({"action": "respond", "status": 402, "body": "pay"}))
         }
     })
     .await;
-    let gate = gate_with(
-        KEY,
-        &api.url(),
-        &site.url(),
-        &[("STILEBASE_MAX_CALLS", "2")], // one turn for decisions
-        std::future::pending(),
-    )
-    .await;
+    let gate = gate_with(KEY, &api.url(), &site.url(), &[], std::future::pending()).await;
     get(gate, "/warm-up", &[]).await;
-    // requests 350 ms apart: each waits about 350 ms for the turn, then has 650 ms for a 700 ms call, more than the
-    // breaker's 5 failures in a row
+    // 120 at once from one client (macOS queues 128 connections here; load.sh sends 1,000 at the image): all asked
     let mut asking = Vec::new();
-    for n in 0..10 {
+    for n in 0..120 {
         asking.push(tokio::spawn(async move {
-            get(gate, &format!("/r{n}"), &[]).await.status
+            get(gate, &format!("/page-{n}"), &[]).await.status
         }));
-        tokio::time::sleep(Duration::from_millis(350)).await;
     }
     for one in asking {
-        let status = one.await.unwrap();
-        assert!(status == 402 || status == 200, "{status}");
+        assert_eq!(one.await.unwrap(), 402);
     }
-    // the breaker is still closed: the next request is asked, and gets Stilebase's answer
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // the breaker still closed: Stilebase answered every one
     assert_eq!(get(gate, "/after", &[]).await.status, 402);
 }
 #[tokio::test]
@@ -2919,7 +2944,7 @@ fn the_connection_cap_must_be_a_number_in_range() {
     for bad in ["0", "-1", "lots", "1048577"] {
         let env: HashMap<&str, String> = HashMap::from([
             ("STILEBASE_UPSTREAM", "http://127.0.0.1:3000".to_string()),
-            ("STILEBASE_MAX_CONNECTIONS", bad.to_string()),
+            ("STILEBASE_MAX_REQUESTS", bad.to_string()),
         ]);
         assert!(
             Config::from(|name| env.get(name).cloned()).is_err(),
@@ -2928,14 +2953,14 @@ fn the_connection_cap_must_be_a_number_in_range() {
     }
     let env: HashMap<&str, String> = HashMap::from([
         ("STILEBASE_UPSTREAM", "http://127.0.0.1:3000".to_string()),
-        ("STILEBASE_MAX_CONNECTIONS", "2000".to_string()),
+        ("STILEBASE_MAX_REQUESTS", "2000".to_string()),
     ]);
     let config = Config::from(|name| env.get(name).cloned()).unwrap();
-    assert_eq!(config.max_connections, Some(2000));
+    assert_eq!(config.max_requests, Some(2000));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn with_every_place_busy_the_health_check_still_passes_and_says_full() {
+async fn with_every_place_busy_the_health_check_still_passes_and_counts_them() {
     use tokio::io::AsyncWriteExt;
     let site = Fake::start(|call| {
         if call.path == "/slow" {
@@ -2949,7 +2974,7 @@ async fn with_every_place_busy_the_health_check_still_passes_and_says_full() {
         &closed_port().await,
         &site.url(),
         &[
-            ("STILEBASE_MAX_CONNECTIONS", "1"),
+            ("STILEBASE_MAX_REQUESTS", "1"),
             ("STILEBASE_UPSTREAM_TIMEOUT_MS", "5000"),
         ],
         std::future::pending(),
@@ -2963,64 +2988,30 @@ async fn with_every_place_busy_the_health_check_still_passes_and_says_full() {
     let got = get(health, "/healthz", &[]).await;
     assert_eq!(got.status, 200, "{:?}", got.body);
     let body: Value = serde_json::from_slice(&got.body).unwrap();
-    assert_eq!(body["connections"], "full");
+    assert_eq!(body["requests"], json!({"open": 1, "max": 1, "full": true}));
+    // the number an autoscaler reads
+    let metrics = get(health, "/metrics", &[]).await;
+    assert_eq!(metrics.status, 200);
+    let text = String::from_utf8(metrics.body.to_vec()).unwrap();
+    assert!(text.contains("\nstilebase_gate_requests 1\n"), "{text}");
+    assert!(text.contains("\nstilebase_gate_requests_max 1\n"), "{text}");
+    assert!(
+        text.contains("\nstilebase_gate_connections_max 2\n"),
+        "{text}"
+    );
+    assert!(text.contains("\nstilebase_gate_websockets 0\n"), "{text}");
     drop(busy);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_request_with_no_turn_to_ask_passes_unasked_and_never_counts_against_stilebase() {
-    let site = site().await;
-    let api = Fake::start(|call| {
-        if call.path.ends_with("/settings") {
-            json_answer(settings())
-        } else {
-            std::thread::sleep(Duration::from_millis(800));
-            json_answer(json!({"action": "respond", "status": 402, "body": "pay"}))
-        }
-    })
-    .await;
-    let gate = gate_with(
-        KEY,
-        &api.url(),
-        &site.url(),
-        &[("STILEBASE_MAX_CALLS", "1")],
-        std::future::pending(),
-    )
-    .await;
-    get(gate, "/warm-up", &[]).await; // the settings in, and one decide answered
-    let asking = tokio::spawn(async move { get(gate, "/first", &[]).await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // the one turn taken: this request waits half its budget, then passes without asking
-    let started = std::time::Instant::now();
-    let unasked = get(gate, "/second", &[]).await;
-    assert_eq!((unasked.status, &unasked.body[..]), (200, &b"the page"[..]));
-    assert!(
-        started.elapsed() < Duration::from_millis(900),
-        "{:?}",
-        started.elapsed()
-    );
-    assert_eq!(asking.await.unwrap().status, 402);
-    assert!(
-        api.calls("/second").is_empty()
-            && api
-                .calls("decide")
-                .iter()
-                .all(|c| !String::from_utf8_lossy(&c.body).contains("/second"))
-    );
-    // Stilebase was never counted failing: the next request is still asked
-    assert_eq!(get(gate, "/third", &[]).await.status, 402);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_websocket_keeps_its_own_place_and_past_half_the_places_a_switch_never_reaches_the_site()
-{
+async fn a_websocket_keeps_its_turn_and_past_half_the_turns_a_switch_never_reaches_the_site() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (site, head) = echo_site().await;
     let gate = gate_with(
         "",
         &closed_port().await,
         &site,
-        &[("STILEBASE_MAX_CONNECTIONS", "2")],
+        &[("STILEBASE_MAX_REQUESTS", "2")],
         std::future::pending(),
     )
     .await;

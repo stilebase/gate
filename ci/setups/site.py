@@ -17,6 +17,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-type", "text/plain")
         self.send_header("content-length", str(len(body)))
         self.send_header("x-site", "yes")
+        # who connected: the gate's relay, or a proxy around the gate (the load cases tell them apart by it)
+        self.send_header("x-peer", self.client_address[0])
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -50,4 +52,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 3000), Handler).serve_forever()
+class Server(ThreadingHTTPServer):
+    request_queue_size = 4096
+    daemon_threads = True
+
+
+Server(("0.0.0.0", 3000), Handler).serve_forever()
