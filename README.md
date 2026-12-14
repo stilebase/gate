@@ -124,12 +124,11 @@ against the real image (`ci/setups/run.sh`: the gate up, stopped, hung, and unab
 With either, run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter. Either way, the proxy's own timeouts must be longer than the gate's paid budget (`STILEBASE_PAID_BUDGET_MS`), and
 nothing in front of the gate may cache the pages it protects.
 
-**The gate's open-files limit.** The gate holds two files for each request (the connection from your proxy, the one to
-your site) and doesn't raise its own limit, often 1,024: past about 500 requests at once, its connections to your
-site fail and requests go around it. With slow pages or many visitors at once, raise it to more than twice the
-requests your proxy can send it (with nginx, worker_processes × worker_connections): `docker run --ulimit
-nofile=65536`, Compose's `ulimits: { nofile: 65536 }`, Kubernetes through the container runtime's default, or
-`LimitNOFILE=65536` under systemd.
+**The gate's open-files limit.** The gate holds up to three files for each request at once (the connection from your
+proxy, its call to Stilebase, the connection to your site) and doesn't raise its own limit, often 1,024: past a few
+hundred requests at once its connections fail and requests go around it. Set it high, whatever your traffic:
+`docker run --ulimit nofile=1048576`, Compose's `ulimits: { nofile: 1048576 }`, `LimitNOFILE=1048576` under systemd,
+or your container runtime's default in Kubernetes. An unused limit costs nothing.
 
 ## When something fails
 
