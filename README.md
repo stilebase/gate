@@ -69,8 +69,8 @@ way, so set it generously, or not at all).
 **Stopping:** on `SIGTERM`, the readiness checks answer `503`, answers carry `Connection: close`, idle connections are
 left `STILEBASE_DRAIN_IDLE_S` to close, then requests under way finish within the paid budget (and 5 s), after which
 connections switched to another protocol (WebSockets) are closed. Give the stop at least
-`STILEBASE_DRAIN_IDLE_S` + 35 s (Docker's `--stop-timeout`, Compose's `stop_grace_period`, Kubernetes'
-`terminationGracePeriodSeconds`): a gate killed mid-request can cut a paid answer after its payment settled.
+`STILEBASE_DRAIN_IDLE_S` + the paid budget + 10 s (+ 35 s with the default budget; Docker's `--stop-timeout`, Compose's
+`stop_grace_period`, Kubernetes' `terminationGracePeriodSeconds`): a gate killed mid-request can cut a paid answer after its payment settled.
 
 The health port listens on `STILEBASE_HEALTH_LISTEN` (else `STILEBASE_LISTEN`'s address); publish it only where your
 load balancer or orchestrator checks it. It takes at most 4 connections at once from one client (an IPv6 address counts
