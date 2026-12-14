@@ -25,8 +25,9 @@ pub const FILES_PER_CONNECTION: u64 = 3;
 /// Stilebase's are counted apart ([`reserve_files`]).
 pub const RESERVE_FILES: u64 = 64;
 
-/// The health port's connections at once, each with its self-check's.
-pub const HEALTH_FILES: u64 = 2 * 256 + 1;
+/// The health checks' usual connections at once, each with its self-check's (the health port serves up to 256; a port
+/// flooded beyond the usual is reached by monitors only, `STILEBASE_HEALTH_LISTEN`).
+pub const HEALTH_FILES: u64 = 2 * 64 + 1;
 
 /// The memory kept for the gate itself: its runtime, code, remembered answers.
 pub const BASELINE: u64 = 32 * 1024 * 1024;
@@ -34,10 +35,11 @@ pub const BASELINE: u64 = 32 * 1024 * 1024;
 /// The memory a call to Stilebase under way is given (its TLS connection and answer).
 pub const PER_CALL: u64 = 64 * 1024;
 
-/// The files kept besides the connections': [`RESERVE_FILES`], [`HEALTH_FILES`], and two for each call to Stilebase
-/// (under way, and idle in the pool).
-pub fn reserve_files(max_calls: u64) -> u64 {
-    RESERVE_FILES + HEALTH_FILES + 2 * max_calls
+/// The files kept besides the connections' own, for `connections` of them: [`RESERVE_FILES`], [`HEALTH_FILES`], and
+/// two for each call to Stilebase (under way, and idle in the pool), of which there are never more than connections
+/// (a decision is a connection's request; settings and settling are few).
+pub fn reserve_files(max_calls: u64, connections: u64) -> u64 {
+    RESERVE_FILES + HEALTH_FILES + 2 * max_calls.min(connections)
 }
 
 /// The cap's bounds.
@@ -83,14 +85,20 @@ pub fn listen(address: std::net::SocketAddr, backlog: u32) -> io::Result<tokio::
 
 /// The open files `connections` need, with `max_calls` calls to Stilebase.
 pub fn files_for(connections: u64, max_calls: u64) -> u64 {
-    connections * FILES_PER_CONNECTION + reserve_files(max_calls)
+    connections * FILES_PER_CONNECTION + reserve_files(max_calls, connections)
 }
 
-/// The connections `files` hold. The reserve is a worst case (the health port flooded while every call to Stilebase
-/// is under way), so a low limit still gets [`MIN_CONNECTIONS`] when it has room for them beside a usual load
-/// (the gate warns about such a limit at start); never fewer than one.
+/// The most connections `files` hold ([`files_for`] within them); a limit too low for [`MIN_CONNECTIONS`] still gets
+/// them when it has room beside a light load (the gate warns about such a limit at start); never fewer than one.
 pub fn connections_in(files: u64, max_calls: u64) -> u64 {
-    let room = files.saturating_sub(reserve_files(max_calls)) / FILES_PER_CONNECTION;
+    let fixed = RESERVE_FILES + HEALTH_FILES;
+    // while calls can outnumber connections, each connection costs its own files and two for its call
+    let room = files.saturating_sub(fixed) / (FILES_PER_CONNECTION + 2);
+    let room = if room > max_calls {
+        files.saturating_sub(fixed + 2 * max_calls) / FILES_PER_CONNECTION
+    } else {
+        room
+    };
     let floor = if files >= 4 * MIN_CONNECTIONS {
         MIN_CONNECTIONS
     } else {
@@ -264,12 +272,16 @@ mod tests {
 
     #[test]
     fn files_and_connections_agree() {
-        assert_eq!(reserve_files(CALLS), 1089);
-        assert_eq!(files_for(2688, CALLS), 9153);
+        assert_eq!(reserve_files(CALLS, 2688), 705);
+        assert_eq!(reserve_files(CALLS, 100), 393); // calls never outnumber connections
+        assert_eq!(files_for(2688, CALLS), 8769);
         assert_eq!(connections_in(files_for(2688, CALLS), CALLS), 2688);
-        // the usual 1,024 can't hold the whole reserve: the floor, warned about at start
-        assert_eq!(connections_in(1024, CALLS), MIN_CONNECTIONS);
-        assert_eq!(connections_in(4096, CALLS), 1002);
+        // the usual 1,024 still holds 166, more than the floor
+        assert_eq!(connections_in(1024, CALLS), 166);
+        assert!(files_for(166, CALLS) <= 1024 && files_for(167, CALLS) > 1024);
+        assert_eq!(connections_in(4096, CALLS), 1130);
+        assert!(files_for(1130, CALLS) <= 4096 && files_for(1131, CALLS) > 4096);
+        assert_eq!(connections_in(300, CALLS), MIN_CONNECTIONS); // too low: the floor, warned about at start
         assert_eq!(connections_in(10, CALLS), 1);
     }
 

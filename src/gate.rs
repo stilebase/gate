@@ -485,24 +485,20 @@ fn epoch_seconds() -> u64 {
 /// visitors never becomes a flood of connections to Stilebase.
 pub const MAX_CALLS: usize = 256;
 
-/// The client for Stilebase, with the turns of the calls under way at once: an eighth (at least one) kept for the
-/// settings, enrolling and settling, so they never queue behind a flood of decisions; the rest for decisions.
+/// The client for Stilebase, with the turns of the decisions under way at once. Only decisions queue: one comes with
+/// every visitor, so a flood of visitors would be a flood of calls. Settings, enrolling and settling never wait for a
+/// turn (a few a site, and payments already made, bounded by the hold budget).
 #[derive(Clone)]
 struct Calls {
     client: HttpsClient,
     turns: Arc<tokio::sync::Semaphore>,
-    others: Arc<tokio::sync::Semaphore>,
 }
 
 impl Calls {
     fn new(max_calls: usize) -> Calls {
-        let others = (max_calls / 8).max(1);
         Calls {
             client: https_client(max_calls),
-            turns: Arc::new(tokio::sync::Semaphore::new(
-                max_calls.saturating_sub(others).max(1),
-            )),
-            others: Arc::new(tokio::sync::Semaphore::new(others)),
+            turns: Arc::new(tokio::sync::Semaphore::new(max_calls.max(1))),
         }
     }
 }
@@ -530,11 +526,7 @@ async fn call_with_headers(
     calls: Calls,
     request: Option<http::Request<Full<Bytes>>>,
 ) -> Option<(u16, Option<String>, Value)> {
-    let request = request?;
-    // the calls under way at once, each a connection to Stilebase: past it, a call waits within its caller's time
-    // limit (whose expiry is what a slow Stilebase gives)
-    let _turn = calls.others.acquire().await.ok()?;
-    call_in_turn(calls.client, request).await
+    call_in_turn(calls.client, request?).await
 }
 
 /// A call that takes no turn (a settle).
@@ -1400,7 +1392,8 @@ impl Gate {
                 self.heard(&signing_key, Some(status));
                 read_answer(status, &value)
             }
-            _ if shortened => {
+            // only a call that ran out of the time its wait left it: a failure (refused, unreadable) counts
+            Err(_) if shortened => {
                 queued_miss = true;
                 UNUSABLE
             }

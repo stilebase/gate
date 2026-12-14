@@ -40,7 +40,7 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | `STILEBASE_PAID_BUDGET_MS` | `25000` | The most time a request carrying a payment takes in all: below your CDN's origin timeout |
 | `STILEBASE_HOLD_BUDGET_BYTES` | a quarter of the memory | The most bytes of paid answers held at once, counted as they're read until each is sent; past it, a paid request gets `503` |
 | `STILEBASE_MAX_CONNECTIONS` | sized to the memory | The most connections served at once, open WebSockets included (at most half of them); past it, new connections wait to be accepted. By default what the memory holds at 128 KiB each, after 32 MiB for the gate, 64 KiB for each call to Stilebase and the hold budget (counted up to half): 2,688 for 512 MiB; with no memory limit, a quarter of the host's. From 64 to 65,536. The gate raises its open-files limit to match, within the hard limit |
-| `STILEBASE_MAX_CALLS` | 256 | The most calls to Stilebase under way at once, an eighth of them kept for settings (settles take none); a request that gets no turn within half its time limit is decided as when Stilebase can't be reached (never counted against it) |
+| `STILEBASE_MAX_CALLS` | 256 | The most decisions asked of Stilebase at once (settings, enrolling and settling never wait); a request that gets no turn within half its time limit is decided as when Stilebase can't be reached (never counted against it) |
 | `STILEBASE_ORIGIN_SECRETS` | | For a CDN whose addresses are shared (CloudFront): a current and a next secret (32 to 256 characters, comma-separated) the CDN adds as `X-Stilebase-Origin`. A request carrying one is trusted like one from `STILEBASE_TRUSTED_PROXIES`; the header goes no further. Behind CloudFront, set `STILEBASE_IP_HEADER=CloudFront-Viewer-Address` |
 | `STILEBASE_HEALTH_PORT` | `8081` | The health checks' port (below), never your site's; `off` turns them off (and the image's `HEALTHCHECK` then fails) |
 | `STILEBASE_WATCHDOG_EXIT` | off | `1`: a gate whose loop stalls for 10 s, finishing no answer, exits to be restarted |
@@ -139,7 +139,7 @@ stays healthy (its body says `"connections": "full"`); full for more than 10 s w
 long requests, or connections held open on purpose), it fails (`"overloaded"`), so a proxy that checks it routes
 around the gate, the site staying up. A rate limit in front (per address) keeps one client from holding the places. Connections past the cap wait in the listener's queue, sized to the cap but limited by the system
 (`net.core.somaxconn`, 4,096 on current Linux; raise it for larger caps). The gate raises its own open-files limit to what the cap
-needs and logs both at start (`connections at once`). Give it more memory for more requests at once. If its log
+needs and logs both at start (`connections at once`); a hard limit of 1,024 holds 166 connections. Give it more memory for more requests at once. If its log
 warns that the open-files limit holds fewer connections than the memory would, the system's hard limit is low: raise
 it (`docker run --ulimit nofile=1048576`, Compose's `ulimits: { nofile: 1048576 }`, `LimitNOFILE=1048576` under
 systemd, or your container runtime's configuration in Kubernetes). Gates before 0.1.2 have no cap and keep the

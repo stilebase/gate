@@ -11,9 +11,14 @@ after three review cycles). Release 0.1.2.
   (`"overloaded"`), so a proxy that checks it routes around the gate, the site staying up: what a gate out of files
   did before the cap, but never out of memory. Reclaiming waits for a load-test rig (TODO.md).
 - The listener's queue is sized to the cap (`limits::backlog`), within `net.core.somaxconn`.
-- An eighth of the call turns are kept for settings and enrolling; settles take no turn (a payment already made;
-  paid requests are bounded by the hold budget). A call cut short by its wait for a turn never counts against
-  Stilebase either.
+- Only decisions wait for a turn: settings, enrolling and settling never do (a few a site; settles are payments
+  already made, bounded by the hold budget). A decision that ran out of the time its wait for a turn left it never
+  counts against Stilebase; one that failed (refused, unreadable) does.
+- The health checks time a connection accepted and waiting for a place: connections wait "without a break" until one
+  finds a place free at once, so places freeing one by one under a steady queue still count as full, and a gate
+  whose places are held while nobody waits (a proxy's idle pooled connections) is never called overloaded.
+- The file reserve counts what can be open: two files for each call, never more calls than connections, and the
+  health port's usual 64 checks, so a hard limit of 1,024 holds 166 connections.
 - The site client keeps hyper's own buffer limit: a 64 KiB one broke answers with large headers.
 - A low open-files limit (the usual 1,024 hard) still gets 64 connections, below the reserve's worst case, with the
   warning at start.

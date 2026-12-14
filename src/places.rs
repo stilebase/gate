@@ -59,7 +59,8 @@ impl Places {
         self.free() == 0
     }
 
-    /// How long every place has been taken while a connection waited (None: not full).
+    /// How long connections have waited for a place without a break: since a connection last found one free at once
+    /// (None: the last one did). Connections served as places free up, each after a wait, still count as waiting.
     pub fn full_for(&self) -> Option<Duration> {
         match self.full_since.load(Ordering::SeqCst) {
             0 => None,
@@ -82,7 +83,7 @@ impl Places {
             .acquire_owned()
             .await
             .expect("never closed");
-        self.full_since.store(0, Ordering::SeqCst);
+        // still counted as full: only a place found free at once ends it
         Place(room)
     }
 
@@ -104,7 +105,7 @@ mod tests {
     async fn a_connection_waits_while_every_place_is_taken_and_full_counts_from_then() {
         let places = Places::new(1);
         let first = places.take().await;
-        assert!(places.full() && places.full_for().is_none()); // full, but nobody waiting yet
+        assert!(places.full() && places.full_for().is_none()); // full, but nobody waiting
         let waiting = {
             let places = places.clone();
             tokio::spawn(async move { places.take().await })
@@ -115,10 +116,14 @@ mod tests {
             .full_for()
             .is_some_and(|d| d >= Duration::from_millis(40)));
         drop(first);
-        tokio::time::timeout(Duration::from_secs(1), waiting)
+        let second = tokio::time::timeout(Duration::from_secs(1), waiting)
             .await
             .expect("a place once one is free")
             .unwrap();
+        // served after a wait: still full
+        assert!(places.full_for().is_some());
+        drop(second);
+        let _third = places.take().await; // found free at once: the wait is over
         assert!(places.full_for().is_none());
     }
 

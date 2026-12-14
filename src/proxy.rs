@@ -535,8 +535,8 @@ async fn serve(
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            (place, accepted) = place_then_accept(&proxy.places, &listener) => match accepted {
-                Ok((stream, peer)) => accept(stream, peer, place),
+            accepted = accept_then_place(&proxy.places, &listener) => match accepted {
+                Ok((stream, peer, place)) => accept(stream, peer, place),
                 Err(error) => {
                     proxy.gate.report(&format!("accepting a connection failed: {error}"));
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -559,8 +559,8 @@ async fn serve(
         tokio::pin!(until);
         loop {
             tokio::select! {
-                (place, accepted) = place_then_accept(&proxy.places, &listener) => match accepted {
-                    Ok((stream, peer)) => accept(stream, peer, place),
+                accepted = accept_then_place(&proxy.places, &listener) => match accepted {
+                    Ok((stream, peer, place)) => accept(stream, peer, place),
                     Err(error) => {
                         proxy.gate.report(&format!("accepting a connection failed: {error}"));
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -586,14 +586,15 @@ async fn serve(
     }
 }
 
-/// A connection's place (waiting while every one is busy: new connections wait in the listener's queue), then the
-/// connection.
-async fn place_then_accept(
+/// The next connection, then its place: while every place is busy it waits, accepted, and the ones after it wait in
+/// the listener's queue. Its wait is what the health checks time (`Places::full_for`).
+async fn accept_then_place(
     places: &Arc<Places>,
     listener: &tokio::net::TcpListener,
-) -> (Place, std::io::Result<(tokio::net::TcpStream, SocketAddr)>) {
+) -> std::io::Result<(tokio::net::TcpStream, SocketAddr, Place)> {
+    let (stream, peer) = listener.accept().await?;
     let place = places.take().await;
-    (place, listener.accept().await)
+    Ok((stream, peer, place))
 }
 
 /// A connection's place, as its requests see it: a WebSocket takes it over.
