@@ -114,8 +114,8 @@ against the real image (`ci/setups/run.sh`: the gate up, stopped, hung, and unab
 - [`examples/nginx/stilebase-gate.conf`](examples/nginx/stilebase-gate.conf) (nginx 1.27.3 or later). nginx has no
   health checks of its own: run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter, so a hung gate ends
   itself within 10 s. With slow pages or many visitors at once, raise nginx's `worker_connections` and
-  `worker_rlimit_nofile` (the example's comment says how): past about 1,000 requests at once, nginx's defaults answer
-  its own error.
+  `worker_rlimit_nofile`, and the gate's own open-files limit (the example's comment says how): nginx's defaults take
+  a few hundred requests at once per worker, then answer its own error.
 - [`examples/caddy/Caddyfile`](examples/caddy/Caddyfile): Caddy checks the gate every 2 s (`/healthz`, on the gate's
   health port, which Caddy must reach: never `STILEBASE_HEALTH_PORT=off` behind Caddy) and stops sending it requests
   when it fails. Only GET and HEAD go around the gate with Caddy: while the gate is down, other methods
