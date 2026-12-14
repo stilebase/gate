@@ -5,7 +5,7 @@ What's known and not yet done, each with why it waits. Review findings that aren
 
 ## Before installs are offered
 
-Released: `v0.1.0` (the release workflow first ran on `v0.1.0-rc.1`; the image is public on `ghcr.io/stilebase/gate`).
+Released: `v0.1.1` (`v0.1.0` before it; the release workflow first ran on `v0.1.0-rc.1`; the image is public on `ghcr.io/stilebase/gate`).
 Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, CloudFront).
 
 ## Still to build (each in its own pull request)
@@ -17,7 +17,7 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   neither runs `HEALTHCHECK` nor allows `exec` while paused); count a paused container (`.State.Running` is true,
   `Status` is `paused`) but never one stopped on purpose; restart only a gate whose check passed since it started, or
   a refused health port (not opened, unreachable) restarts a healthy gate forever, and look its address up on each
-  check; on `/healthz/live` (which, from the release after 0.1.0, fails only for a stalled gate, not a busy one) fail after a few checks, but wait about a minute on `/healthz` (its self-check through the proxy port fails at about 1 s of lag) and on any gate older than that release (0.1.0 fails `/healthz/live` at 5 s of lag); give the restart the full stop time
+  check; on `/healthz/live` (which, from 0.1.1, fails only for a stalled gate, not a busy one) fail after a few checks, but wait about a minute on `/healthz` (its self-check through the proxy port fails at about 1 s of lag) and on any gate older than 0.1.1 (0.1.0 fails `/healthz/live` at 5 s of lag); give the restart the full stop time
   plus room for a loop running late; behind nginx, check `/healthz` (through the proxy port), since a gate that
   stopped accepting connections still answers `/healthz/live`. Waits: built and tested as code, not described.
 - **A Kubernetes guide:** the gate as an ordinary container in the site's pod (not a native sidecar, which stops after
@@ -25,7 +25,7 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   endpoints' delay and a `preStop` on the app so it outlives the gate's drain; the pod's grace at the full stop time
   and the liveness probe's own grace; readiness failing the pod out with its app (nothing goes around the gate); the
   visitor's address through an Ingress (an origin secret from the ingress, `STILEBASE_ORIGIN_SECRETS`, or a NetworkPolicy letting only the ingress reach the gate; never trusting the whole pod range, which lets any pod set the address; `externalTrafficPolicy: Local`); `[::]` on IPv6
-  clusters. Waits: the release after 0.1.0 (its progress-aware live check), then tested in a cluster before it's published.
+  clusters. Waits: tested in a cluster before it's published.
 - **nginx's connection limit:** the nginx image's default `worker_connections 1024` (two per proxied request) gives
   nginx's own `500`, which isn't sent around the gate, past about 1,000 slow requests at once; Caddy held 1,200
   (found in a load test). `examples/nginx` should tell owners to raise it. Waits: a change to the example, tested by
