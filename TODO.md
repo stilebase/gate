@@ -23,12 +23,12 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
 - **A live check that knows about progress:** `/healthz/live` fails once the loop is 5 s behind, even while answers
   still finish (the watchdog spares such a gate). A restarter or a Kubernetes liveness probe on it restarts a gate
   overloaded for longer than its threshold, every replica at once in a long flood. Fail it only when the loop is
-  behind and no answer finished. Waits: a gate change and a release; the README's restarter waits a minute meanwhile.
+  behind and no answer finished. Waits: a gate change and a release. Nothing protects against it meanwhile: a restarter or liveness probe on `/healthz/live` should wait about a minute (Health, later).
 - **A Kubernetes guide:** the gate as an ordinary container in the site's pod (not a native sidecar, which stops after
   the app); the Service's `targetPort` on the gate, the app bound to localhost; `STILEBASE_DRAIN_IDLE_S` for the
   endpoints' delay and a `preStop` on the app so it outlives the gate's drain; the pod's grace at the full stop time
   and the liveness probe's own grace; readiness failing the pod out with its app (nothing goes around the gate); the
-  visitor's address through an Ingress (`STILEBASE_TRUSTED_PROXIES`, `externalTrafficPolicy: Local`); `[::]` on IPv6
+  visitor's address through an Ingress (an origin secret from the ingress, `STILEBASE_ORIGIN_SECRETS`, or a NetworkPolicy letting only the ingress reach the gate; never trusting the whole pod range, which lets any pod set the address; `externalTrafficPolicy: Local`); `[::]` on IPv6
   clusters. Waits: tested in a cluster before it's published, after the progress-aware live check.
 - **nginx's connection limit:** the nginx image's default `worker_connections 1024` (two per proxied request) gives
   nginx's own `500`, which isn't sent around the gate, past about 1,000 slow requests at once; Caddy held 1,200
