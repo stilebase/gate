@@ -66,6 +66,8 @@ pub struct Health {
     /// When an answer last finished, in milliseconds since `base` plus one (0: none yet).
     moved_at: AtomicU64,
     upstream: tokio::sync::Mutex<UpstreamCheck>,
+    /// The proxy's places, once it serves: whether every one is taken, for the checks' body.
+    pub places: std::sync::OnceLock<Arc<crate::places::Places>>,
 }
 
 impl Health {
@@ -82,6 +84,7 @@ impl Health {
             progress: AtomicU64::new(0),
             moved_at: AtomicU64::new(0),
             upstream: tokio::sync::Mutex::default(),
+            places: std::sync::OnceLock::new(),
         };
         Arc::new(health)
     }
@@ -100,6 +103,7 @@ impl Health {
             progress: AtomicU64::new(0),
             moved_at: AtomicU64::new(0),
             upstream: tokio::sync::Mutex::default(),
+            places: std::sync::OnceLock::new(),
         })
     }
 
@@ -288,7 +292,8 @@ fn local(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, address.port())
 }
 
-/// The proxy's own listener answers a self-check within 1 s: it can accept and its loop answers.
+/// The proxy's internal listener (`proxy::serve_self_checks`, never queued behind visitors) answers a self-check
+/// within 1 s: the proxy's loop answers.
 async fn self_check(proxy: SocketAddr, token: &str) -> bool {
     let attempt = async {
         let mut stream = TcpStream::connect(local(proxy)).await.ok()?;
@@ -433,6 +438,8 @@ impl Checks {
                 Reach::Failing => "failing",
             },
             "connected": status.connected,
+            // every place taken: busy, never failing (more connections wait to be accepted)
+            "connections": if self.health.places.get().is_some_and(|p| p.full()) { "full" } else { "ok" },
             "version": crate::VERSION,
         });
         let code = if ok {

@@ -39,7 +39,8 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | `STILEBASE_IP_HEADER` | `x-forwarded-for` | The header your proxy puts the visitor's address in |
 | `STILEBASE_PAID_BUDGET_MS` | `25000` | The most time a request carrying a payment takes in all: below your CDN's origin timeout |
 | `STILEBASE_HOLD_BUDGET_BYTES` | a quarter of the memory | The most bytes of paid answers held at once, counted as they're read until each is sent; past it, a paid request gets `503` |
-| `STILEBASE_MAX_CONNECTIONS` | sized to the memory | The most connections served at once (open WebSockets included); past it, new connections wait to be accepted. By default the memory left after the hold budget (counted up to half) at 128 KiB each (a quarter of the host's when the gate has no memory limit), from 64 to 65,536: 3,072 for 512 MiB. The gate raises its open-files limit to match (three a connection), within the hard limit |
+| `STILEBASE_MAX_CONNECTIONS` | sized to the memory | The most connections served at once, open WebSockets included (at most half of them); past it, new connections wait to be accepted, and connections idle a second or more are closed to make room. By default what the memory holds at 128 KiB each, after 32 MiB for the gate, 64 KiB for each call to Stilebase and the hold budget (counted up to half): 2,688 for 512 MiB; with no memory limit, a quarter of the host's. From 64 to 65,536. The gate raises its open-files limit to match, within the hard limit |
+| `STILEBASE_MAX_CALLS` | 256 | The most calls to Stilebase under way at once; a request that gets no turn within half its time limit is decided as when Stilebase can't be reached (never counted against it) |
 | `STILEBASE_ORIGIN_SECRETS` | | For a CDN whose addresses are shared (CloudFront): a current and a next secret (32 to 256 characters, comma-separated) the CDN adds as `X-Stilebase-Origin`. A request carrying one is trusted like one from `STILEBASE_TRUSTED_PROXIES`; the header goes no further. Behind CloudFront, set `STILEBASE_IP_HEADER=CloudFront-Viewer-Address` |
 | `STILEBASE_HEALTH_PORT` | `8081` | The health checks' port (below), never your site's; `off` turns them off (and the image's `HEALTHCHECK` then fails) |
 | `STILEBASE_WATCHDOG_EXIT` | off | `1`: a gate whose loop stalls for 10 s, finishing no answer, exits to be restarted |
@@ -126,14 +127,23 @@ With either, run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter. Eith
 nothing in front of the gate may cache the pages it protects.
 
 **Connections at once and open files.** From 0.1.2 the gate caps the connections it serves at once, sized to its
-memory (`STILEBASE_MAX_CONNECTIONS`: 3,072 for 512 MiB); past the cap, new connections wait to be accepted rather
-than the gate running out of memory or files. It raises its own open-files limit to match (three a connection) and
-logs both at start (`connections at once`). Give it more memory for more requests at once. Request headers are
-limited to 64 KiB (`431` past it). If its log warns that the open-files limit holds fewer connections than the
-memory would, the system's hard limit is low: raise it (`docker run --ulimit nofile=1048576`, Compose's `ulimits: {
-nofile: 1048576 }`, `LimitNOFILE=1048576` under systemd, or your container runtime's configuration in Kubernetes).
-Gates before 0.1.2 have no cap and keep the system's limit, often 1,024: past a few hundred requests at once,
-requests go around them.
+memory (`STILEBASE_MAX_CONNECTIONS`: 2,688 for 512 MiB), as nginx's `worker_connections` does:
+- past the cap, new connections wait to be accepted, so the gate never runs out of memory or files;
+- when places run short, connections idle for a second or more (none of their requests under way) are closed, the
+  longest idle first, so connections that send nothing can't hold the gate full; a request under way is never
+  closed;
+- open WebSockets keep their connection's place, and at most half the places may be WebSockets (a switch past that
+  is answered `503` with `Retry-After`, before the site sees it);
+- request headers are limited to 64 KiB (`431` past it);
+- calls to Stilebase are capped too (`STILEBASE_MAX_CALLS`).
+
+The health port's `/healthz` checks the gate's loop through its own internal way in, so a gate with every place busy
+stays healthy (its body says `"connections": "full"`). The gate raises its own open-files limit to what the cap
+needs and logs both at start (`connections at once`). Give it more memory for more requests at once. If its log
+warns that the open-files limit holds fewer connections than the memory would, the system's hard limit is low: raise
+it (`docker run --ulimit nofile=1048576`, Compose's `ulimits: { nofile: 1048576 }`, `LimitNOFILE=1048576` under
+systemd, or your container runtime's configuration in Kubernetes). Gates before 0.1.2 have no cap and keep the
+system's limit, often 1,024: past a few hundred requests at once, requests go around them.
 
 ## When something fails
 

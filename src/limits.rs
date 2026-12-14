@@ -21,8 +21,24 @@ pub const MAX_HEADERS: usize = 64 * 1024;
 /// Files a connection holds at most.
 pub const FILES_PER_CONNECTION: u64 = 3;
 
-/// Files kept for everything else: the listeners, the health checks, logs, name lookups, key files.
+/// Files kept for everything else: the listeners, logs, name lookups, key files; the health port's and the calls to
+/// Stilebase's are counted apart ([`reserve_files`]).
 pub const RESERVE_FILES: u64 = 64;
+
+/// The health port's connections at once, each with its self-check's.
+pub const HEALTH_FILES: u64 = 2 * 256 + 1;
+
+/// The memory kept for the gate itself: its runtime, code, remembered answers.
+pub const BASELINE: u64 = 32 * 1024 * 1024;
+
+/// The memory a call to Stilebase under way is given (its TLS connection and answer).
+pub const PER_CALL: u64 = 64 * 1024;
+
+/// The files kept besides the connections': [`RESERVE_FILES`], [`HEALTH_FILES`], and two for each call to Stilebase
+/// (under way, and idle in the pool).
+pub fn reserve_files(max_calls: u64) -> u64 {
+    RESERVE_FILES + HEALTH_FILES + 2 * max_calls
+}
 
 /// The cap's bounds.
 pub const MIN_CONNECTIONS: u64 = 64;
@@ -31,28 +47,38 @@ pub const MAX_CONNECTIONS: u64 = 65_536;
 /// Where the memory can't be read.
 pub const UNKNOWN_MEMORY_CONNECTIONS: u64 = 1024;
 
-/// Connections at once for this much memory: what's left after the paid answers' budget (`hold_budget`, counted up to
-/// half the memory), at [`PER_CONNECTION`] each. With no memory limit the host is shared with the site, so only a
-/// quarter of it counts (and the default budget, a quarter of the host's, is half of that).
-pub fn connections_for(memory: Memory, hold_budget: u64) -> u64 {
+/// Connections at once for this much memory: what's left after the gate's own ([`BASELINE`]), its calls to
+/// Stilebase's (`max_calls` at [`PER_CALL`]) and the paid answers' budget (`hold_budget`, counted up to half of
+/// what's left), at [`PER_CONNECTION`] each. With no memory limit the host is shared with the site, so only a
+/// quarter of it counts.
+pub fn connections_for(memory: Memory, hold_budget: u64, max_calls: u64) -> u64 {
     let available = match (memory.limit, memory.host) {
         (Some(_), _) => memory.usable(),
         (None, host) => host.map(|bytes| bytes / 4),
     };
     available.map_or(UNKNOWN_MEMORY_CONNECTIONS, |bytes| {
+        let bytes = bytes.saturating_sub(BASELINE + max_calls * PER_CALL);
         let left = bytes - hold_budget.min(bytes / 2);
         (left / PER_CONNECTION).clamp(MIN_CONNECTIONS, MAX_CONNECTIONS)
     })
 }
 
-/// The open files `connections` need.
-pub fn files_for(connections: u64) -> u64 {
-    connections * FILES_PER_CONNECTION + RESERVE_FILES
+/// The open files `connections` need, with `max_calls` calls to Stilebase.
+pub fn files_for(connections: u64, max_calls: u64) -> u64 {
+    connections * FILES_PER_CONNECTION + reserve_files(max_calls)
 }
 
-/// The connections `files` hold (at least one).
-pub fn connections_in(files: u64) -> u64 {
-    (files.saturating_sub(RESERVE_FILES) / FILES_PER_CONNECTION).max(1)
+/// The connections `files` hold. The reserve is a worst case (the health port flooded while every call to Stilebase
+/// is under way), so a low limit still gets [`MIN_CONNECTIONS`] when it has room for them beside a usual load
+/// (the gate warns about such a limit at start); never fewer than one.
+pub fn connections_in(files: u64, max_calls: u64) -> u64 {
+    let room = files.saturating_sub(reserve_files(max_calls)) / FILES_PER_CONNECTION;
+    let floor = if files >= 4 * MIN_CONNECTIONS {
+        MIN_CONNECTIONS
+    } else {
+        1
+    };
+    room.max(floor)
 }
 
 /// What the soft limit should become for `wanted` files, or None to leave it: never lowered, never above the hard
@@ -87,23 +113,24 @@ pub struct Prepared {
     pub error: Option<io::Error>,
 }
 
-/// Raises the soft open-files limit for `wanted` connections and answers the connections the limit then holds.
+/// Raises the soft open-files limit for `wanted` connections and `max_calls` calls, and answers the connections the
+/// limit then holds.
 #[allow(clippy::unnecessary_cast)]
-pub fn prepare(wanted: u64) -> Prepared {
+pub fn prepare(wanted: u64, max_calls: u64) -> Prepared {
     let (soft, hard) = match current() {
         Ok(limits) => limits,
         // unknown: assume the usual 1,024
         Err(error) => {
             return Prepared {
                 files: 1024,
-                connections: wanted.min(connections_in(1024)),
+                connections: wanted.min(connections_in(1024, max_calls)),
                 error: Some(error),
             }
         }
     };
     let mut files = soft;
     let mut error = None;
-    if let Some(raised) = target(soft, hard, files_for(wanted)) {
+    if let Some(raised) = target(soft, hard, files_for(wanted, max_calls)) {
         let limit = libc::rlimit {
             rlim_cur: raised as libc::rlim_t,
             rlim_max: hard as libc::rlim_t,
@@ -117,7 +144,7 @@ pub fn prepare(wanted: u64) -> Prepared {
     }
     Prepared {
         files,
-        connections: wanted.min(connections_in(files)),
+        connections: wanted.min(connections_in(files, max_calls)),
         error,
     }
 }
@@ -136,21 +163,31 @@ mod tests {
         }
     }
 
+    const CALLS: u64 = 256; // the default: 48 MiB for the gate itself and its calls
+
     #[test]
-    fn connections_are_sized_to_the_memory_left_after_paid_answers() {
-        // 512 MiB, a quarter for paid answers: 384 MiB at 128 KiB
+    fn connections_are_sized_to_the_memory_left_after_the_gate_and_paid_answers() {
+        // 512 MiB: 464 MiB after the gate's own, 128 MiB of it for paid answers, 336 MiB at 128 KiB
         assert_eq!(
-            connections_for(limited(512 * MIB, 64 * GIB), 128 * MIB),
-            3072
+            connections_for(limited(512 * MIB, 64 * GIB), 128 * MIB, CALLS),
+            2688
         );
-        assert_eq!(connections_for(limited(4 * GIB, 64 * GIB), GIB), 24_576);
+        assert_eq!(
+            connections_for(limited(4 * GIB, 64 * GIB), GIB, CALLS),
+            24_192
+        );
+        // fewer calls, less kept for them
+        assert_eq!(
+            connections_for(limited(512 * MIB, 64 * GIB), 128 * MIB, 0),
+            2816
+        );
     }
 
     #[test]
     fn a_limit_above_the_host_counts_as_the_host() {
         assert_eq!(
-            connections_for(limited(16 * GIB, 8 * GIB), 2 * GIB),
-            connections_for(limited(8 * GIB, 8 * GIB), 2 * GIB)
+            connections_for(limited(16 * GIB, 8 * GIB), 2 * GIB, CALLS),
+            connections_for(limited(8 * GIB, 8 * GIB), 2 * GIB, CALLS)
         );
     }
 
@@ -160,41 +197,46 @@ mod tests {
             limit: None,
             host: Some(64 * GIB),
         };
-        // 16 GiB counted, 4 GiB of it for paid answers
-        assert_eq!(connections_for(shared, 4 * GIB), MAX_CONNECTIONS);
+        assert_eq!(connections_for(shared, 4 * GIB, CALLS), MAX_CONNECTIONS);
         let small = Memory {
             limit: None,
             host: Some(2 * GIB),
         };
-        assert_eq!(connections_for(small, 128 * MIB), 3072);
-        // the default budget, a quarter of the host's: half of the quarter counted
-        assert_eq!(connections_for(small, 512 * MIB), 2048);
+        assert_eq!(connections_for(small, 128 * MIB, CALLS), 2688);
+        // the default budget, a quarter of the host's: counted up to half of what's left
+        assert_eq!(connections_for(small, 512 * MIB, CALLS), 1856);
     }
 
     #[test]
     fn the_cap_stays_within_its_bounds() {
-        assert_eq!(connections_for(limited(64 * MIB, GIB), 16 * MIB), 384);
         assert_eq!(
-            connections_for(limited(8 * MIB, GIB), 2 * MIB),
+            connections_for(limited(128 * MIB, GIB), 32 * MIB, CALLS),
+            384
+        );
+        assert_eq!(
+            connections_for(limited(64 * MIB, GIB), 16 * MIB, CALLS),
             MIN_CONNECTIONS
         );
-        assert_eq!(connections_for(limited(GIB, GIB), 2 * GIB), 4096); // a budget above the memory: half kept
+        assert_eq!(connections_for(limited(GIB, GIB), 2 * GIB, CALLS), 3904); // a budget above the memory
         assert_eq!(
-            connections_for(limited(1 << 40, 1 << 40), GIB),
+            connections_for(limited(1 << 40, 1 << 40), GIB, CALLS),
             MAX_CONNECTIONS
         );
         assert_eq!(
-            connections_for(Memory::default(), GIB),
+            connections_for(Memory::default(), GIB, CALLS),
             UNKNOWN_MEMORY_CONNECTIONS
         );
     }
 
     #[test]
     fn files_and_connections_agree() {
-        assert_eq!(files_for(3072), 9280);
-        assert_eq!(connections_in(files_for(3072)), 3072);
-        assert_eq!(connections_in(1024), 320); // the usual soft limit
-        assert_eq!(connections_in(10), 1);
+        assert_eq!(reserve_files(CALLS), 1089);
+        assert_eq!(files_for(2688, CALLS), 9153);
+        assert_eq!(connections_in(files_for(2688, CALLS), CALLS), 2688);
+        // the usual 1,024 can't hold the whole reserve: the floor, warned about at start
+        assert_eq!(connections_in(1024, CALLS), MIN_CONNECTIONS);
+        assert_eq!(connections_in(4096, CALLS), 1002);
+        assert_eq!(connections_in(10, CALLS), 1);
     }
 
     #[test]
@@ -208,11 +250,11 @@ mod tests {
     #[test]
     fn preparing_never_promises_more_connections_than_the_files_hold() {
         let (before, _) = current().expect("the limits");
-        let prepared = prepare(3072);
+        let prepared = prepare(3072, CALLS);
         let (after, _) = current().expect("the limits");
         assert!(after >= before);
         assert_eq!(prepared.files, after);
         assert!(prepared.connections <= 3072);
-        assert!(files_for(prepared.connections) <= after.max(files_for(1)));
+        assert!(prepared.connections <= connections_in(after, CALLS));
     }
 }

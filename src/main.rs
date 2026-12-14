@@ -29,10 +29,16 @@ fn main() {
     };
     // before any connection: the connections served at once, and the open files they need
     let wanted = config.max_connections.map_or_else(
-        || limits::connections_for(config::own_memory(), config.hold_budget_bytes),
+        || {
+            limits::connections_for(
+                config::own_memory(),
+                config.hold_budget_bytes,
+                config.max_calls as u64,
+            )
+        },
         |n| n as u64,
     );
-    let prepared = limits::prepare(wanted);
+    let prepared = limits::prepare(wanted, config.max_calls as u64);
     config.max_connections = Some(prepared.connections as usize);
     // without its health port the gate still serves the site (the checks it can't answer fail, never the site)
     let health_listener = config.health_listen.and_then(|address| {

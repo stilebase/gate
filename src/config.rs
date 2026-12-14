@@ -53,6 +53,8 @@ pub struct Config {
     /// `STILEBASE_MAX_CONNECTIONS`: the most connections served at once (more wait to be accepted); None: sized at
     /// start from the memory and the open-files limit (`limits.rs`).
     pub max_connections: Option<usize>,
+    /// `STILEBASE_MAX_CALLS`: the most calls to Stilebase under way at once (256).
+    pub max_calls: usize,
     /// `STILEBASE_ORIGIN_SECRETS`: a connection carrying one in `X-Stilebase-Origin` is a trusted peer.
     pub origin_secrets: OriginSecrets,
     /// Where the health checks are served.
@@ -524,6 +526,15 @@ impl Config {
                         .ok_or("STILEBASE_MAX_CONNECTIONS must be a number from 1 to 1048576")?,
                 ),
             };
+        let max_calls = match get("STILEBASE_MAX_CALLS").filter(|v| !v.trim().is_empty()) {
+            None => crate::gate::MAX_CALLS,
+            Some(v) => v
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=4096).contains(n))
+                .ok_or("STILEBASE_MAX_CALLS must be a number from 1 to 4096")?,
+        };
         let listen: SocketAddr = get("STILEBASE_LISTEN")
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "0.0.0.0:8080".into())
@@ -592,6 +603,7 @@ impl Config {
             paid_budget: millis(&get, "STILEBASE_PAID_BUDGET_MS", 25_000)?,
             hold_budget_bytes,
             max_connections,
+            max_calls,
             key_source,
             origin_secrets: OriginSecrets(origin_secrets),
             health_listen,

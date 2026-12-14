@@ -1,6 +1,15 @@
 # Connections at once: a cap that can't be held full, and the open files to match
 
-**Status:** proposed. Release 0.1.2 when built.
+**Status:** built on `feature/raise-nofile` (approved December 14, 2026). Release 0.1.2.
+
+**As built, where it differs:**
+- A connection is reclaimed once idle for a second (`places::GRACE`), so one just accepted has time to send its
+  request. Reclaiming replaces the shorter first-request timeout under pressure: a connection still sending its
+  headers counts as idle.
+- An open WebSocket is busy (never reclaimed); the half share bounds them.
+- A low open-files limit (the usual 1,024 hard) still gets 64 connections, below the reserve's worst case, with the
+  warning at start.
+- `STILEBASE_MAX_CALLS` sets the call cap (256).
 
 ## Why
 

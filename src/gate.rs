@@ -459,7 +459,7 @@ impl Holding {
 
 pub struct Gate {
     config: Config,
-    client: HttpsClient,
+    client: Calls,
     holding: Mutex<Holding>,
     reach: Mutex<Reach>,
     warned: Mutex<HashMap<String, Instant>>,
@@ -481,12 +481,18 @@ fn epoch_seconds() -> u64 {
         .unwrap_or(0)
 }
 
-/// The most calls to Stilebase under way at once, from one gate: a flood of visitors never becomes a flood of
-/// connections to Stilebase.
+/// The most calls to Stilebase under way at once, from one gate, by default (`STILEBASE_MAX_CALLS`): a flood of
+/// visitors never becomes a flood of connections to Stilebase.
 pub const MAX_CALLS: usize = 256;
-static CALLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CALLS);
 
-fn https_client() -> HttpsClient {
+/// The client for Stilebase, with the turns of the calls under way at once.
+#[derive(Clone)]
+struct Calls {
+    client: HttpsClient,
+    turns: Arc<tokio::sync::Semaphore>,
+}
+
+fn https_client(max_calls: usize) -> HttpsClient {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
@@ -498,7 +504,7 @@ fn https_client() -> HttpsClient {
         .wrap_connector(http);
     Client::builder(TokioExecutor::new())
         .pool_idle_timeout(KEEP_ALIVE)
-        .pool_max_idle_per_host(MAX_CALLS)
+        .pool_max_idle_per_host(max_calls)
         .pool_timer(TokioTimer::new())
         .build(https)
 }
@@ -506,13 +512,21 @@ fn https_client() -> HttpsClient {
 /// A call's outcome: the HTTP status, its `Retry-After`, and the body read as JSON (Null when it isn't), or None
 /// when there was no answer.
 async fn call_with_headers(
-    client: HttpsClient,
+    calls: Calls,
     request: Option<http::Request<Full<Bytes>>>,
 ) -> Option<(u16, Option<String>, Value)> {
     let request = request?;
     // the calls under way at once, each a connection to Stilebase: past it, a call waits within its caller's time
     // limit (whose expiry is what a slow Stilebase gives)
-    let _turn = CALLS.acquire().await.ok()?;
+    let _turn = calls.turns.acquire().await.ok()?;
+    call_in_turn(calls.client, request).await
+}
+
+/// [`call_with_headers`] for a call that has its turn already.
+async fn call_in_turn(
+    client: HttpsClient,
+    request: http::Request<Full<Bytes>>,
+) -> Option<(u16, Option<String>, Value)> {
     let answer = client.request(request).await.ok()?;
     let status = answer.status().as_u16();
     let retry_after = answer
@@ -532,11 +546,8 @@ async fn call_with_headers(
     ))
 }
 
-async fn call(
-    client: HttpsClient,
-    request: Option<http::Request<Full<Bytes>>>,
-) -> Option<(u16, Value)> {
-    call_with_headers(client, request)
+async fn call(calls: Calls, request: Option<http::Request<Full<Bytes>>>) -> Option<(u16, Value)> {
+    call_with_headers(calls, request)
         .await
         .map(|(status, _, value)| (status, value))
 }
@@ -557,9 +568,13 @@ impl Gate {
     /// A gate for `config`, with `STILEBASE_KEY` if it holds one (a key file or secret is followed by `keys.rs`).
     pub fn start(config: Config) -> Arc<Gate> {
         let key = config.key.clone();
+        let max_calls = config.max_calls;
         let gate = Arc::new(Gate {
             config,
-            client: https_client(),
+            client: Calls {
+                client: https_client(max_calls),
+                turns: Arc::new(tokio::sync::Semaphore::new(max_calls)),
+            },
             holding: Mutex::default(),
             reach: Mutex::new(Reach::Unknown),
             warned: Mutex::default(),
@@ -1315,12 +1330,47 @@ impl Gate {
             body.to_string().into_bytes(),
             false,
         );
-        let running = tokio::spawn(tokio::time::timeout(
-            BACKGROUND.max(budget),
-            call(self.client.clone(), call_request),
-        ));
-        let answer = match tokio::time::timeout(budget, running).await {
-            Ok(Ok(Ok(Some((status, value))))) => {
+        // a turn among the calls under way, within half the budget: none, and the request is decided as when
+        // Stilebase can't be reached, though nothing was sent and nothing counts against Stilebase (the breaker, its
+        // reach): waiting here is the gate's own queue
+        let asked_at = Instant::now();
+        let Ok(Ok(turn)) =
+            tokio::time::timeout(budget / 2, self.client.turns.clone().acquire_owned()).await
+        else {
+            {
+                let mut state = site.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(id) = probing.probe.take() {
+                    if state.breaker.probe.map(|(p, _)| p) == Some(id) {
+                        state.breaker.probe = None;
+                    }
+                }
+                if publish.is_some() {
+                    state.asking.remove(&shared_key);
+                }
+            }
+            if let Some(sender) = publish {
+                sender.send_replace(Some(UNUSABLE));
+            }
+            self.report("too many calls to Stilebase at once: the request was decided as if it couldn't be reached");
+            return self.obey(UNUSABLE, &site, &settings, body, paying);
+        };
+        let left = budget.saturating_sub(asked_at.elapsed());
+        let self_client = self.client.client.clone();
+        let running = tokio::spawn(async move {
+            let _turn = turn;
+            match call_request {
+                Some(request) => {
+                    tokio::time::timeout(BACKGROUND.max(budget), call_in_turn(self_client, request))
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|(status, _, value)| (status, value))
+                }
+                None => None,
+            }
+        });
+        let answer = match tokio::time::timeout(left, running).await {
+            Ok(Ok(Some((status, value)))) => {
                 self.heard(&signing_key, Some(status));
                 read_answer(status, &value)
             }

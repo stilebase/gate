@@ -2805,36 +2805,78 @@ async fn a_101_to_a_paid_request_that_didnt_ask_is_the_payments_503() {
     );
 }
 
-#[tokio::test]
-async fn past_the_connection_cap_a_connection_waits_until_one_closes() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn past_the_connection_cap_a_connection_waits_while_every_one_is_busy() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let site = site().await;
+    let site = Fake::start(|call| {
+        if call.path == "/slow" {
+            std::thread::sleep(Duration::from_millis(800));
+        }
+        (200, vec![], b"the page".to_vec())
+    })
+    .await;
     let gate = gate_with(
         "",
         &closed_port().await,
         &site.url(),
-        &[("STILEBASE_MAX_CONNECTIONS", "1")],
+        &[
+            ("STILEBASE_MAX_CONNECTIONS", "1"),
+            ("STILEBASE_UPSTREAM_TIMEOUT_MS", "5000"),
+        ],
         std::future::pending(),
     )
     .await;
-    // the one room taken by a connection that sends nothing yet
-    let first = tokio::net::TcpStream::connect(gate).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // the one place busy with a slow page
+    let mut first = tokio::net::TcpStream::connect(gate).await.unwrap();
+    first
+        .write_all(b"GET /slow HTTP/1.1\r\nhost: shop.example.com\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let started = std::time::Instant::now();
     let mut second = tokio::net::TcpStream::connect(gate).await.unwrap();
     second
         .write_all(b"GET / HTTP/1.1\r\nhost: shop.example.com\r\nconnection: close\r\n\r\n")
         .await
         .unwrap();
     let mut answer = Vec::new();
-    let waited =
-        tokio::time::timeout(Duration::from_millis(500), second.read_to_end(&mut answer)).await;
-    assert!(waited.is_err(), "served past the cap");
-    drop(first);
     tokio::time::timeout(Duration::from_secs(5), second.read_to_end(&mut answer))
         .await
-        .expect("served once the room is free")
+        .expect("served once the place is free")
         .unwrap();
     assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"));
+    // it waited for the slow page, never closed it
+    assert!(
+        started.elapsed() >= Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    let mut slow = Vec::new();
+    first.read_to_end(&mut slow).await.unwrap();
+    assert!(String::from_utf8_lossy(&slow).starts_with("HTTP/1.1 200"));
+}
+
+#[tokio::test]
+async fn connections_that_send_nothing_never_keep_a_request_out() {
+    let site = site().await;
+    let gate = gate_with(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[("STILEBASE_MAX_CONNECTIONS", "20")],
+        std::future::pending(),
+    )
+    .await;
+    // more idle connections than places, each sending nothing
+    let mut idle = Vec::new();
+    for _ in 0..40 {
+        idle.push(tokio::net::TcpStream::connect(gate).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let got = tokio::time::timeout(Duration::from_secs(5), get(gate, "/", &[]))
+        .await
+        .expect("served though idle connections hold the places");
+    assert_eq!(got.status, 200);
 }
 
 #[tokio::test]
@@ -2874,4 +2916,119 @@ fn the_connection_cap_must_be_a_number_in_range() {
     ]);
     let config = Config::from(|name| env.get(name).cloned()).unwrap();
     assert_eq!(config.max_connections, Some(2000));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_every_place_busy_the_health_check_still_passes_and_says_full() {
+    use tokio::io::AsyncWriteExt;
+    let site = Fake::start(|call| {
+        if call.path == "/slow" {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        (200, vec![], b"the page".to_vec())
+    })
+    .await;
+    let (gate, health) = gate_and_health(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[
+            ("STILEBASE_MAX_CONNECTIONS", "1"),
+            ("STILEBASE_UPSTREAM_TIMEOUT_MS", "5000"),
+        ],
+        std::future::pending(),
+    )
+    .await;
+    let mut busy = tokio::net::TcpStream::connect(gate).await.unwrap();
+    busy.write_all(b"GET /slow HTTP/1.1\r\nhost: shop.example.com\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let got = get(health, "/healthz", &[]).await;
+    assert_eq!(got.status, 200, "{:?}", got.body);
+    let body: Value = serde_json::from_slice(&got.body).unwrap();
+    assert_eq!(body["connections"], "full");
+    drop(busy);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_with_no_turn_to_ask_passes_unasked_and_never_counts_against_stilebase() {
+    let site = site().await;
+    let api = Fake::start(|call| {
+        if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else {
+            std::thread::sleep(Duration::from_millis(800));
+            json_answer(json!({"action": "respond", "status": 402, "body": "pay"}))
+        }
+    })
+    .await;
+    let gate = gate_with(
+        KEY,
+        &api.url(),
+        &site.url(),
+        &[("STILEBASE_MAX_CALLS", "1")],
+        std::future::pending(),
+    )
+    .await;
+    get(gate, "/warm-up", &[]).await; // the settings in, and one decide answered
+    let asking = tokio::spawn(async move { get(gate, "/first", &[]).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // the one turn taken: this request waits half its budget, then passes without asking
+    let started = std::time::Instant::now();
+    let unasked = get(gate, "/second", &[]).await;
+    assert_eq!((unasked.status, &unasked.body[..]), (200, &b"the page"[..]));
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(asking.await.unwrap().status, 402);
+    assert!(
+        api.calls("/second").is_empty()
+            && api
+                .calls("decide")
+                .iter()
+                .all(|c| !String::from_utf8_lossy(&c.body).contains("/second"))
+    );
+    // Stilebase was never counted failing: the next request is still asked
+    assert_eq!(get(gate, "/third", &[]).await.status, 402);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_websocket_keeps_its_own_place_and_past_half_the_places_a_switch_never_reaches_the_site()
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (site, head) = echo_site().await;
+    let gate = gate_with(
+        "",
+        &closed_port().await,
+        &site,
+        &[("STILEBASE_MAX_CONNECTIONS", "2")],
+        std::future::pending(),
+    )
+    .await;
+    // one WebSocket: half the places, joined in its own connection's place
+    let (answer, mut joined) = ask_to_switch(gate, "").await;
+    assert!(answer.starts_with("http/1.1 101"), "{answer}");
+    joined.write_all(b"hello").await.unwrap();
+    let mut back = [0u8; 5];
+    joined.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"hello");
+    // a second one is refused before the site sees it
+    *head.lock().unwrap() = String::new();
+    let (refused, _) = ask_to_switch_at(gate, "/second", "").await;
+    assert!(refused.starts_with("http/1.1 503"), "{refused}");
+    assert!(refused.contains("retry-after: 5"), "{refused}");
+    assert!(head.lock().unwrap().is_empty());
+    // a plain request still has the other place (this site answers every request with a switch, which the gate
+    // refuses for one that didn't ask: answered, though)
+    tokio::time::timeout(Duration::from_secs(5), get(gate, "/", &[]))
+        .await
+        .expect("a plain request served beside the WebSocket");
+    // the WebSocket closed: its share is free again
+    drop(joined);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (again, _) = ask_to_switch_at(gate, "/third", "").await;
+    assert!(again.starts_with("http/1.1 101"), "{again}");
 }
