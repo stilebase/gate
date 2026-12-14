@@ -12,7 +12,14 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
 
 - **Capture** (SPEC section 9, AgentView): ignored until then, as SPEC allows.
 - **Health, later:** an opt-in restarter for Docker and Compose (a frozen process stops its own watchdog), and a test
-  that runs the binary out of file descriptors.
+  that runs the binary out of file descriptors. What a restarter must get right, from reviewing a written description
+  of one: check from outside the container with its own timeout (a frozen gate accepts and never answers; Docker
+  neither runs `HEALTHCHECK` nor allows `exec` while paused); count a paused container (`.State.Running` is true,
+  `Status` is `paused`) but never one stopped on purpose; restart only a gate whose check passed since it started, or
+  a refused health port (not opened, unreachable) restarts a healthy gate forever, and look its address up on each
+  check; wait about a minute (an overloaded gate fails `/healthz/live` too) and give the restart the full stop time
+  plus room for a loop running late; behind nginx, check `/healthz` (through the proxy port), since a gate that
+  stopped accepting connections still answers `/healthz/live`. Waits: built and tested as code, not described.
 - **A live check that knows about progress:** `/healthz/live` fails once the loop is 5 s behind, even while answers
   still finish (the watchdog spares such a gate). A restarter or a Kubernetes liveness probe on it restarts a gate
   overloaded for longer than its threshold, every replica at once in a long flood. Fail it only when the loop is
@@ -23,6 +30,13 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   and the liveness probe's own grace; readiness failing the pod out with its app (nothing goes around the gate); the
   visitor's address through an Ingress (`STILEBASE_TRUSTED_PROXIES`, `externalTrafficPolicy: Local`); `[::]` on IPv6
   clusters. Waits: tested in a cluster before it's published, after the progress-aware live check.
+- **nginx's connection limit:** the nginx image's default `worker_connections 1024` (two per proxied request) gives
+  nginx's own `500`, which isn't sent around the gate, past about 1,000 slow requests at once; Caddy held 1,200
+  (found in a load test). `examples/nginx` should tell owners to raise it. Waits: a change to the example, tested by
+  `ci/setups`.
+- **A held paid answer's memory:** it grows in a `BytesMut` whose capacity doubles, while the hold budget counts the
+  bytes read, so real memory under many large paid answers could approach twice the budget (from reading the code;
+  paid holds weren't load tested). Count capacity, or reserve `max_bytes` up front. Waits: measured first.
 - **The watchdog on by default:** it now ends the process only when no answer finished for 10 s. Whether that's safe as the default is decided after a load test of the proxy.
 - **A crash handling Stilebase's answer is 503, not a pass** (decided in slice 4a's review): the gate's own code
   while deciding, Stilebase's answer included, answers `503` when it crashes, so a request crafted to crash it never

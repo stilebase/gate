@@ -120,25 +120,6 @@ against the real image (`ci/setups/run.sh`: the gate up, stopped, hung, and unab
 With either, run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter. Either way, the proxy's own timeouts must be longer than the gate's paid budget (`STILEBASE_PAID_BUDGET_MS`), and
 nothing in front of the gate may cache the pages it protects.
 
-**A restarter.** `STILEBASE_WATCHDOG_EXIT=1` with a restart policy (Docker's `--restart unless-stopped`, Compose's
-`restart: unless-stopped`) restarts a gate whose loop stalled. It can't restart a gate that is stopped whole (a
-frozen process, a container paused by something other than you): that one never exits, and Docker doesn't restart a
-container for being unhealthy. Behind nginx, which keeps sending it requests, the site then waits on it. A restarter
-that covers it:
-
-- checks `/healthz/live` from outside the container, over the network, with a short timeout of its own (2-3 s): a
-  frozen gate still accepts the connection and never answers, and Docker neither runs the image's `HEALTHCHECK` nor
-  allows `docker exec` while a container is paused, so its health status can't be relied on;
-- restarts only after about a minute of failures in a row: `/healthz/live` also fails while the gate is so overloaded
-  that its loop is more than 5 s behind, though it still finishes answers;
-- acts only on a gate Docker reports as running, never on one stopped on purpose (`docker stop`), and gives the
-  restart the full stop time above (`docker restart -t <stop time>`), so a gate that was only slow still finishes the
-  paid answers it holds;
-- gives a gate that has just started a few minutes before counting its failures.
-
-Caddy takes such a gate out by its own checks, but a restarter brings it back. An overload lasting more than that
-minute is restarted too (TODO.md).
-
 ## When something fails
 
 Your proxy in front of the gate (CloudFront, nginx, Caddy) may send a request around it, straight to your site, on
