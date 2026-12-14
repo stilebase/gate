@@ -3032,3 +3032,19 @@ async fn a_websocket_keeps_its_own_place_and_past_half_the_places_a_switch_never
     let (again, _) = ask_to_switch_at(gate, "/third", "").await;
     assert!(again.starts_with("http/1.1 101"), "{again}");
 }
+
+#[tokio::test]
+async fn a_sites_answer_with_large_headers_still_goes_through() {
+    let site = Fake::start(|_| {
+        (
+            200,
+            vec![("x-large", "a".repeat(70 * 1024))],
+            b"the page".to_vec(),
+        )
+    })
+    .await;
+    let gate = gate("", &closed_port().await, &site.url()).await;
+    let got = get(gate, "/", &[]).await;
+    assert_eq!((got.status, &got.body[..]), (200, &b"the page"[..]));
+    assert_eq!(header(&got, "x-large").map(str::len), Some(70 * 1024));
+}

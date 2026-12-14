@@ -35,6 +35,9 @@ const BUSY_LIVE: Duration = Duration::from_secs(60);
 pub const WATCHDOG: Duration = Duration::from_secs(10);
 /// The header a self-check request carries, with the process's own token: answered by the proxy itself.
 pub const SELF_CHECK_HEADER: &str = "stilebase-gate-self-check";
+
+/// How long every place may stay taken, with connections waiting, before `/healthz` fails.
+pub const FULL_FOR: Duration = Duration::from_secs(10);
 /// The upstream is connected to at most this often by the health thread.
 const UPSTREAM_EVERY: Duration = Duration::from_secs(5);
 /// Health connections open at once, at most, in all and from one address; and how long each may take to ask.
@@ -405,6 +408,17 @@ impl Checks {
         check.failures < UPSTREAM_FAILURES
     }
 
+    /// Every place taken for longer than [`FULL_FOR`]: busy connections hold them (slow readers, long requests), and
+    /// new ones wait unserved. The proxy in front then routes around the gate, as it would around a gate out of
+    /// files: the site stays up.
+    fn overloaded(&self) -> bool {
+        self.health
+            .places
+            .get()
+            .and_then(|p| p.full_for())
+            .is_some_and(|d| d > FULL_FOR)
+    }
+
     /// The status and body for `path`; None: not a check.
     pub async fn answer(&self, path: &str) -> Option<(StatusCode, serde_json::Value)> {
         let fresh = self.health.fresh(BUSY_READY);
@@ -412,10 +426,16 @@ impl Checks {
         let ok = match path {
             "/healthz/live" => self.health.fresh(BUSY_LIVE),
             "/healthz/ready" => fresh && !draining,
-            "/healthz" => fresh && !draining && self_check(self.proxy, &self.health.token).await,
+            "/healthz" => {
+                fresh
+                    && !draining
+                    && !self.overloaded()
+                    && self_check(self.proxy, &self.health.token).await
+            }
             "/healthz/upstream" => {
                 fresh
                     && !draining
+                    && !self.overloaded()
                     && self_check(self.proxy, &self.health.token).await
                     && self.upstream_ok().await
             }
@@ -439,7 +459,7 @@ impl Checks {
             },
             "connected": status.connected,
             // every place taken: busy, never failing (more connections wait to be accepted)
-            "connections": if self.health.places.get().is_some_and(|p| p.full()) { "full" } else { "ok" },
+            "connections": if self.overloaded() { "overloaded" } else if self.health.places.get().is_some_and(|p| p.full()) { "full" } else { "ok" },
             "version": crate::VERSION,
         });
         let code = if ok {

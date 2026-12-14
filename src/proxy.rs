@@ -29,7 +29,7 @@ use crate::gate::{Check, Gate};
 use crate::health::{self, Health, SELF_CHECK_HEADER};
 use crate::keys;
 use crate::limits;
-use crate::places::{Answering, Connection, Place, Places, WebSocketShare};
+use crate::places::{Answering, Connection, Noted, Place, Places, WebSocketShare};
 use crate::protocol::{
     body_allowed, gate_failed, not_payable, unknown_payment, unreachable, GateRequest, Headers,
     Respond, UNKNOWN_RETRY,
@@ -344,8 +344,6 @@ fn upstream_client(config: &Config) -> Upstream {
         // site is closing
         .pool_idle_timeout(Duration::from_secs(4))
         .pool_timer(TokioTimer::new())
-        // what a connection is sized for (`limits.rs`): a fast site's answer is read in pieces no larger
-        .http1_max_buf_size(limits::MAX_HEADERS)
         .build(https)
 }
 
@@ -504,8 +502,10 @@ async fn serve(
     let accept = |stream: tokio::net::TcpStream, peer: SocketAddr, place: Place| {
         let _ = stream.set_nodelay(true);
         keep_alive(&stream);
+        place.accepted();
         let serving = proxy.clone();
         let connection_state = place.connection.clone();
+        let stream = Noted::new(stream, connection_state.clone());
         let own = Owned {
             place: Arc::new(Mutex::new(Some(place))),
             connection: connection_state.clone(),
@@ -536,7 +536,7 @@ async fn serve(
             tokio::select! {
                 _ = connection.as_mut() => return,
                 _ = stop.wait_for(|s| *s) => connection.as_mut().graceful_shutdown(),
-                // idle while places ran short: closed at once (a request that just came in finishes first)
+                // it never sent a request, and places ran short
                 () = connection_state.told_to_close() => connection.as_mut().graceful_shutdown(),
             }
             let _ = connection.await;

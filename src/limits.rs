@@ -63,6 +63,24 @@ pub fn connections_for(memory: Memory, hold_budget: u64, max_calls: u64) -> u64 
     })
 }
 
+/// The listener's queue for `connections` served at once: connections past the cap wait there, so it's at least the
+/// cap (the system clamps it to `net.core.somaxconn`, 4,096 on current Linux).
+pub fn backlog(connections: u64) -> u32 {
+    u32::try_from(connections.clamp(1024, 65_535)).unwrap_or(65_535)
+}
+
+/// The proxy's listener on `address`, with a queue of `backlog` (`tokio::net::TcpListener::bind` keeps only 128).
+pub fn listen(address: std::net::SocketAddr, backlog: u32) -> io::Result<tokio::net::TcpListener> {
+    let socket = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(backlog)
+}
+
 /// The open files `connections` need, with `max_calls` calls to Stilebase.
 pub fn files_for(connections: u64, max_calls: u64) -> u64 {
     connections * FILES_PER_CONNECTION + reserve_files(max_calls)
@@ -226,6 +244,22 @@ mod tests {
             connections_for(Memory::default(), GIB, CALLS),
             UNKNOWN_MEMORY_CONNECTIONS
         );
+    }
+
+    #[test]
+    fn the_queue_holds_at_least_the_cap() {
+        assert_eq!(backlog(64), 1024);
+        assert_eq!(backlog(2688), 2688);
+        assert_eq!(backlog(1 << 20), 65_535);
+    }
+
+    #[tokio::test]
+    async fn the_listener_takes_connections() {
+        let listener = listen("127.0.0.1:0".parse().unwrap(), backlog(2688)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (_client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+        assert!(accepted.is_ok());
     }
 
     #[test]

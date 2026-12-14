@@ -55,7 +55,8 @@ fn main() {
         .build()
         .expect("a runtime");
     runtime.block_on(async move {
-        let listener = match tokio::net::TcpListener::bind(config.listen).await {
+        let backlog = limits::backlog(prepared.connections);
+        let listener = match limits::listen(config.listen, backlog) {
             Ok(listener) => listener,
             Err(error) => {
                 eprintln!("stilebase-gate: can't listen on {}: {error}", config.listen);

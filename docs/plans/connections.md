@@ -3,10 +3,17 @@
 **Status:** built on `feature/raise-nofile` (approved December 14, 2026). Release 0.1.2.
 
 **As built, where it differs:**
-- A connection is reclaimed once idle for a second (`places::GRACE`), so one just accepted has time to send its
-  request. Reclaiming replaces the shorter first-request timeout under pressure: a connection still sending its
-  headers counts as idle.
-- An open WebSocket is busy (never reclaimed); the half share bounds them.
+- Only connections that never sent a request are closed under pressure: silent a second after being accepted
+  (`places::GRACE`), or still sending their first headers after 10 s (`places::SLOW_HEADERS`). A keep-alive
+  connection that has sent a request is never closed this way (a proxy could be sending its next request as it's
+  closed: the answer would be lost). This replaces the shorter first-request timeout under pressure.
+- An open WebSocket is busy (never closed this way); the half share bounds them.
+- Busy connections can still hold every place (slow readers, long requests): full for more than 10 s while
+  connections wait, `/healthz` fails (`"overloaded"`), so a front proxy that checks it routes around, as before the
+  cap.
+- The listener's queue is sized to the cap (`limits::backlog`), within `net.core.somaxconn`.
+- An eighth of the call turns are kept for settings, enrolling and settling.
+- The site client keeps hyper's own buffer limit: a 64 KiB one broke answers with large headers.
 - A low open-files limit (the usual 1,024 hard) still gets 64 connections, below the reserve's worst case, with the
   warning at start.
 - `STILEBASE_MAX_CALLS` sets the call cap (256).
