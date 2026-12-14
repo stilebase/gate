@@ -634,8 +634,15 @@ impl Proxy {
         request: Request<Incoming>,
         peer: SocketAddr,
     ) -> Response<Body> {
+        // the health checks' own request isn't progress: it would keep an idle, wedged gate looking busy
+        let own = request
+            .headers()
+            .get(SELF_CHECK_HEADER)
+            .is_some_and(|token| self.health.is_self_check(token.as_bytes()));
         let mut response = self.clone().handle_one(request, peer).await;
-        self.health.moved();
+        if !own {
+            self.health.moved();
+        }
         // a switch keeps its `Connection: upgrade` (a client fails one without it); the connection ends with the switch
         if self.health.closing.load(Ordering::Relaxed)
             && response.status() != StatusCode::SWITCHING_PROTOCOLS
