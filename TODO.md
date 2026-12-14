@@ -10,6 +10,23 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
 
 ## Still to build (each in its own pull request)
 
+- **A shared cache, such as Redis, for several gates in front of one site** (added December 14, 2026). Today each
+  gate keeps its state in its own memory (`src/gate.rs`): the remembered passes (`cache_max_entries`), the settings,
+  the breaker and the decisions in flight. One gate's threads share it, but several replicas (Kubernetes, several
+  containers behind a load balancer, autoscaling) each keep their own copy, and a new replica starts empty. So a
+  visitor's remembered pass on one replica isn't seen by the next: more requests ask Stilebase (`decide`), people
+  wait longer, and Stilebase gets more calls as a site scales out. Wanted: an optional shared store, for example
+  `STILEBASE_CACHE_URL=redis://…` (a Rust client such as `redis` or `fred`), memory when unset, the same store the
+  SDKs get (SPEC.md and the conformance cases). What the design has to settle:
+  - What goes in the store: the remembered passes first; maybe the settings; the breaker and the decisions in flight
+    probably stay per replica.
+  - A store that fails or is slow never blocks a request and never lets an agent in free: a short budget, then the
+    gate goes on as without it (memory, or asking Stilebase); `/healthz` reports the store without failing on it.
+  - Keys carry the site, so a gate that moves to another site never reads the old site's passes; the remember key is
+    already a SHA-256 hash, so no visitor's address or user agent is stored in clear; TLS and a password for the
+    store, kept like the key (`_FILE`, a secret ARN).
+  *Waits:* not scheduled; one gate per site covers the first installs.
+
 - **Capture** (SPEC section 9, AgentView): ignored until then, as SPEC allows.
 - **Health, later:** an opt-in restarter for Docker and Compose (a frozen process stops its own watchdog), and a test
   that runs the binary out of file descriptors.
