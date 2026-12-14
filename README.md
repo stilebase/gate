@@ -129,12 +129,13 @@ From 0.1.2 the gate raises its own open-files limit to the hard limit at start, 
 does, and logs it (`open-files limit`). If its log warns that the limit is low, the system's hard limit is: raise it
 (`docker run --ulimit nofile=1048576`, Compose's `ulimits: { nofile: 1048576 }`, `LimitNOFILE=1048576` under systemd,
 or your container runtime's configuration in Kubernetes). Gates before 0.1.2 keep the system's limit, often 1,024:
-past a few hundred requests at once, requests go around them. Request headers are limited to 64 KiB (`431` past it).
+past a few hundred requests at once, requests go around them.
 
-**Requests at once.** The gate never makes a request wait: it serves what your proxy sends it, and your proxy bounds
-how many at once (nginx's `worker_connections`, Caddy's, a load balancer's). Give the gate the memory for that many
-(about 100 KB a request in flight, plus the hold budget) or more gates (below). Its listener queues 4,096 connections
-it hasn't accepted yet (`net.core.somaxconn` permitting). Keep the gate's proxy port reachable only from your proxy.
+**Requests at once.** The gate never makes a request wait: it serves what your proxy sends it, so your proxy must
+bound how many at once. nginx does (`worker_connections` times its workers); Caddy doesn't by default, so the example
+sets `max_conns_per_host 1024` (each gate); a load balancer, its own setting. Give the gate the memory for that many
+(about 100 KB a request in flight, plus the hold budget), or more gates (below): a gate out of memory is killed with
+every request in flight. Keep the gate's proxy port reachable only from your proxy.
 
 ## Running more than one gate
 

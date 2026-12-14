@@ -64,7 +64,8 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   no longer waits behind visitors (a gate with every place busy passes), but a loop slowed by CPU still fails it.
   The proxy plan accepts this (never breaking the site wins; a rate limit in front is the answer). Worth revisiting
   with the load test.
-- **What the health checks say to anyone:** their body (the key's state, Stilebase's) answers whoever reaches the
+- **What the health checks say to anyone:** their body (the key's state, Stilebase's, from 0.1.2 the load) and
+  `/metrics` (the traffic in flight) answer whoever reaches the
   port. Load balancers and orchestrators check from other hosts, and the install check reads the body, so the port
   stays open by default; `STILEBASE_HEALTH_LISTEN` binds it to a private address. Later: the details only to local
   or listed callers.

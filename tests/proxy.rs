@@ -2806,25 +2806,6 @@ async fn a_101_to_a_paid_request_that_didnt_ask_is_the_payments_503() {
 }
 
 #[tokio::test]
-async fn headers_past_their_limit_are_431_and_never_reach_the_site() {
-    let site = site().await;
-    let gate = gate("", &closed_port().await, &site.url()).await;
-    let request = format!(
-        "GET / HTTP/1.1\r\nhost: shop.example.com\r\nx-big: {}\r\nconnection: close\r\n\r\n",
-        "a".repeat(4 * stilebase_gate::limits::MAX_HEADERS)
-    );
-    // the gate answers and closes while the headers are still coming: the rest of the write may be refused
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
-    let _ = stream.write_all(request.as_bytes()).await;
-    let mut answer = vec![0; 64];
-    let read = stream.read(&mut answer).await.unwrap_or(0);
-    let answer = String::from_utf8_lossy(&answer[..read]).into_owned();
-    assert!(answer.starts_with("HTTP/1.1 431"), "{answer}");
-    assert!(site.calls("/").is_empty());
-}
-
-#[tokio::test]
 async fn a_sites_answer_with_large_headers_still_goes_through() {
     let site = Fake::start(|_| {
         (

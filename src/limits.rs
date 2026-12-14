@@ -1,4 +1,4 @@
-//! The gate's own limits at start: the open-files limit raised, the listener's queue, the size of a request's headers.
+//! The gate's open-files limit, raised at start.
 //!
 //! Each request in flight holds up to three files (the proxy's connection, the site's, the call to Stilebase's). Under
 //! the usual limit of 1,024, a few hundred requests at once use them up: calls and connections fail, and requests go
@@ -9,27 +9,8 @@
 
 use std::io;
 
-/// The most a request's headers may take; a larger request is answered 431.
-pub const MAX_HEADERS: usize = 64 * 1024;
-
 /// Below this many open files, the gate warns at start: a few thousand requests at once would use them up.
 pub const LOW_FILES: u64 = 16_384;
-
-/// The proxy listener's queue: connections the gate hasn't accepted yet wait there, never refused while the gate is
-/// busy (the system clamps it to `net.core.somaxconn`, 4,096 on current Linux).
-pub const BACKLOG: u32 = 4096;
-
-/// The proxy's listener on `address`, with a queue of [`BACKLOG`] (`tokio::net::TcpListener::bind` keeps only 128).
-pub fn listen(address: std::net::SocketAddr) -> io::Result<tokio::net::TcpListener> {
-    let socket = if address.is_ipv4() {
-        tokio::net::TcpSocket::new_v4()?
-    } else {
-        tokio::net::TcpSocket::new_v6()?
-    };
-    socket.set_reuseaddr(true)?;
-    socket.bind(address)?;
-    socket.listen(BACKLOG)
-}
 
 /// What the soft limit should become, or None to leave it: the hard limit, never lowered.
 pub fn target(soft: u64, hard: u64) -> Option<u64> {
@@ -115,14 +96,5 @@ mod tests {
         if raised.error.is_none() {
             assert_eq!(soft, hard);
         }
-    }
-
-    #[tokio::test]
-    async fn the_listener_takes_connections() {
-        let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = listener.local_addr().unwrap();
-        let (_client, accepted) =
-            tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
-        assert!(accepted.is_ok());
     }
 }

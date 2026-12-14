@@ -28,7 +28,6 @@ use crate::config::{Config, Fault};
 use crate::gate::{Check, Gate};
 use crate::health::{self, Counted, Gauge, Health, SELF_CHECK_HEADER};
 use crate::keys;
-use crate::limits;
 use crate::protocol::{
     body_allowed, gate_failed, not_payable, unknown_payment, unreachable, GateRequest, Headers,
     Respond, UNKNOWN_RETRY,
@@ -471,8 +470,6 @@ async fn serve(
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(proxy.config.idle_timeout)
-            // headers past it are answered 431, never forwarded
-            .max_buf_size(limits::MAX_HEADERS)
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades();
         let held = (Open(open.clone()), proxy.health.count(Gauge::Connections));

@@ -108,10 +108,19 @@ check "... none around the gate, no errors, health always ok" "$hung" \
 echo "== 1,000 requests at once from one client"
 gate 512m 1048576 # a fresh gate: the hang above left its breaker open
 control "delay_ms=200&hang=0"
-for proxy in caddy nginx; do
-  many=$(load --target $proxy:80 --concurrency 1000 --seconds 10 --tag m$proxy)
-  check "$proxy: every one of them asked about" "$many" 'set(d["totals"]) == {"asked"}'
-done
+many=$(load --target nginx:80 --concurrency 1000 --seconds 10 --tag mnginx)
+check "nginx: every one of them asked about" "$many" 'set(d["totals"]) == {"asked"}'
+# 1,500 at once through Caddy: its max_conns_per_host holds the gate to 1,024 at once, the rest wait in Caddy
+(sleep 6 && curl -s http://127.0.0.1:8081/metrics | grep '^stilebase_gate_requests ' | awk '{print $2}' >out/inflight.txt) &
+many=$(load --target caddy:80 --concurrency 1500 --seconds 10 --tag mcaddy)
+wait
+check "caddy, 1,500 at once: every one of them asked about" "$many" 'set(d["totals"]) == {"asked"}'
+inflight=$(cat out/inflight.txt)
+if [ -n "$inflight" ] && [ "$inflight" -gt 900 ] && [ "$inflight" -le 1024 ]; then
+  pass "... at most 1,024 at once in the gate ($inflight mid-run)"
+else
+  fail "... in the gate mid-run: '$inflight', wanted 901 to 1,024"
+fi
 gate_survived stilebase-gate
 
 echo "== live-update streams and slow uploads beside the traffic"
