@@ -2805,91 +2805,39 @@ async fn a_101_to_a_paid_request_that_didnt_ask_is_the_payments_503() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_idle_kept_alive_connection_never_keeps_a_request_out() {
+#[tokio::test]
+async fn headers_past_their_limit_are_431_and_never_reach_the_site() {
+    let site = site().await;
+    let gate = gate("", &closed_port().await, &site.url()).await;
+    let request = format!(
+        "GET / HTTP/1.1\r\nhost: shop.example.com\r\nx-big: {}\r\nconnection: close\r\n\r\n",
+        "a".repeat(4 * stilebase_gate::limits::MAX_HEADERS)
+    );
+    // the gate answers and closes while the headers are still coming: the rest of the write may be refused
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let site = Fake::start(|_| (200, vec![], b"the page".to_vec())).await;
-    let gate = gate_with(
-        "",
-        &closed_port().await,
-        &site.url(),
-        &[("STILEBASE_MAX_REQUESTS", "1")], // one request at once, four connections
-        std::future::pending(),
-    )
-    .await;
-    // a proxy's pooled connection: one request answered, then left open and idle
-    let mut pooled = tokio::net::TcpStream::connect(gate).await.unwrap();
-    pooled
-        .write_all(b"GET /a HTTP/1.1\r\nhost: shop.example.com\r\n\r\n")
-        .await
-        .unwrap();
-    let mut buffer = [0u8; 4096];
-    let n = pooled.read(&mut buffer).await.unwrap();
-    assert!(String::from_utf8_lossy(&buffer[..n]).starts_with("HTTP/1.1 200"));
-    // the proxy's next request, on a new connection, is served at once (the idle one holds no turn)
-    let mut fresh = tokio::net::TcpStream::connect(gate).await.unwrap();
-    fresh
-        .write_all(b"GET /b HTTP/1.1\r\nhost: shop.example.com\r\nconnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let mut answer = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), fresh.read_to_end(&mut answer))
-        .await
-        .expect("served at once, beside the idle connection")
-        .unwrap();
-    assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"));
-    drop(pooled);
+    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
+    let _ = stream.write_all(request.as_bytes()).await;
+    let mut answer = vec![0; 64];
+    let read = stream.read(&mut answer).await.unwrap_or(0);
+    let answer = String::from_utf8_lossy(&answer[..read]).into_owned();
+    assert!(answer.starts_with("HTTP/1.1 431"), "{answer}");
+    assert!(site.calls("/").is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn past_the_request_cap_a_request_waits_while_every_one_is_busy() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let site = Fake::start(|call| {
-        if call.path == "/slow" {
-            std::thread::sleep(Duration::from_millis(800));
-        }
-        (200, vec![], b"the page".to_vec())
+#[tokio::test]
+async fn a_sites_answer_with_large_headers_still_goes_through() {
+    let site = Fake::start(|_| {
+        (
+            200,
+            vec![("x-large", "a".repeat(70 * 1024))],
+            b"the page".to_vec(),
+        )
     })
     .await;
-    let gate = gate_with(
-        "",
-        &closed_port().await,
-        &site.url(),
-        &[
-            ("STILEBASE_MAX_REQUESTS", "1"),
-            ("STILEBASE_UPSTREAM_TIMEOUT_MS", "5000"),
-        ],
-        std::future::pending(),
-    )
-    .await;
-    // the one turn busy with a slow page
-    let mut first = tokio::net::TcpStream::connect(gate).await.unwrap();
-    first
-        .write_all(b"GET /slow HTTP/1.1\r\nhost: shop.example.com\r\nconnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let started = std::time::Instant::now();
-    let mut second = tokio::net::TcpStream::connect(gate).await.unwrap();
-    second
-        .write_all(b"GET / HTTP/1.1\r\nhost: shop.example.com\r\nconnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let mut answer = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), second.read_to_end(&mut answer))
-        .await
-        .expect("served once the turn is free")
-        .unwrap();
-    assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"));
-    // it waited for the slow page, never closed it
-    assert!(
-        started.elapsed() >= Duration::from_millis(500),
-        "{:?}",
-        started.elapsed()
-    );
-    let mut slow = Vec::new();
-    first.read_to_end(&mut slow).await.unwrap();
-    assert!(String::from_utf8_lossy(&slow).starts_with("HTTP/1.1 200"));
+    let gate = gate("", &closed_port().await, &site.url()).await;
+    let got = get(gate, "/", &[]).await;
+    assert_eq!((got.status, &got.body[..]), (200, &b"the page"[..]));
+    assert_eq!(header(&got, "x-large").map(str::len), Some(70 * 1024));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -2920,47 +2868,9 @@ async fn many_requests_at_once_are_all_asked_about_none_passes_unasked() {
     // the breaker still closed: Stilebase answered every one
     assert_eq!(get(gate, "/after", &[]).await.status, 402);
 }
-#[tokio::test]
-async fn headers_past_their_limit_are_431_and_never_reach_the_site() {
-    let site = site().await;
-    let gate = gate("", &closed_port().await, &site.url()).await;
-    let request = format!(
-        "GET / HTTP/1.1\r\nhost: shop.example.com\r\nx-big: {}\r\nconnection: close\r\n\r\n",
-        "a".repeat(4 * stilebase_gate::limits::MAX_HEADERS)
-    );
-    // the gate answers and closes while the headers are still coming: the rest of the write may be refused
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
-    let _ = stream.write_all(request.as_bytes()).await;
-    let mut answer = vec![0; 64];
-    let read = stream.read(&mut answer).await.unwrap_or(0);
-    let answer = String::from_utf8_lossy(&answer[..read]).into_owned();
-    assert!(answer.starts_with("HTTP/1.1 431"), "{answer}");
-    assert!(site.calls("/").is_empty());
-}
-
-#[test]
-fn the_connection_cap_must_be_a_number_in_range() {
-    for bad in ["0", "-1", "lots", "1048577"] {
-        let env: HashMap<&str, String> = HashMap::from([
-            ("STILEBASE_UPSTREAM", "http://127.0.0.1:3000".to_string()),
-            ("STILEBASE_MAX_REQUESTS", bad.to_string()),
-        ]);
-        assert!(
-            Config::from(|name| env.get(name).cloned()).is_err(),
-            "{bad}"
-        );
-    }
-    let env: HashMap<&str, String> = HashMap::from([
-        ("STILEBASE_UPSTREAM", "http://127.0.0.1:3000".to_string()),
-        ("STILEBASE_MAX_REQUESTS", "2000".to_string()),
-    ]);
-    let config = Config::from(|name| env.get(name).cloned()).unwrap();
-    assert_eq!(config.max_requests, Some(2000));
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn with_every_place_busy_the_health_check_still_passes_and_counts_them() {
+async fn the_health_port_counts_the_requests_in_flight_for_an_autoscaler() {
     use tokio::io::AsyncWriteExt;
     let site = Fake::start(|call| {
         if call.path == "/slow" {
@@ -2973,10 +2883,7 @@ async fn with_every_place_busy_the_health_check_still_passes_and_counts_them() {
         "",
         &closed_port().await,
         &site.url(),
-        &[
-            ("STILEBASE_MAX_REQUESTS", "1"),
-            ("STILEBASE_UPSTREAM_TIMEOUT_MS", "5000"),
-        ],
+        &[("STILEBASE_UPSTREAM_TIMEOUT_MS", "5000")],
         std::future::pending(),
     )
     .await;
@@ -2988,70 +2895,12 @@ async fn with_every_place_busy_the_health_check_still_passes_and_counts_them() {
     let got = get(health, "/healthz", &[]).await;
     assert_eq!(got.status, 200, "{:?}", got.body);
     let body: Value = serde_json::from_slice(&got.body).unwrap();
-    assert_eq!(body["requests"], json!({"open": 1, "max": 1, "full": true}));
-    // the number an autoscaler reads
+    assert_eq!(body["load"]["requests"], 1, "{body}");
+    assert!(body["load"]["connections"].as_u64().unwrap() >= 1, "{body}");
     let metrics = get(health, "/metrics", &[]).await;
     assert_eq!(metrics.status, 200);
     let text = String::from_utf8(metrics.body.to_vec()).unwrap();
     assert!(text.contains("\nstilebase_gate_requests 1\n"), "{text}");
-    assert!(text.contains("\nstilebase_gate_requests_max 1\n"), "{text}");
-    assert!(
-        text.contains("\nstilebase_gate_connections_max 4\n"),
-        "{text}"
-    );
     assert!(text.contains("\nstilebase_gate_websockets 0\n"), "{text}");
     drop(busy);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_websocket_keeps_its_turn_and_past_half_the_turns_a_switch_never_reaches_the_site() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (site, head) = echo_site().await;
-    let gate = gate_with(
-        "",
-        &closed_port().await,
-        &site,
-        &[("STILEBASE_MAX_REQUESTS", "2")],
-        std::future::pending(),
-    )
-    .await;
-    // one WebSocket: half the places, joined in its own connection's place
-    let (answer, mut joined) = ask_to_switch(gate, "").await;
-    assert!(answer.starts_with("http/1.1 101"), "{answer}");
-    joined.write_all(b"hello").await.unwrap();
-    let mut back = [0u8; 5];
-    joined.read_exact(&mut back).await.unwrap();
-    assert_eq!(&back, b"hello");
-    // a second one is refused before the site sees it
-    *head.lock().unwrap() = String::new();
-    let (refused, _) = ask_to_switch_at(gate, "/second", "").await;
-    assert!(refused.starts_with("http/1.1 503"), "{refused}");
-    assert!(refused.contains("retry-after: 5"), "{refused}");
-    assert!(head.lock().unwrap().is_empty());
-    // a plain request still has the other place (this site answers every request with a switch, which the gate
-    // refuses for one that didn't ask: answered, though)
-    tokio::time::timeout(Duration::from_secs(5), get(gate, "/", &[]))
-        .await
-        .expect("a plain request served beside the WebSocket");
-    // the WebSocket closed: its share is free again
-    drop(joined);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let (again, _) = ask_to_switch_at(gate, "/third", "").await;
-    assert!(again.starts_with("http/1.1 101"), "{again}");
-}
-
-#[tokio::test]
-async fn a_sites_answer_with_large_headers_still_goes_through() {
-    let site = Fake::start(|_| {
-        (
-            200,
-            vec![("x-large", "a".repeat(70 * 1024))],
-            b"the page".to_vec(),
-        )
-    })
-    .await;
-    let gate = gate("", &closed_port().await, &site.url()).await;
-    let got = get(gate, "/", &[]).await;
-    assert_eq!((got.status, &got.body[..]), (200, &b"the page"[..]));
-    assert_eq!(header(&got, "x-large").map(str::len), Some(70 * 1024));
 }

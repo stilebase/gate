@@ -50,9 +50,6 @@ pub struct Config {
     pub paid_budget: Duration,
     /// The most bytes of paid answers held at once.
     pub hold_budget_bytes: u64,
-    /// `STILEBASE_MAX_REQUESTS`: the most requests served at once (more wait their turn); None: sized at
-    /// start from the memory and the open-files limit (`limits.rs`).
-    pub max_requests: Option<usize>,
     /// `STILEBASE_ORIGIN_SECRETS`: a connection carrying one in `X-Stilebase-Origin` is a trusted peer.
     pub origin_secrets: OriginSecrets,
     /// Where the health checks are served.
@@ -253,51 +250,17 @@ fn memory_limit(root: &Path, self_cgroup: &Path) -> Option<u64> {
     limits.into_iter().min()
 }
 
-/// The process's memory as the system says it: its cgroup limit (its own or any above it) and the host's
-/// (`meminfo`), each None where it can't be read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Memory {
-    pub limit: Option<u64>,
-    pub host: Option<u64>,
-}
-
-impl Memory {
-    /// What the process may use: its limit, never more than the host has; the host's where there's no limit.
-    pub fn usable(self) -> Option<u64> {
-        match (self.limit, self.host) {
-            (Some(limit), Some(host)) => Some(limit.min(host)),
-            (limit, host) => limit.or(host),
-        }
-    }
-}
-
-/// The process's memory ([`Memory`]) from the cgroup mount (`root`), `/proc/self/cgroup` and `/proc/meminfo`.
-pub fn memory(root: &Path, self_cgroup: &Path, meminfo: &Path) -> Memory {
+/// A quarter of the memory: the process's cgroup limit (its own or any above it) when there is one, else the host's
+/// (`meminfo`); 64 MiB where neither can be read.
+pub fn default_hold_budget(root: &Path, self_cgroup: &Path, meminfo: &Path) -> u64 {
     let host = || {
         let text = std::fs::read_to_string(meminfo).ok()?;
         let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
         let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
         Some(kib * 1024)
     };
-    Memory {
-        limit: memory_limit(root, self_cgroup),
-        host: host(),
-    }
-}
-
-/// The memory of the process running here ([`memory`] on the system's own paths).
-pub fn own_memory() -> Memory {
-    memory(
-        Path::new("/sys/fs/cgroup"),
-        Path::new("/proc/self/cgroup"),
-        Path::new("/proc/meminfo"),
-    )
-}
-
-/// A quarter of the memory ([`Memory::usable`]); 64 MiB where it can't be read.
-pub fn default_hold_budget(root: &Path, self_cgroup: &Path, meminfo: &Path) -> u64 {
-    memory(root, self_cgroup, meminfo)
-        .usable()
+    memory_limit(root, self_cgroup)
+        .or_else(host)
         .map_or(64 * 1024 * 1024, |bytes| (bytes / 4).max(1024 * 1024))
 }
 
@@ -513,16 +476,6 @@ impl Config {
                     .filter(|b| *b > 0)
                     .ok_or("STILEBASE_HOLD_BUDGET_BYTES must be a positive number of bytes")?,
             };
-        let max_requests = match get("STILEBASE_MAX_REQUESTS").filter(|v| !v.trim().is_empty()) {
-            None => None,
-            Some(v) => Some(
-                v.trim()
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| (1..=1 << 20).contains(n))
-                    .ok_or("STILEBASE_MAX_REQUESTS must be a number from 1 to 1048576")?,
-            ),
-        };
         let listen: SocketAddr = get("STILEBASE_LISTEN")
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "0.0.0.0:8080".into())
@@ -590,7 +543,6 @@ impl Config {
             ip_header,
             paid_budget: millis(&get, "STILEBASE_PAID_BUDGET_MS", 25_000)?,
             hold_budget_bytes,
-            max_requests,
             key_source,
             origin_secrets: OriginSecrets(origin_secrets),
             health_listen,

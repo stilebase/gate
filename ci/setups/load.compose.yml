@@ -1,6 +1,6 @@
 # The load cases (ci/setups/load.sh) on top of compose.yml: a second gate, the load client, the proxies' examples with
-# both gates and least-connections balancing (as README "Running more than one gate" says), and each gate's cap,
-# memory and open-files limit set by the case.
+# both gates and least-connections balancing (as README "Running more than one gate" says), and each gate's memory
+# and open-files limit set by the case.
 x-gate: &gate
   image: ${GATE_IMAGE:-stilebase-gate}
   environment:
@@ -9,8 +9,6 @@ x-gate: &gate
     STILEBASE_UPSTREAM: http://relay:3000
     STILEBASE_TRUSTED_PROXIES: 10.77.0.10, 10.77.0.11
     STILEBASE_WATCHDOG_EXIT: "1"
-    # empty: sized to the memory
-    STILEBASE_MAX_REQUESTS: ${GATE_CAP-64}
     # longer than Caddy takes to see a draining gate (two failed checks 2 s apart)
     STILEBASE_DRAIN_IDLE_S: "8"
   mem_limit: ${GATE_MEM:-256m}

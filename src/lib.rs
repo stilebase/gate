@@ -7,7 +7,6 @@ pub mod health;
 pub mod install;
 pub mod keys;
 pub mod limits;
-pub mod places;
 pub mod protocol;
 pub mod proxy;
 pub mod secrets;

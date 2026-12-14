@@ -39,7 +39,6 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | `STILEBASE_IP_HEADER` | `x-forwarded-for` | The header your proxy puts the visitor's address in |
 | `STILEBASE_PAID_BUDGET_MS` | `25000` | The most time a request carrying a payment takes in all: below your CDN's origin timeout |
 | `STILEBASE_HOLD_BUDGET_BYTES` | a quarter of the memory | The most bytes of paid answers held at once, counted as they're read until each is sent; past it, a paid request gets `503` |
-| `STILEBASE_MAX_REQUESTS` | sized to the memory | The most requests served at once, open WebSockets included (at most half of them); past it, a request waits its turn. Connections are kept up to four times as many (idle kept-alive ones hold no turn); past that, new ones wait to be accepted. By default what the memory holds at 192 KiB a request (its call to Stilebase included), after 32 MiB for the gate and the hold budget (counted up to half): 1,877 for 512 MiB; with no memory limit, a quarter of the host's. From 64 to 65,536. The gate raises its open-files limit to match, within the hard limit |
 | `STILEBASE_ORIGIN_SECRETS` | | For a CDN whose addresses are shared (CloudFront): a current and a next secret (32 to 256 characters, comma-separated) the CDN adds as `X-Stilebase-Origin`. A request carrying one is trusted like one from `STILEBASE_TRUSTED_PROXIES`; the header goes no further. Behind CloudFront, set `STILEBASE_IP_HEADER=CloudFront-Viewer-Address` |
 | `STILEBASE_HEALTH_PORT` | `8081` | The health checks' port (below), never your site's; `off` turns them off (and the image's `HEALTHCHECK` then fails) |
 | `STILEBASE_WATCHDOG_EXIT` | off | `1`: a gate whose loop stalls for 10 s, finishing no answer, exits to be restarted |
@@ -125,39 +124,27 @@ against the real image (`ci/setups/run.sh`: the gate up, stopped, hung, and unab
 With either, run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter. Either way, the proxy's own timeouts must be longer than the gate's paid budget (`STILEBASE_PAID_BUDGET_MS`), and
 nothing in front of the gate may cache the pages it protects.
 
-**Requests at once and open files.** From 0.1.2 the gate caps the requests it serves at once, sized to its memory
-(`STILEBASE_MAX_REQUESTS`: 1,877 for 512 MiB):
-- past the cap, a request waits its turn until one is answered, so the gate never runs out of memory or files.
-  Nothing else changes when it's full: every request it serves is asked about as usual;
-- connections are kept up to four times the cap. An idle kept-alive connection (your proxy's pool) holds no turn, so it
-  never keeps a request out; past four times the cap, new connections wait in the listener's queue;
-- open WebSockets keep their request's turn, and at most half the turns may be WebSockets (a switch past that is
-  answered `503` with `Retry-After`, before the site sees it);
-- request headers are limited to 64 KiB (`431` past it).
+**Open files.** Each request in flight holds up to three files (its connection, your site's, the call to Stilebase).
+From 0.1.2 the gate raises its own open-files limit to the hard limit at start, as nginx's `worker_rlimit_nofile`
+does, and logs it (`open-files limit`). If its log warns that the limit is low, the system's hard limit is: raise it
+(`docker run --ulimit nofile=1048576`, Compose's `ulimits: { nofile: 1048576 }`, `LimitNOFILE=1048576` under systemd,
+or your container runtime's configuration in Kubernetes). Gates before 0.1.2 keep the system's limit, often 1,024:
+past a few hundred requests at once, requests go around them. Request headers are limited to 64 KiB (`431` past it).
 
-A full gate is healthy: `/healthz` checks the gate's loop through its own internal way in, never queued behind
-visitors, and its body counts the turns (`"requests": {"open": …, "max": …, "full": …}`). The answer to a gate
-that's often full is more gates (below); a request kept waiting longer than your proxy's timeout gets what your proxy
-does for a gate it can't reach. The gate raises its own open-files limit to what the cap needs and logs both at start
-(`requests at once`); a hard limit of 1,024 holds 91 requests. If its log warns that the open-files limit holds fewer
-requests than the memory would, the system's hard limit is low: raise it (`docker run --ulimit nofile=1048576`,
-Compose's `ulimits: { nofile: 1048576 }`, `LimitNOFILE=1048576` under systemd, or your container runtime's
-configuration in Kubernetes). The listener's queue is sized to the connections, within the system's
-(`net.core.somaxconn`, 4,096 on current Linux). Gates before 0.1.2 have no cap and keep the system's limit, often
-1,024: past a few hundred requests at once, requests go around them.
-
-Keep the gate's proxy port reachable only from your proxy: connections that do nothing hold a connection until
-`STILEBASE_IDLE_TIMEOUT_S`. Your proxy opens connections for requests and absorbs slow clients itself; keep its pool
-of idle connections to each gate (nginx's `keepalive` times its workers) below the gate's cap.
+**Requests at once.** The gate never makes a request wait: it serves what your proxy sends it, and your proxy bounds
+how many at once (nginx's `worker_connections`, Caddy's, a load balancer's). Give the gate the memory for that many
+(about 100 KB a request in flight, plus the hold budget) or more gates (below). Its listener queues 4,096 connections
+it hasn't accepted yet (`net.core.somaxconn` permitting). Keep the gate's proxy port reachable only from your proxy.
 
 ## Running more than one gate
 
 Gates keep no state between them (each asks Stilebase, and remembers answers for itself), so add gates for more
 traffic, behind your load balancer, and let your platform add and remove them:
 
-- **Scale on how full they are.** The health port's `/metrics` (Prometheus' text format) gives
-  `stilebase_gate_requests` and `stilebase_gate_requests_max` (and the connections' and WebSockets' counts). Add a
-  gate when requests ÷ max stays above 60% on average. Where your platform scales on CPU only, CPU above 60% is close.
+- **Scale on their load.** The health port's `/metrics` (Prometheus' text format) gives `stilebase_gate_requests`
+  (in flight), `stilebase_gate_connections` and `stilebase_gate_websockets`; `/healthz`'s body has the same under
+  `load`. Add a gate when requests in flight stay above what one gate should carry (a few hundred for 512 MiB), or
+  when CPU stays above 60%.
 - **Balance by least connections** (nginx's `least_conn`, Caddy's `lb_policy least_conn`, an ALB's "least outstanding
   requests"), not round robin, so a new gate takes its share at once.
 - **Removing a gate:** your platform sends `SIGTERM`, and the gate drains (above, "Stopping"): its readiness check
@@ -167,8 +154,8 @@ traffic, behind your load balancer, and let your platform add and remove them:
   before stopping the gate, or requests sent to it after the drain go around it. Set `STILEBASE_DRAIN_IDLE_S` to your
   load balancer's keep-alive plus 5 s (and above any `resolver valid=` time), and the platform's stop time to the
   drain's (`terminationGracePeriodSeconds`, ECS's `stopTimeout`).
-- **Readiness:** `/healthz/ready` is what to route by. A full gate stays ready: taking full gates out would leave the
-  rest fuller.
+- **Readiness:** `/healthz/ready` is what to route by. A busy gate stays ready: taking busy gates out would leave
+  the rest busier.
 
 Kubernetes, with the Prometheus Adapter exposing the metric to the HorizontalPodAutoscaler:
 
@@ -184,12 +171,12 @@ spec:
   metrics:
     - type: Pods
       pods:
-        metric: { name: stilebase_gate_requests_ratio } # requests / requests_max, by the adapter's rule
-        target: { type: AverageValue, averageValue: "600m" }
+        metric: { name: stilebase_gate_requests }
+        target: { type: AverageValue, averageValue: "300" }
 ```
 
-ECS: target tracking on `ECSServiceAverageCPUUtilization` at 60, or on the ratio published as a CloudWatch metric
-(the CloudWatch agent's Prometheus scraping) at 0.6.
+ECS: target tracking on `ECSServiceAverageCPUUtilization` at 60, or on `stilebase_gate_requests` published as a
+CloudWatch metric (the CloudWatch agent's Prometheus scraping).
 
 ## When something fails
 

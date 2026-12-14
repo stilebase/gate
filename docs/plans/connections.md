@@ -1,19 +1,23 @@
 # Connections at once: a gate that never falls over, scaled out by adding gates
 
-**Status:** approved and built on `feature/raise-nofile`, December 14, 2026. It replaces the first plan (approved the
-same day), built through five review cycles that didn't converge. Release 0.1.2.
+**Status:** built on `feature/raise-nofile`, December 14, 2026, without a cap of the gate's own (decided with the
+user after the review below). Release 0.1.2. It replaces the first plan (approved the same day), built through five
+review cycles that didn't converge.
 
-**As built, where it differs (found by the load cases, decided with the user):**
-- **The cap is on requests in flight, not connections.** A cap on connections deadlocked behind nginx and Caddy: the
-  connections back in their idle pools held every place, while their next requests waited in the listener's queue
-  behind them (until nginx dropped idle ones after 60 s, then gave up at 120 s and sent the request around the gate:
-  58 of 302 in the burst case). A request now takes a turn once its headers are in and gives it back when its answer
-  is sent; connections are capped apart at four times the requests (room for a burst to three times the requests beside the proxies' idle pools: at twice, a burst still waited up to 30 s to be accepted) (`limits::connections_for`), so a proxy's idle pool
-  never keeps its own requests out. `STILEBASE_MAX_REQUESTS` replaces `STILEBASE_MAX_CONNECTIONS` (never released).
-  Each request is counted with five files (its four connections, the site's, the call's, a spare: seven): a hard
-  limit of 1,024 holds 91.
-- `/metrics` gives `stilebase_gate_requests`, `_requests_max`, `_connections`, `_connections_max`, `_websockets`;
-  `/healthz`'s body `"requests": {"open", "max", "full"}`.
+**As built, where it differs:** 0.1.2 is 0.1.1 with the open-files limit raised to the hard limit at start (as nginx's
+`worker_rlimit_nofile`), headers limited to 64 KiB (`431`), a listen queue of 4,096, the load on `/metrics` and in
+`/healthz`'s body, the README's "Running more than one gate", and the load cases (`ci/setups/load.sh`). **The gate
+never makes a request wait**; the proxy in front bounds requests at once, and more gates are the answer to more.
+
+How it got there, each step measured or reviewed:
+- A cap on connections (section 1 below) deadlocked behind nginx and Caddy: the connections back in their idle pools
+  held every place while their next requests waited behind them (58 of 302 sent around the gate in the burst case).
+- A cap on requests in flight (connections apart, at four times it) passed every load case, but its review found
+  ten ways a request kept waiting goes wrong: live-update streams (SSE) and slow clients holding turns for good; a
+  form still queued after the proxy gave up, sent anyway (an order placed twice); a site fetching its own URLs
+  deadlocking; a paid request's wait outside its budget; requests waiting when the gate stops, never answered.
+- Without a cap none of these arise, and 0.1.1's real failure (the files) is gone. The cap waits (TODO.md) for a
+  design that answers those ten, tested against the load cases.
 
 ## What went wrong with the first plan
 

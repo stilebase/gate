@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,7 +35,6 @@ const BUSY_LIVE: Duration = Duration::from_secs(60);
 pub const WATCHDOG: Duration = Duration::from_secs(10);
 /// The header a self-check request carries, with the process's own token: answered by the proxy itself.
 pub const SELF_CHECK_HEADER: &str = "stilebase-gate-self-check";
-
 /// The upstream is connected to at most this often by the health thread.
 const UPSTREAM_EVERY: Duration = Duration::from_secs(5);
 /// Health connections open at once, at most, in all and from one address; and how long each may take to ask.
@@ -67,11 +66,45 @@ pub struct Health {
     /// When an answer last finished, in milliseconds since `base` plus one (0: none yet).
     moved_at: AtomicU64,
     upstream: tokio::sync::Mutex<UpstreamCheck>,
-    /// The proxy's places, once it serves: how full they are, for the checks' body and `/metrics`.
-    pub places: std::sync::OnceLock<Arc<crate::places::Places>>,
+    /// Requests in flight, connections open, WebSockets open: `/metrics`, for an autoscaler.
+    load: [AtomicUsize; 3],
+}
+
+/// What `/metrics` counts.
+#[derive(Clone, Copy)]
+pub enum Gauge {
+    Requests = 0,
+    Connections = 1,
+    WebSockets = 2,
+}
+
+/// One counted in a [`Gauge`] while it's held.
+pub struct Counted {
+    health: Arc<Health>,
+    gauge: Gauge,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.health.load[self.gauge as usize].fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Health {
+    /// Counts one in `gauge` until the result is dropped.
+    pub fn count(self: &Arc<Self>, gauge: Gauge) -> Counted {
+        self.load[gauge as usize].fetch_add(1, Ordering::Relaxed);
+        Counted {
+            health: self.clone(),
+            gauge,
+        }
+    }
+
+    /// The count in `gauge` now.
+    pub fn now(&self, gauge: Gauge) -> usize {
+        self.load[gauge as usize].load(Ordering::Relaxed)
+    }
+
     pub fn new() -> Arc<Health> {
         let mut bytes = [0u8; 16];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
@@ -85,7 +118,7 @@ impl Health {
             progress: AtomicU64::new(0),
             moved_at: AtomicU64::new(0),
             upstream: tokio::sync::Mutex::default(),
-            places: std::sync::OnceLock::new(),
+            load: Default::default(),
         };
         Arc::new(health)
     }
@@ -104,7 +137,7 @@ impl Health {
             progress: AtomicU64::new(0),
             moved_at: AtomicU64::new(0),
             upstream: tokio::sync::Mutex::default(),
-            places: std::sync::OnceLock::new(),
+            load: Default::default(),
         })
     }
 
@@ -293,8 +326,7 @@ fn local(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, address.port())
 }
 
-/// The proxy's internal listener (`proxy::serve_self_checks`, never queued behind visitors) answers a self-check
-/// within 1 s: the proxy's loop answers.
+/// The proxy's own listener answers a self-check within 1 s: it can accept and its loop answers.
 async fn self_check(proxy: SocketAddr, token: &str) -> bool {
     let attempt = async {
         let mut stream = TcpStream::connect(local(proxy)).await.ok()?;
@@ -406,50 +438,6 @@ impl Checks {
         check.failures < UPSTREAM_FAILURES
     }
 
-    /// The connections served now and at most, for an autoscaler (Prometheus' text format). A full gate is healthy:
-    /// it serves what it holds and the rest wait; more gates are the answer to a full one.
-    pub fn metrics(&self) -> String {
-        let (requests, max, connections, connections_max, websockets) =
-            self.health.places.get().map_or((0, 0, 0, 0, 0), |p| {
-                (
-                    p.open(),
-                    p.cap(),
-                    p.open_connections(),
-                    p.connection_cap(),
-                    p.open_websockets(),
-                )
-            });
-        let mut out = String::new();
-        for (name, help, value) in [
-            (
-                "stilebase_gate_requests",
-                "Requests served now, open WebSockets among them.",
-                requests,
-            ),
-            (
-                "stilebase_gate_requests_max",
-                "The most requests served at once; past it, requests wait their turn.",
-                max,
-            ),
-            (
-                "stilebase_gate_connections",
-                "Connections open now, idle kept-alive ones among them.",
-                connections,
-            ),
-            (
-                "stilebase_gate_connections_max",
-                "The most connections kept; past it, connections wait to be accepted.",
-                connections_max,
-            ),
-            ("stilebase_gate_websockets", "Open WebSockets.", websockets),
-        ] {
-            out.push_str(&format!(
-                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
-            ));
-        }
-        out
-    }
-
     /// The status and body for `path`; None: not a check.
     pub async fn answer(&self, path: &str) -> Option<(StatusCode, serde_json::Value)> {
         let fresh = self.health.fresh(BUSY_READY);
@@ -483,12 +471,11 @@ impl Checks {
                 Reach::Failing => "failing",
             },
             "connected": status.connected,
-            // every turn taken: busy, never failing (more requests wait their turn)
-            "requests": self.health.places.get().map(|p| json!({
-                "open": p.open(),
-                "max": p.cap(),
-                "full": p.full(),
-            })),
+            "load": {
+                "requests": self.health.now(Gauge::Requests),
+                "connections": self.health.now(Gauge::Connections),
+                "websockets": self.health.now(Gauge::WebSockets),
+            },
             "version": crate::VERSION,
         });
         let code = if ok {
@@ -500,9 +487,37 @@ impl Checks {
     }
 }
 
+/// The gate's load in Prometheus' text format, for an autoscaler (README, "Running more than one gate").
+fn metrics(health: &Health) -> String {
+    let mut out = String::new();
+    for (name, help, gauge) in [
+        (
+            "stilebase_gate_requests",
+            "Requests in flight.",
+            Gauge::Requests,
+        ),
+        (
+            "stilebase_gate_connections",
+            "Connections open, idle kept-alive ones among them.",
+            Gauge::Connections,
+        ),
+        (
+            "stilebase_gate_websockets",
+            "WebSockets open.",
+            Gauge::WebSockets,
+        ),
+    ] {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {}\n",
+            health.now(gauge)
+        ));
+    }
+    out
+}
+
 async fn serve_check(checks: Arc<Checks>, request: Request<Incoming>) -> Response<Full<Bytes>> {
     if request.uri().path() == "/metrics" {
-        let mut response = Response::new(Full::new(Bytes::from(checks.metrics())));
+        let mut response = Response::new(Full::new(Bytes::from(metrics(&checks.health))));
         response.headers_mut().insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("text/plain; version=0.0.4"),

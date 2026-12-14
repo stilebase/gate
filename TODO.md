@@ -39,6 +39,14 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   gets a page free. The cost: a gate bug triggered by an answer Stilebase sends would answer `503` until fixed.
   Telling the two apart needs the crash caught inside the decision, around the reading of Stilebase's answer alone;
   worth it only if such a crash is ever seen.
+- **A cap of the gate's own on requests at once** (docs/plans/connections.md): 0.1.2 has none; the proxy in front
+  bounds requests, and a gate given more than its memory holds is killed (paid requests in flight with it). A cap
+  makes requests wait, and the review of one (requests in flight, connections at four times) found what waiting
+  breaks: streams (SSE, long polls) and slow clients holding turns for good; a request with a body still queued
+  after the proxy gave up, sent anyway; a site fetching its own URLs deadlocking; a paid request's wait outside its
+  budget; requests waiting when the gate stops, never answered; `/healthz` not proving the proxy's listener accepts.
+  A design: a turn only for the gate's own work (until the site's answer begins), a bounded wait answered `503`
+  and never forwarded, nested requests let through. Waits: a gate killed for its memory, seen once.
 - **Reclaiming connections under pressure** (docs/plans/connections.md, left out of 0.1.2): connections that do
   nothing hold their places until `STILEBASE_IDLE_TIMEOUT_S`. Matters only for a gate reachable without a proxy in
   front (README says to keep the port private). Closing them to make room needs care three reviews found hard: never

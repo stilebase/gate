@@ -1,6 +1,6 @@
 //! stilebase-gate: Stilebase's gate as a reverse proxy in front of a whole site (spec/SPEC.md, section 12).
 
-use stilebase_gate::config::{self, Config};
+use stilebase_gate::config::Config;
 use stilebase_gate::{health, limits, proxy, VERSION};
 
 fn main() {
@@ -20,20 +20,15 @@ fn main() {
                 .unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let mut config = match Config::from(|name| std::env::var(name).ok()) {
+    let config = match Config::from(|name| std::env::var(name).ok()) {
         Ok(config) => config,
         Err(problem) => {
             eprintln!("stilebase-gate: {problem}");
             std::process::exit(2);
         }
     };
-    // before any connection: the requests served at once, the connections kept, and the open files they need
-    let wanted = config.max_requests.map_or_else(
-        || limits::requests_for(config::own_memory(), config.hold_budget_bytes),
-        |n| n as u64,
-    );
-    let prepared = limits::prepare(wanted);
-    config.max_requests = Some(prepared.requests as usize);
+    // before any connection: the open files a few thousand requests at once need
+    let raised = limits::raise();
     // without its health port the gate still serves the site (the checks it can't answer fail, never the site)
     let health_listener = config.health_listen.and_then(|address| {
         std::net::TcpListener::bind(address)
@@ -49,8 +44,7 @@ fn main() {
         .build()
         .expect("a runtime");
     runtime.block_on(async move {
-        let backlog = limits::backlog(limits::connections_for(prepared.requests));
-        let listener = match limits::listen(config.listen, backlog) {
+        let listener = match limits::listen(config.listen) {
             Ok(listener) => listener,
             Err(error) => {
                 eprintln!("stilebase-gate: can't listen on {}: {error}", config.listen);
@@ -63,23 +57,16 @@ fn main() {
             upstream = %config.upstream,
             "stilebase-gate {VERSION} serving"
         );
-        if let Some(error) = &prepared.error {
-            tracing::warn!(open_files = prepared.files, %error, "can't raise the open-files limit");
+        if let Some(error) = &raised.error {
+            tracing::warn!(open_files = raised.files, %error, "can't raise the open-files limit");
         }
-        if prepared.requests < wanted {
+        if raised.files < limits::LOW_FILES {
             tracing::warn!(
-                open_files = prepared.files,
-                requests = prepared.requests,
-                wanted,
-                "the open-files limit holds fewer requests at once than the memory would: raise the hard limit (docker run --ulimit nofile=1048576, LimitNOFILE=1048576)"
+                open_files = raised.files,
+                "the open-files limit is low: past a few hundred requests at once, requests go around the gate; raise the hard limit (docker run --ulimit nofile=1048576, LimitNOFILE=1048576)"
             );
         } else {
-            tracing::info!(
-                open_files = prepared.files,
-                requests = prepared.requests,
-                connections = limits::connections_for(prepared.requests),
-                "requests at once (more wait their turn); connections kept"
-            );
+            tracing::info!(open_files = raised.files, "open-files limit");
         }
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

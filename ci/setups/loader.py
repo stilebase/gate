@@ -6,7 +6,8 @@ Every path starts with /pay, which the fake Stilebase answers 402. So an answer 
 - around: the site's page straight from the proxy, around the gate (the site saw the proxy's address);
 - error: anything else (the proxy's own error, a reset, a timeout).
 
-Usage: python loader.py --target nginx:80 --concurrency 200 --seconds 20 [--health stilebase-gate:8081] [--fresh]
+Usage: python loader.py --target nginx:80 --concurrency 200 --seconds 20 [--health stilebase-gate:8081]
+       [--streams N] [--slow N]: N live-update streams, or N uploads trickling a byte a second, held open beside
 Prints one JSON object: the totals, the slowest answers, and each second's (for the breaker case).
 """
 
@@ -67,6 +68,39 @@ async def health_watch(target: str, stop: asyncio.Event, out: Counter) -> None:
         await asyncio.sleep(0.25)
 
 
+async def hold_stream(host: str, port: int, n: int, stop: asyncio.Event, out: Counter) -> None:
+    try:
+        reader, writer = await asyncio.open_connection(host, port)
+        writer.write(f"GET /stream-{n} HTTP/1.1\r\nHost: shop.example.com\r\nUser-Agent: Mozilla/5.0\r\n\r\n".encode())
+        await writer.drain()
+        got = await asyncio.wait_for(reader.read(256), 10)
+        out["streaming" if b" 200 " in got.split(b"\r\n", 1)[0] else "stream_refused"] += 1
+        while not stop.is_set():
+            if not await asyncio.wait_for(reader.read(256), 10):
+                break
+        writer.close()
+    except (OSError, asyncio.TimeoutError):
+        out["stream_failed"] += 1
+
+
+async def hold_upload(host: str, port: int, n: int, stop: asyncio.Event, out: Counter) -> None:
+    try:
+        reader, writer = await asyncio.open_connection(host, port)
+        writer.write(
+            f"POST /upload-{n} HTTP/1.1\r\nHost: shop.example.com\r\nUser-Agent: Mozilla/5.0\r\n"
+            f"Content-Length: 1000000\r\n\r\n".encode()
+        )
+        await writer.drain()
+        out["uploading"] += 1
+        while not stop.is_set():
+            writer.write(b"x")
+            await writer.drain()
+            await asyncio.sleep(1)
+        writer.close()
+    except OSError:
+        out["upload_failed"] += 1
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", required=True)
@@ -75,6 +109,8 @@ async def main() -> None:
     parser.add_argument("--timeout", type=float, default=150)
     parser.add_argument("--health")
     parser.add_argument("--tag", default="r")
+    parser.add_argument("--streams", type=int, default=0)
+    parser.add_argument("--slow", type=int, default=0)
     args = parser.parse_args()
     host, port = args.target.rsplit(":", 1)
     totals: Counter = Counter()
@@ -99,10 +135,19 @@ async def main() -> None:
             took_all.append(took)
 
     watching = asyncio.create_task(health_watch(args.health, stop, health)) if args.health else None
+    held: Counter = Counter()
+    holding = [asyncio.create_task(hold_stream(host, int(port), n, stop, held)) for n in range(args.streams)]
+    holding += [asyncio.create_task(hold_upload(host, int(port), n, stop, held)) for n in range(args.slow)]
+    if holding:
+        await asyncio.sleep(3)  # all open before the requests measured
+        start = time.monotonic()
+        end = start + args.seconds
     await asyncio.gather(*(worker() for _ in range(args.concurrency)))
     stop.set()
     if watching:
         await watching
+    for task in holding:
+        task.cancel()
     took_all.sort()
     print(
         json.dumps(
@@ -113,6 +158,7 @@ async def main() -> None:
                 "p99_s": round(took_all[int(len(took_all) * 0.99)], 3) if took_all else None,
                 "max_s": round(took_all[-1], 3) if took_all else None,
                 "health": dict(health),
+                "held": dict(held),
                 "seconds": {
                     s: {"kinds": dict(c), "slowest_s": round(slowest_by_second[s], 3)}
                     for s, c in sorted(by_second.items())

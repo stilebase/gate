@@ -40,9 +40,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# a gate (re)started with: cap (empty: sized to the memory), memory, open-files limit
+# a gate (re)started with: memory, open-files limit
 gate() {
-  export GATE_CAP=$1 GATE_MEM=$2 GATE_NOFILE=$3
+  export GATE_MEM=$1 GATE_NOFILE=$2
   compose up -d --quiet-pull --force-recreate stilebase-gate >/dev/null 2>&1
   compose up -d --quiet-pull stilebase app relay nginx caddy >/dev/null 2>&1
   for _ in $(seq 1 60); do
@@ -68,8 +68,8 @@ gate_survived() {
   fi
 }
 
-echo "== steady, below the cap (64), ${STEADY_SECONDS} s"
-gate 64 256m 1048576
+echo "== steady, ${STEADY_SECONDS} s"
+gate 256m 1048576
 control "delay_ms=50&reset=1"
 load --target nginx:80 --concurrency 16 --seconds "$STEADY_SECONDS" --health stilebase-gate:8081 --tag sn >out/steady-nginx.json &
 caddy_steady=$(load --target caddy:80 --concurrency 16 --seconds "$STEADY_SECONDS" --tag sc)
@@ -78,9 +78,7 @@ nginx_steady=$(cat out/steady-nginx.json)
 check "nginx: every request asked about, health always ok" "$nginx_steady" "$ONLY_ASKED"
 check "caddy: every request asked about" "$caddy_steady" 'set(d["totals"]) == {"asked"}'
 
-echo "== a burst to 3x the cap (384 at once on 128 turns), 30 s, then back"
-# the proxies' idle pools (nginx: 16 a worker; Caddy's) beside the burst, within the gate's 512 connections
-gate 128 256m 1048576
+echo "== a burst (384 at once, Stilebase answering in 200 ms), 30 s, then back"
 control "delay_ms=200"
 (sleep 15 && docker stats --no-stream --format '{{.MemUsage}}' "$(compose ps -q stilebase-gate)" >out/mem.txt) &
 load --target nginx:80 --concurrency 192 --seconds 30 --health stilebase-gate:8081 --tag bn >out/burst-nginx.json &
@@ -90,7 +88,7 @@ burst_nginx=$(cat out/burst-nginx.json)
 echo "      (the gate's memory mid-burst: $(cat out/mem.txt))"
 check "nginx: every request asked about, none around the gate, health always ok" "$burst_nginx" "$ONLY_ASKED"
 check "caddy: every request asked about, none around the gate" "$burst_caddy" 'set(d["totals"]) == {"asked"}'
-check "... the requests past the cap waited their turn, within seconds" "$burst_caddy" '0.3 < d["p99_s"] < 5'
+check "... none kept waiting (the gate never makes a request wait)" "$burst_caddy" 'd["p99_s"] < 2'
 after=$(load --target caddy:80 --concurrency 8 --seconds 5 --health stilebase-gate:8081 --tag ba)
 check "after the burst: asked at once again, health ok" "$after" "$ONLY_ASKED and d['p99_s'] < 1"
 gate_survived stilebase-gate
@@ -107,8 +105,8 @@ check "within 3 s of the hang, every request passes at once (unasked, through th
 check "... none around the gate, no errors, health always ok" "$hung" \
   'set(d["totals"]) <= {"asked", "unasked"} and d["health"].get("failing", 0) == 0'
 
-echo "== 1,000 requests at once from one client (the gate sized to 512 MiB)"
-gate "" 512m 1048576
+echo "== 1,000 requests at once from one client"
+gate 512m 1048576 # a fresh gate: the hang above left its breaker open
 control "delay_ms=200&hang=0"
 for proxy in caddy nginx; do
   many=$(load --target $proxy:80 --concurrency 1000 --seconds 10 --tag m$proxy)
@@ -116,8 +114,15 @@ for proxy in caddy nginx; do
 done
 gate_survived stilebase-gate
 
+echo "== live-update streams and slow uploads beside the traffic"
+control "delay_ms=50"
+held=$(load --target caddy:80 --concurrency 32 --seconds 15 --streams 200 --slow 200 --health stilebase-gate:8081 --tag held)
+check "200 streams and 200 slow uploads held open" "$held" 'd["held"].get("streaming") == 200 and d["held"].get("uploading") == 200'
+check "every other request asked about at once, health always ok" "$held" "$ONLY_ASKED and d['p99_s'] < 1"
+gate_survived stilebase-gate
+
 echo "== a second gate added under load"
-gate 64 256m 1048576
+gate 256m 1048576
 control "delay_ms=100&reset=1"
 load --target nginx:80 --concurrency 32 --seconds 30 --tag an >out/added-nginx.json &
 load --target caddy:80 --concurrency 32 --seconds 30 --tag ac >out/added-caddy.json &
@@ -148,20 +153,14 @@ check "caddy (sees the drain in its checks): every request asked about, none los
   'set(d["totals"]) == {"asked"}'
 gate_survived stilebase-gate
 
-echo "== a hard open-files limit of 1,024 (512 MiB: 1,877 requests wanted)"
+echo "== a hard open-files limit of 1,024: the warning at start"
 compose --profile two rm -sf stilebase-gate-2 >/dev/null 2>&1
-gate "" 512m 1024
-log=$(docker logs "$(compose ps -q stilebase-gate)" 2>&1)
-if echo "$log" | grep -q 'requests=91' && echo "$log" | grep -q 'raise the hard limit'; then
-  pass "91 requests at once, and the warning"
+gate 256m 1024
+if docker logs "$(compose ps -q stilebase-gate)" 2>&1 | grep -q 'the open-files limit is low'; then
+  pass "the gate warns that its open-files limit is low"
 else
-  fail "its start: $(echo "$log" | grep -i requests)"
+  fail "no warning: $(docker logs "$(compose ps -q stilebase-gate)" 2>&1 | grep -i 'open' | head -3)"
 fi
-control "delay_ms=200"
-# 3x its cap, health checked all along (Caddy's every 2 s, and the loader's)
-limited=$(load --target caddy:80 --concurrency 273 --seconds 15 --health stilebase-gate:8081 --tag f)
-check "every request asked about, health always ok" "$limited" "$ONLY_ASKED"
-gate_survived stilebase-gate
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed"

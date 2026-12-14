@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -26,10 +26,9 @@ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use crate::address::header_address;
 use crate::config::{Config, Fault};
 use crate::gate::{Check, Gate};
-use crate::health::{self, Health, SELF_CHECK_HEADER};
+use crate::health::{self, Counted, Gauge, Health, SELF_CHECK_HEADER};
 use crate::keys;
 use crate::limits;
-use crate::places::{Place, Places, Turn, WebSocketShare};
 use crate::protocol::{
     body_allowed, gate_failed, not_payable, unknown_payment, unreachable, GateRequest, Headers,
     Respond, UNKNOWN_RETRY,
@@ -113,8 +112,6 @@ pub struct Proxy {
     upstream: Upstream,
     /// The bytes of paid answers held at once, counted as they're read.
     holding: Arc<Semaphore>,
-    /// Connections served at once (`STILEBASE_MAX_REQUESTS`, `limits.rs`), WebSockets included (`places.rs`).
-    places: Arc<Places>,
     /// Connections switched to another protocol: told to close when the drain ends, counted until they do.
     switched: Switched,
 }
@@ -387,14 +384,7 @@ async fn start(
         health.clone(),
         config.heartbeat_file.clone(),
     ));
-    // the self-check's own way in: on loopback, never behind visitors waiting for a place (the old listener's address
-    // where loopback can't be bound)
-    let internal = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.ok();
-    let self_check_address = internal
-        .as_ref()
-        .and_then(|l| l.local_addr().ok())
-        .or_else(|| listener.local_addr().ok());
-    if let (Some(proxy), Some(health_listener)) = (self_check_address, health_listener) {
+    if let (Ok(proxy), Some(health_listener)) = (listener.local_addr(), health_listener) {
         health::start_checks(
             health_listener,
             health::Checks {
@@ -420,42 +410,8 @@ async fn start(
             in_use,
         ));
     }
-    if let Some(internal) = internal {
-        tokio::spawn(serve_self_checks(internal, health.clone()));
-    }
     health::sd_notify("READY=1");
     serve(listener, config, gate, health, shutdown).await;
-}
-
-/// Answers the health checks' self-check on the internal listener, on the proxy's own runtime: `204` with the token,
-/// `404` otherwise; it never forwards anything.
-async fn serve_self_checks(listener: TcpListener, health: Arc<Health>) {
-    loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        };
-        let health = health.clone();
-        let service = service_fn(move |request: Request<Incoming>| {
-            let own = request
-                .headers()
-                .get(SELF_CHECK_HEADER)
-                .is_some_and(|token| health.is_self_check(token.as_bytes()));
-            let mut response = Response::new(Full::new(Bytes::new()));
-            *response.status_mut() = if own {
-                StatusCode::NO_CONTENT
-            } else {
-                StatusCode::NOT_FOUND
-            };
-            async move { Ok::<_, Infallible>(response) }
-        });
-        tokio::spawn(
-            http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(2))
-                .serve_connection(TokioIo::new(stream), service),
-        );
-    }
 }
 
 /// Serves the proxy on `listener` until `shutdown` resolves; then drains (the plan's section 2): the readiness checks
@@ -484,12 +440,6 @@ async fn serve(
     let proxy = Arc::new(Proxy {
         upstream: upstream_client(&config),
         holding: Arc::new(Semaphore::new(units as usize)),
-        places: {
-            let requests = config
-                .max_requests
-                .unwrap_or(limits::UNKNOWN_MEMORY_REQUESTS as usize);
-            Places::new(requests, limits::connections_for(requests as u64) as usize)
-        },
         switched: Switched {
             open: Open(open.clone()),
             close,
@@ -499,40 +449,36 @@ async fn serve(
         gate,
         health,
     });
-    let _ = proxy.health.places.set(proxy.places.clone());
-    let accept = |stream: tokio::net::TcpStream, peer: SocketAddr, place: Place| {
+    let accept = |stream: tokio::net::TcpStream, peer: SocketAddr| {
         let _ = stream.set_nodelay(true);
         keep_alive(&stream);
         let serving = proxy.clone();
-        let place = Arc::new(Mutex::new(Some(place)));
-        let kept = place.clone();
-        let service = service_fn(move |mut request: Request<Incoming>| {
+        let service = service_fn(move |request| {
             let proxy = serving.clone();
-            let place = place.clone();
             async move {
-                // a turn once the headers are in: an idle connection holds none
-                let turn = Arc::new(Mutex::new(Some(proxy.places.turn().await)));
-                request.extensions_mut().insert(Owned {
-                    place,
-                    turn: turn.clone(),
-                });
+                // counted until the answer has been sent (its body dropped)
+                let counted = proxy.health.count(Gauge::Requests);
                 let response = proxy.handle(request, peer).await;
-                // given back once the answer has been sent (the body dropped), unless a WebSocket took it
-                Ok::<_, Infallible>(response.map(|body| WithTurn { body, _turn: turn }.boxed()))
+                Ok::<_, Infallible>(response.map(|body| {
+                    Counting {
+                        body,
+                        _counted: counted,
+                    }
+                    .boxed()
+                }))
             }
         });
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(proxy.config.idle_timeout)
+            // headers past it are answered 431, never forwarded
             .max_buf_size(limits::MAX_HEADERS)
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades();
-        let held = Open(open.clone());
+        let held = (Open(open.clone()), proxy.health.count(Gauge::Connections));
         let mut stop = stop.clone();
         tokio::spawn(async move {
             let _held = held;
-            // the place, unless a WebSocket took it over
-            let _kept = kept;
             tokio::pin!(connection);
             tokio::select! {
                 _ = connection.as_mut() => return,
@@ -544,8 +490,8 @@ async fn serve(
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            (place, accepted) = place_then_accept(&proxy.places, &listener) => match accepted {
-                Ok((stream, peer)) => accept(stream, peer, place),
+            accepted = listener.accept() => match accepted {
+                Ok((stream, peer)) => accept(stream, peer),
                 Err(error) => {
                     proxy.gate.report(&format!("accepting a connection failed: {error}"));
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -568,8 +514,8 @@ async fn serve(
         tokio::pin!(until);
         loop {
             tokio::select! {
-                (place, accepted) = place_then_accept(&proxy.places, &listener) => match accepted {
-                    Ok((stream, peer)) => accept(stream, peer, place),
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, peer)) => accept(stream, peer),
                     Err(error) => {
                         proxy.gate.report(&format!("accepting a connection failed: {error}"));
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -595,30 +541,13 @@ async fn serve(
     }
 }
 
-/// A place (waiting while every one is taken: new connections wait in the listener's queue), then the next
-/// connection. Cancel-safe: a shutdown or drain racing it never drops an accepted connection.
-async fn place_then_accept(
-    places: &Arc<Places>,
-    listener: &tokio::net::TcpListener,
-) -> (Place, std::io::Result<(tokio::net::TcpStream, SocketAddr)>) {
-    let place = places.take().await;
-    (place, listener.accept().await)
-}
-
-/// A request's turn and its connection's place: a WebSocket takes both over.
-#[derive(Clone)]
-struct Owned {
-    place: Arc<Mutex<Option<Place>>>,
-    turn: Arc<Mutex<Option<Turn>>>,
-}
-
-/// An answer's body, holding its request's turn until it's sent (dropped).
-struct WithTurn {
+/// An answer's body, counted among the requests in flight until it's sent (dropped).
+struct Counting {
     body: Body,
-    _turn: Arc<Mutex<Option<Turn>>>,
+    _counted: Counted,
 }
 
-impl hyper::body::Body for WithTurn {
+impl hyper::body::Body for Counting {
     type Data = Bytes;
     type Error = hyper::Error;
 
@@ -702,15 +631,6 @@ fn not_sent(paying: bool) -> Response<Body> {
     } else {
         unreachable()
     })
-}
-
-/// Too busy for this one (half the places are WebSockets): `503`, try again soon; never sent around the gate.
-fn busy() -> Response<Body> {
-    let mut response = failed(false);
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-    response
 }
 
 /// A failure after the site got the request, or one of the gate's own before `pass`: `503`, never resent.
@@ -993,22 +913,6 @@ impl Proxy {
         }
         phase.store(PASSED, Ordering::SeqCst);
         self.fail_at(Fault::AfterPass);
-        // a WebSocket keeps its request's turn and its connection's place; at most half the turns are WebSockets:
-        // refused before the site sees it
-        let joining = match &switching {
-            Some(_) => match (
-                self.places.websocket(),
-                request.extensions().get::<Owned>().cloned(),
-            ) {
-                (Some(share), Some(owned)) => Some((share, owned)),
-                _ => {
-                    self.gate
-                        .report("half the turns are WebSockets: a switch answered 503");
-                    return busy();
-                }
-            },
-            None => None,
-        };
         let visitor_side = switching.as_ref().map(|_| hyper::upgrade::on(&mut request));
         let key = request.headers().get("sec-websocket-key").cloned();
         let progress = Progress::now();
@@ -1062,7 +966,7 @@ impl Proxy {
                     failed(paying)
                 }
                 (Some(visitor_side), None) => {
-                    self.switch(visitor_side, &mut answer, &response_headers, joining)
+                    self.switch(visitor_side, &mut answer, &response_headers)
                 }
                 // a switch the visitor didn't ask for (or a paid one, never sent): nothing to join
                 (_, Some(_)) => own(not_payable()),
@@ -1283,7 +1187,6 @@ impl Proxy {
         visitor_side: hyper::upgrade::OnUpgrade,
         answer: &mut Response<Incoming>,
         response_headers: &Headers,
-        joining: Option<(WebSocketShare, Owned)>,
     ) -> Response<Body> {
         let site_side = hyper::upgrade::on(&mut *answer);
         let protocol = answer.headers().get(header::UPGRADE).cloned();
@@ -1294,19 +1197,10 @@ impl Proxy {
             headers.insert(header::UPGRADE, protocol);
         }
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-        // the joined connection keeps its request's turn and its HTTP connection's place while it's open
-        let (share, place, turn) = match joining {
-            Some((share, owned)) => {
-                let place = owned.place.lock().unwrap_or_else(|e| e.into_inner()).take();
-                let turn = owned.turn.lock().unwrap_or_else(|e| e.into_inner()).take();
-                (Some(share), place, turn)
-            }
-            None => (None, None, None),
-        };
         let switched = self.switched.clone();
+        let counted = self.health.count(Gauge::WebSockets);
         tokio::spawn(async move {
-            let _open = switched.open;
-            let _held = (share, place, turn);
+            let _open = (switched.open, counted);
             let (Ok(visitor), Ok(site)) = (visitor_side.await, site_side.await) else {
                 return;
             };
