@@ -1,7 +1,7 @@
 //! Places: the requests the proxy serves at once, and the connections it keeps (docs/plans/connections.md).
 //!
 //! A request takes a turn once its headers have arrived and gives it back when its answer has been sent; while none
-//! is free it waits. Connections are capped apart, at twice the turns ([`crate::limits::connections_for`]): past
+//! is free it waits. Connections are capped apart, at four times the turns ([`crate::limits::connections_for`]): past
 //! them, new connections wait in the listener's queue. An idle kept-alive connection (a proxy's pool) holds no turn,
 //! so a proxy's idle connections can never keep its own requests out. A WebSocket keeps its request's turn and its
 //! connection while it's open; at most half the turns may be WebSockets. Nothing else changes when the gate is full: a

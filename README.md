@@ -39,7 +39,7 @@ One static binary or a small image (`FROM scratch`, amd64 and arm64), configured
 | `STILEBASE_IP_HEADER` | `x-forwarded-for` | The header your proxy puts the visitor's address in |
 | `STILEBASE_PAID_BUDGET_MS` | `25000` | The most time a request carrying a payment takes in all: below your CDN's origin timeout |
 | `STILEBASE_HOLD_BUDGET_BYTES` | a quarter of the memory | The most bytes of paid answers held at once, counted as they're read until each is sent; past it, a paid request gets `503` |
-| `STILEBASE_MAX_REQUESTS` | sized to the memory | The most requests served at once, open WebSockets included (at most half of them); past it, a request waits its turn. Connections are kept up to twice as many (idle kept-alive ones hold no turn); past that, new ones wait to be accepted. By default what the memory holds at 192 KiB a request (its call to Stilebase included), after 32 MiB for the gate and the hold budget (counted up to half): 1,877 for 512 MiB; with no memory limit, a quarter of the host's. From 64 to 65,536. The gate raises its open-files limit to match, within the hard limit |
+| `STILEBASE_MAX_REQUESTS` | sized to the memory | The most requests served at once, open WebSockets included (at most half of them); past it, a request waits its turn. Connections are kept up to four times as many (idle kept-alive ones hold no turn); past that, new ones wait to be accepted. By default what the memory holds at 192 KiB a request (its call to Stilebase included), after 32 MiB for the gate and the hold budget (counted up to half): 1,877 for 512 MiB; with no memory limit, a quarter of the host's. From 64 to 65,536. The gate raises its open-files limit to match, within the hard limit |
 | `STILEBASE_ORIGIN_SECRETS` | | For a CDN whose addresses are shared (CloudFront): a current and a next secret (32 to 256 characters, comma-separated) the CDN adds as `X-Stilebase-Origin`. A request carrying one is trusted like one from `STILEBASE_TRUSTED_PROXIES`; the header goes no further. Behind CloudFront, set `STILEBASE_IP_HEADER=CloudFront-Viewer-Address` |
 | `STILEBASE_HEALTH_PORT` | `8081` | The health checks' port (below), never your site's; `off` turns them off (and the image's `HEALTHCHECK` then fails) |
 | `STILEBASE_WATCHDOG_EXIT` | off | `1`: a gate whose loop stalls for 10 s, finishing no answer, exits to be restarted |
@@ -129,8 +129,8 @@ nothing in front of the gate may cache the pages it protects.
 (`STILEBASE_MAX_REQUESTS`: 1,877 for 512 MiB):
 - past the cap, a request waits its turn until one is answered, so the gate never runs out of memory or files.
   Nothing else changes when it's full: every request it serves is asked about as usual;
-- connections are kept up to twice the cap. An idle kept-alive connection (your proxy's pool) holds no turn, so it
-  never keeps a request out; past twice the cap, new connections wait in the listener's queue;
+- connections are kept up to four times the cap. An idle kept-alive connection (your proxy's pool) holds no turn, so it
+  never keeps a request out; past four times the cap, new connections wait in the listener's queue;
 - open WebSockets keep their request's turn, and at most half the turns may be WebSockets (a switch past that is
   answered `503` with `Retry-After`, before the site sees it);
 - request headers are limited to 64 KiB (`431` past it).
@@ -139,7 +139,7 @@ A full gate is healthy: `/healthz` checks the gate's loop through its own intern
 visitors, and its body counts the turns (`"requests": {"open": …, "max": …, "full": …}`). The answer to a gate
 that's often full is more gates (below); a request kept waiting longer than your proxy's timeout gets what your proxy
 does for a gate it can't reach. The gate raises its own open-files limit to what the cap needs and logs both at start
-(`requests at once`); a hard limit of 1,024 holds 128 requests. If its log warns that the open-files limit holds fewer
+(`requests at once`); a hard limit of 1,024 holds 91 requests. If its log warns that the open-files limit holds fewer
 requests than the memory would, the system's hard limit is low: raise it (`docker run --ulimit nofile=1048576`,
 Compose's `ulimits: { nofile: 1048576 }`, `LimitNOFILE=1048576` under systemd, or your container runtime's
 configuration in Kubernetes). The listener's queue is sized to the connections, within the system's

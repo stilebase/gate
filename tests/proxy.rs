@@ -2813,7 +2813,7 @@ async fn an_idle_kept_alive_connection_never_keeps_a_request_out() {
         "",
         &closed_port().await,
         &site.url(),
-        &[("STILEBASE_MAX_REQUESTS", "1")], // one request at once, two connections
+        &[("STILEBASE_MAX_REQUESTS", "1")], // one request at once, four connections
         std::future::pending(),
     )
     .await;
@@ -2996,7 +2996,7 @@ async fn with_every_place_busy_the_health_check_still_passes_and_counts_them() {
     assert!(text.contains("\nstilebase_gate_requests 1\n"), "{text}");
     assert!(text.contains("\nstilebase_gate_requests_max 1\n"), "{text}");
     assert!(
-        text.contains("\nstilebase_gate_connections_max 2\n"),
+        text.contains("\nstilebase_gate_connections_max 4\n"),
         "{text}"
     );
     assert!(text.contains("\nstilebase_gate_websockets 0\n"), "{text}");

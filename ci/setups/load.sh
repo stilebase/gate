@@ -79,7 +79,7 @@ check "nginx: every request asked about, health always ok" "$nginx_steady" "$ONL
 check "caddy: every request asked about" "$caddy_steady" 'set(d["totals"]) == {"asked"}'
 
 echo "== a burst to 3x the cap (384 at once on 128 turns), 30 s, then back"
-# the proxies' idle pools (nginx: 16 a worker; Caddy's) below the gate's 256 connections, as README asks
+# the proxies' idle pools (nginx: 16 a worker; Caddy's) beside the burst, within the gate's 512 connections
 gate 128 256m 1048576
 control "delay_ms=200"
 (sleep 15 && docker stats --no-stream --format '{{.MemUsage}}' "$(compose ps -q stilebase-gate)" >out/mem.txt) &
@@ -152,14 +152,14 @@ echo "== a hard open-files limit of 1,024 (512 MiB: 1,877 requests wanted)"
 compose --profile two rm -sf stilebase-gate-2 >/dev/null 2>&1
 gate "" 512m 1024
 log=$(docker logs "$(compose ps -q stilebase-gate)" 2>&1)
-if echo "$log" | grep -q 'requests=128' && echo "$log" | grep -q 'raise the hard limit'; then
-  pass "128 requests at once, and the warning"
+if echo "$log" | grep -q 'requests=91' && echo "$log" | grep -q 'raise the hard limit'; then
+  pass "91 requests at once, and the warning"
 else
   fail "its start: $(echo "$log" | grep -i requests)"
 fi
 control "delay_ms=200"
 # 3x its cap, health checked all along (Caddy's every 2 s, and the loader's)
-limited=$(load --target caddy:80 --concurrency 384 --seconds 15 --health stilebase-gate:8081 --tag f)
+limited=$(load --target caddy:80 --concurrency 273 --seconds 15 --health stilebase-gate:8081 --tag f)
 check "every request asked about, health always ok" "$limited" "$ONLY_ASKED"
 gate_survived stilebase-gate
 

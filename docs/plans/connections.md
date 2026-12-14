@@ -8,10 +8,10 @@ same day), built through five review cycles that didn't converge. Release 0.1.2.
   connections back in their idle pools held every place, while their next requests waited in the listener's queue
   behind them (until nginx dropped idle ones after 60 s, then gave up at 120 s and sent the request around the gate:
   58 of 302 in the burst case). A request now takes a turn once its headers are in and gives it back when its answer
-  is sent; connections are capped apart at twice the requests (`limits::connections_for`), so a proxy's idle pool
+  is sent; connections are capped apart at four times the requests (room for a burst to three times the requests beside the proxies' idle pools: at twice, a burst still waited up to 30 s to be accepted) (`limits::connections_for`), so a proxy's idle pool
   never keeps its own requests out. `STILEBASE_MAX_REQUESTS` replaces `STILEBASE_MAX_CONNECTIONS` (never released).
-  Each request is counted with five files (its connection, an idle one, the site's, the call's, a spare): a hard
-  limit of 1,024 holds 128.
+  Each request is counted with five files (its four connections, the site's, the call's, a spare: seven): a hard
+  limit of 1,024 holds 91.
 - `/metrics` gives `stilebase_gate_requests`, `_requests_max`, `_connections`, `_connections_max`, `_websockets`;
   `/healthz`'s body `"requests": {"open", "max", "full"}`.
 

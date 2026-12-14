@@ -3,7 +3,7 @@
 //! Each request in flight holds memory and files (its connection, the site's, the call to Stilebase's). Without a cap,
 //! a flood would either use up the files (calls fail, and requests go around the gate) or the memory (the gate is
 //! killed, paid requests in flight with it). So the gate caps the requests in flight, sized to its memory: past the
-//! cap a request waits for one to finish. Connections are capped apart, at twice the requests: an idle kept-alive
+//! cap a request waits for one to finish. Connections are capped apart, at four times the requests: an idle kept-alive
 //! connection (a proxy's pool) costs little and never holds a request's place, so a proxy's idle pool can never keep
 //! its own requests out. Then the gate raises its soft open-files limit to what both need (as nginx's
 //! `worker_rlimit_nofile` does), never above the hard limit; when the hard limit holds fewer, the caps are lowered.
@@ -20,8 +20,9 @@ pub const PER_REQUEST: u64 = 128 * 1024 + 64 * 1024;
 /// The most a request's headers may take; a larger request is answered 431.
 pub const MAX_HEADERS: usize = 64 * 1024;
 
-/// Connections kept for each request in flight: its own, and one idle (a proxy's pool).
-pub const CONNECTIONS_PER_REQUEST: u64 = 2;
+/// Connections kept for each request in flight: room for a burst to three times the requests beside the proxies'
+/// idle pools, so a burst never waits to be accepted.
+pub const CONNECTIONS_PER_REQUEST: u64 = 4;
 
 /// Files for each request in flight: its connections ([`CONNECTIONS_PER_REQUEST`]), the site's, the call to
 /// Stilebase's, and one for a connect still finishing in a pool.
@@ -227,7 +228,7 @@ mod tests {
     #[test]
     fn the_queue_holds_at_least_the_cap() {
         assert_eq!(backlog(64), 1024);
-        assert_eq!(backlog(3754), 3754);
+        assert_eq!(backlog(7508), 7508);
         assert_eq!(backlog(1 << 20), 65_535);
     }
 
@@ -243,12 +244,12 @@ mod tests {
     #[test]
     fn files_and_requests_agree() {
         assert_eq!(RESERVE_FILES, 384);
-        assert_eq!(connections_for(1877), 3754);
-        assert_eq!(files_for(1877), 9769);
+        assert_eq!(connections_for(1877), 7508);
+        assert_eq!(files_for(1877), 13_523);
         assert_eq!(requests_in(files_for(1877)), 1877);
-        // the usual 1,024 holds 128 requests and 256 connections, more than the floor
-        assert_eq!(requests_in(1024), 128);
-        assert!(files_for(128) <= 1024 && files_for(129) > 1024);
+        // the usual 1,024 holds 91 requests and 364 connections, more than the floor
+        assert_eq!(requests_in(1024), 91);
+        assert!(files_for(91) <= 1024 && files_for(92) > 1024);
         assert_eq!(requests_in(300), MIN_REQUESTS); // too low: the floor, warned about at start
         assert_eq!(requests_in(10), 1);
     }
