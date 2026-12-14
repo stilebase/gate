@@ -128,7 +128,8 @@ nothing in front of the gate may cache the pages it protects.
 proxy, its call to Stilebase, the connection to your site) and doesn't raise its own limit, often 1,024: past a few
 hundred requests at once its connections fail and requests go around it. Set it high, whatever your traffic:
 `docker run --ulimit nofile=1048576`, Compose's `ulimits: { nofile: 1048576 }`, `LimitNOFILE=1048576` under systemd,
-or your container runtime's default in Kubernetes. An unused limit costs nothing.
+or, in Kubernetes, your container runtime's configuration (its default may be 1,024: containerd 2.0 and later; check
+`/proc/<gate's pid>/limits` on the node). An unused limit costs nothing.
 
 ## When something fails
 
