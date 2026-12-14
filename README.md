@@ -113,7 +113,9 @@ against the real image (`ci/setups/run.sh`: the gate up, stopped, hung, and unab
 
 - [`examples/nginx/stilebase-gate.conf`](examples/nginx/stilebase-gate.conf) (nginx 1.27.3 or later). nginx has no
   health checks of its own: run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter, so a hung gate ends
-  itself within 10 s.
+  itself within 10 s. With slow pages or many visitors at once, raise nginx's `worker_connections` and
+  `worker_rlimit_nofile` (the example's comment says how): nginx's defaults take a few hundred requests at once per
+  worker, then answer its own error.
 - [`examples/caddy/Caddyfile`](examples/caddy/Caddyfile): Caddy checks the gate every 2 s (`/healthz`, on the gate's
   health port, which Caddy must reach: never `STILEBASE_HEALTH_PORT=off` behind Caddy) and stops sending it requests
   when it fails. Only GET and HEAD go around the gate with Caddy: while the gate is down, other methods
@@ -121,6 +123,13 @@ against the real image (`ci/setups/run.sh`: the gate up, stopped, hung, and unab
 
 With either, run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter. Either way, the proxy's own timeouts must be longer than the gate's paid budget (`STILEBASE_PAID_BUDGET_MS`), and
 nothing in front of the gate may cache the pages it protects.
+
+**The gate's open-files limit.** The gate holds up to three files for each request at once (the connection from your
+proxy, its call to Stilebase, the connection to your site) and doesn't raise its own limit, often 1,024: past a few
+hundred requests at once its connections fail and requests go around it. Set it high, whatever your traffic:
+`docker run --ulimit nofile=1048576`, Compose's `ulimits: { nofile: 1048576 }`, `LimitNOFILE=1048576` under systemd,
+or, in Kubernetes, your container runtime's configuration (its default may be 1,024: containerd 2.0 and later; check
+`/proc/<gate's pid>/limits` on the node). An unused limit costs nothing.
 
 ## When something fails
 
