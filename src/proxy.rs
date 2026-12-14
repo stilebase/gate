@@ -28,6 +28,7 @@ use crate::config::{Config, Fault};
 use crate::gate::{Check, Gate};
 use crate::health::{self, Health, SELF_CHECK_HEADER};
 use crate::keys;
+use crate::limits;
 use crate::protocol::{
     body_allowed, gate_failed, not_payable, unknown_payment, unreachable, GateRequest, Headers,
     Respond, UNKNOWN_RETRY,
@@ -111,6 +112,9 @@ pub struct Proxy {
     upstream: Upstream,
     /// The bytes of paid answers held at once, counted as they're read.
     holding: Arc<Semaphore>,
+    /// Connections served at once (`STILEBASE_MAX_CONNECTIONS`, `limits.rs`), switched ones included: past it new
+    /// ones wait to be accepted.
+    connections: Arc<Semaphore>,
     /// Connections switched to another protocol: told to close when the drain ends, counted until they do.
     switched: Switched,
 }
@@ -439,6 +443,12 @@ async fn serve(
     let proxy = Arc::new(Proxy {
         upstream: upstream_client(&config),
         holding: Arc::new(Semaphore::new(units as usize)),
+        connections: Arc::new(Semaphore::new(
+            config
+                .max_connections
+                .unwrap_or(limits::UNKNOWN_MEMORY_CONNECTIONS as usize)
+                .clamp(1, Semaphore::MAX_PERMITS),
+        )),
         switched: Switched {
             open: Open(open.clone()),
             close,
@@ -448,7 +458,7 @@ async fn serve(
         gate,
         health,
     });
-    let accept = |stream: tokio::net::TcpStream, peer: SocketAddr| {
+    let accept = |stream: tokio::net::TcpStream, peer: SocketAddr, room: OwnedSemaphorePermit| {
         let _ = stream.set_nodelay(true);
         keep_alive(&stream);
         let serving = proxy.clone();
@@ -459,12 +469,14 @@ async fn serve(
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(proxy.config.idle_timeout)
+            .max_buf_size(limits::MAX_HEADERS)
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades();
         let held = Open(open.clone());
         let mut stop = stop.clone();
         tokio::spawn(async move {
             let _held = held;
+            let _room = room;
             tokio::pin!(connection);
             tokio::select! {
                 _ = connection.as_mut() => return,
@@ -476,8 +488,8 @@ async fn serve(
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((stream, peer)) => accept(stream, peer),
+            (room, accepted) = room_then_accept(&proxy.connections, &listener) => match accepted {
+                Ok((stream, peer)) => accept(stream, peer, room),
                 Err(error) => {
                     proxy.gate.report(&format!("accepting a connection failed: {error}"));
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -500,8 +512,8 @@ async fn serve(
         tokio::pin!(until);
         loop {
             tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, peer)) => accept(stream, peer),
+                (room, accepted) = room_then_accept(&proxy.connections, &listener) => match accepted {
+                    Ok((stream, peer)) => accept(stream, peer, room),
                     Err(error) => {
                         proxy.gate.report(&format!("accepting a connection failed: {error}"));
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -525,6 +537,23 @@ async fn serve(
         // they close at once on being told; a moment for them to go
         let _ = tokio::time::timeout(Duration::from_secs(1), all_closed.recv()).await;
     }
+}
+
+/// A connection's room (waiting while every one is taken: new connections wait in the listener's queue), then the
+/// connection.
+async fn room_then_accept(
+    connections: &Arc<Semaphore>,
+    listener: &tokio::net::TcpListener,
+) -> (
+    OwnedSemaphorePermit,
+    std::io::Result<(tokio::net::TcpStream, SocketAddr)>,
+) {
+    let room = connections
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("never closed");
+    (room, listener.accept().await)
 }
 
 /// A payment header, also as spelled with underscores (`X_Payment`), which many servers read as the same header.
@@ -1157,9 +1186,16 @@ impl Proxy {
             headers.insert(header::UPGRADE, protocol);
         }
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        // a joined connection outlives its HTTP one: it takes a room of its own, or isn't joined
+        let Ok(room) = self.connections.clone().try_acquire_owned() else {
+            self.gate
+                .report("every connection's room is taken: a WebSocket switch answered 503");
+            return failed(false);
+        };
         let switched = self.switched.clone();
         tokio::spawn(async move {
             let _open = switched.open;
+            let _room = room;
             let (Ok(visitor), Ok(site)) = (visitor_side.await, site_side.await) else {
                 return;
             };

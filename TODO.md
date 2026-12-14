@@ -39,8 +39,12 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   gets a page free. The cost: a gate bug triggered by an answer Stilebase sends would answer `503` until fixed.
   Telling the two apart needs the crash caught inside the decision, around the reading of Stilebase's answer alone;
   worth it only if such a crash is ever seen.
-- **A cap on joined WebSocket connections:** each holds two sockets until it closes or goes idle
-  (`STILEBASE_IDLE_TIMEOUT_S`); no limit on how many at once yet.
+- **A connection being read counts as one file, a WebSocket as two, but each takes a whole connection's room**
+  (`STILEBASE_MAX_CONNECTIONS`, sized for three files): sites with many idle keep-alive connections could serve more
+  at once. Waits: a measure of a busy site's mix.
+- **Kernel socket buffers aren't capped:** the 128 KiB a connection is sized for covers what's usual; a slow reader
+  of a large page can grow a socket's buffers past it (the kernel's autotuning). Waits: a slow-reader test watching
+  memory.stat's `sock`.
 - **Caddy takes out a gate too busy to answer its check** (`/healthz`, whose self-check allows 1 s): during
   a flood, requests then reach the site without the gate. The proxy plan accepts this (its "Overload": never breaking
   the site wins; a rate limit in front is the answer, and `examples/caddy/Caddyfile` says so). Worth revisiting with

@@ -1,35 +1,65 @@
-//! The gate's open-files limit: each request in flight holds up to three connections (the proxy's, the call to
-//! Stilebase, the one to the site), and the usual soft limit of 1,024 runs out at a few hundred requests at once,
-//! when requests go around the gate. At start the gate raises its soft limit towards its hard limit, as nginx's
-//! `worker_rlimit_nofile` does, but no further than its memory holds: the limit is also the gate's only cap on
-//! connections at once, and past it new connections wait to be accepted (as they did at 1,024) instead of the gate
-//! running out of memory and dropping every request in flight, paid ones included. The hard limit stays the system's.
+//! How many connections the gate serves at once, and the open-files limit they need.
+//!
+//! Each connection in flight holds up to three files (the proxy's, the call to Stilebase, the one to the site) and
+//! some memory. Without a cap, a flood would either use up the files (calls fail, and requests go around the gate)
+//! or the memory (the gate is killed, paid requests in flight with it). So the gate caps connections at once, as
+//! nginx's `worker_connections` does, sized to its memory: past the cap new connections wait to be accepted. Then it
+//! raises its soft open-files limit to what the cap needs (as nginx's `worker_rlimit_nofile` does), never above the
+//! hard limit; when the hard limit holds fewer, the cap is lowered to fit.
 
 use std::io;
 
-/// Never above this: Linux refuses a soft limit above `fs.nr_open` (1,048,576 by default), and an unlimited hard
-/// limit can't be the soft one.
-pub const CEILING: u64 = 1 << 20;
+use crate::config::Memory;
 
-/// The memory each open file is given: a request in flight costs about 57 KB and holds up to three.
-pub const MEMORY_PER_FILE: u64 = 64 * 1024;
+/// The memory a connection is given: its headers (at most [`MAX_HEADERS`]), a request's buffers (about 57 KB measured)
+/// and its sockets' kernel buffers.
+pub const PER_CONNECTION: u64 = 128 * 1024;
 
-/// The floor of the memory-sized ceiling, for small or unreadable memory: what the gate safely held before.
-pub const FLOOR: u64 = 4096;
+/// The most a request's headers may take; a larger request is answered 431.
+pub const MAX_HEADERS: usize = 64 * 1024;
 
-/// The most the memory holds ([`MEMORY_PER_FILE`] each), between [`FLOOR`] and [`CEILING`]; [`FLOOR`] when the
-/// memory can't be read.
-pub fn memory_ceiling(memory: Option<u64>) -> u64 {
-    memory.map_or(FLOOR, |bytes| {
-        (bytes / MEMORY_PER_FILE).clamp(FLOOR, CEILING)
+/// Files a connection holds at most.
+pub const FILES_PER_CONNECTION: u64 = 3;
+
+/// Files kept for everything else: the listeners, the health checks, logs, name lookups, key files.
+pub const RESERVE_FILES: u64 = 64;
+
+/// The cap's bounds.
+pub const MIN_CONNECTIONS: u64 = 64;
+pub const MAX_CONNECTIONS: u64 = 65_536;
+
+/// Where the memory can't be read.
+pub const UNKNOWN_MEMORY_CONNECTIONS: u64 = 1024;
+
+/// Connections at once for this much memory: what's left after the paid answers' budget (`hold_budget`, counted up to
+/// half the memory), at [`PER_CONNECTION`] each. With no memory limit the host is shared with the site, so only a
+/// quarter of it counts (and the default budget, a quarter of the host's, is half of that).
+pub fn connections_for(memory: Memory, hold_budget: u64) -> u64 {
+    let available = match (memory.limit, memory.host) {
+        (Some(_), _) => memory.usable(),
+        (None, host) => host.map(|bytes| bytes / 4),
+    };
+    available.map_or(UNKNOWN_MEMORY_CONNECTIONS, |bytes| {
+        let left = bytes - hold_budget.min(bytes / 2);
+        (left / PER_CONNECTION).clamp(MIN_CONNECTIONS, MAX_CONNECTIONS)
     })
 }
 
-/// What the soft limit should become, or None to leave it: never lowered, never above the hard limit or `ceiling`
-/// ([`memory_ceiling`]).
-pub fn target(soft: u64, hard: u64, ceiling: u64) -> Option<u64> {
-    let wanted = hard.min(ceiling.min(CEILING));
-    (wanted > soft).then_some(wanted)
+/// The open files `connections` need.
+pub fn files_for(connections: u64) -> u64 {
+    connections * FILES_PER_CONNECTION + RESERVE_FILES
+}
+
+/// The connections `files` hold (at least one).
+pub fn connections_in(files: u64) -> u64 {
+    (files.saturating_sub(RESERVE_FILES) / FILES_PER_CONNECTION).max(1)
+}
+
+/// What the soft limit should become for `wanted` files, or None to leave it: never lowered, never above the hard
+/// limit.
+pub fn target(soft: u64, hard: u64, wanted: u64) -> Option<u64> {
+    let raised = wanted.min(hard);
+    (raised > soft).then_some(raised)
 }
 
 /// The limits as (soft, hard).
@@ -46,74 +76,143 @@ pub fn current() -> io::Result<(u64, u64)> {
     Ok((limit.rlim_cur as u64, limit.rlim_max as u64))
 }
 
-/// Raises the soft limit as far as [`target`] says, for `memory` bytes; answers the soft limit in force afterwards
-/// (the old one when the system refuses, with the error).
+/// What [`prepare`] settled on.
+#[derive(Debug)]
+pub struct Prepared {
+    /// The soft open-files limit in force.
+    pub files: u64,
+    /// Connections served at once: what was wanted, or fewer when the files hold fewer.
+    pub connections: u64,
+    /// Why the limit couldn't be read or raised.
+    pub error: Option<io::Error>,
+}
+
+/// Raises the soft open-files limit for `wanted` connections and answers the connections the limit then holds.
 #[allow(clippy::unnecessary_cast)]
-pub fn raise(memory: Option<u64>) -> (u64, Option<io::Error>) {
+pub fn prepare(wanted: u64) -> Prepared {
     let (soft, hard) = match current() {
         Ok(limits) => limits,
-        Err(error) => return (0, Some(error)),
+        // unknown: assume the usual 1,024
+        Err(error) => {
+            return Prepared {
+                files: 1024,
+                connections: wanted.min(connections_in(1024)),
+                error: Some(error),
+            }
+        }
     };
-    let Some(wanted) = target(soft, hard, memory_ceiling(memory)) else {
-        return (soft, None);
-    };
-    let limit = libc::rlimit {
-        rlim_cur: wanted as libc::rlim_t,
-        rlim_max: hard as libc::rlim_t,
-    };
-    // SAFETY: setrlimit only reads the struct it's given, which lives for the call.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
-        return (soft, Some(io::Error::last_os_error()));
+    let mut files = soft;
+    let mut error = None;
+    if let Some(raised) = target(soft, hard, files_for(wanted)) {
+        let limit = libc::rlimit {
+            rlim_cur: raised as libc::rlim_t,
+            rlim_max: hard as libc::rlim_t,
+        };
+        // SAFETY: setrlimit only reads the struct it's given, which lives for the call.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == 0 {
+            files = raised;
+        } else {
+            error = Some(io::Error::last_os_error());
+        }
     }
-    (wanted, None)
+    Prepared {
+        files,
+        connections: wanted.min(connections_in(files)),
+        error,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
 
-    #[test]
-    fn raises_to_the_hard_limit_when_the_memory_holds_it() {
-        assert_eq!(target(1024, 524_288, CEILING), Some(524_288));
+    fn limited(limit: u64, host: u64) -> Memory {
+        Memory {
+            limit: Some(limit),
+            host: Some(host),
+        }
     }
 
     #[test]
-    fn never_above_what_the_memory_holds() {
-        // 512 MiB: 8,192 files, about 2,700 requests at once
-        assert_eq!(memory_ceiling(Some(GIB / 2)), 8192);
+    fn connections_are_sized_to_the_memory_left_after_paid_answers() {
+        // 512 MiB, a quarter for paid answers: 384 MiB at 128 KiB
         assert_eq!(
-            target(1024, 524_288, memory_ceiling(Some(GIB / 2))),
-            Some(8192)
+            connections_for(limited(512 * MIB, 64 * GIB), 128 * MIB),
+            3072
         );
-        assert_eq!(memory_ceiling(Some(8 * GIB)), 131_072);
-        assert_eq!(memory_ceiling(Some(64 * 1024 * 1024)), FLOOR); // tiny: what it held safely before
-        assert_eq!(memory_ceiling(None), FLOOR); // unreadable
-        assert_eq!(memory_ceiling(Some(1 << 40)), CEILING);
+        assert_eq!(connections_for(limited(4 * GIB, 64 * GIB), GIB), 24_576);
     }
 
     #[test]
-    fn never_above_the_ceiling() {
-        assert_eq!(target(1024, u64::MAX, u64::MAX), Some(CEILING)); // an unlimited hard limit
-        assert_eq!(target(1024, 4 * CEILING, CEILING), Some(CEILING));
+    fn a_limit_above_the_host_counts_as_the_host() {
+        assert_eq!(
+            connections_for(limited(16 * GIB, 8 * GIB), 2 * GIB),
+            connections_for(limited(8 * GIB, 8 * GIB), 2 * GIB)
+        );
     }
 
     #[test]
-    fn never_lowers() {
-        assert_eq!(target(65_536, 65_536, CEILING), None);
-        assert_eq!(target(2 * CEILING, 4 * CEILING, CEILING), None); // set higher by its owner: kept
-        assert_eq!(target(16_384, 524_288, 8192), None); // set by its owner above what the memory suggests: kept
-        assert_eq!(target(1024, 512, CEILING), None);
+    fn without_a_limit_only_a_quarter_of_the_host_counts() {
+        let shared = Memory {
+            limit: None,
+            host: Some(64 * GIB),
+        };
+        // 16 GiB counted, 4 GiB of it for paid answers
+        assert_eq!(connections_for(shared, 4 * GIB), MAX_CONNECTIONS);
+        let small = Memory {
+            limit: None,
+            host: Some(2 * GIB),
+        };
+        assert_eq!(connections_for(small, 128 * MIB), 3072);
+        // the default budget, a quarter of the host's: half of the quarter counted
+        assert_eq!(connections_for(small, 512 * MIB), 2048);
     }
 
     #[test]
-    fn raising_leaves_at_least_what_was_there() {
-        let (before, hard) = current().expect("the limits");
-        let (after, error) = raise(Some(GIB));
-        assert!(error.is_none() || after == before, "{error:?}");
+    fn the_cap_stays_within_its_bounds() {
+        assert_eq!(connections_for(limited(64 * MIB, GIB), 16 * MIB), 384);
+        assert_eq!(
+            connections_for(limited(8 * MIB, GIB), 2 * MIB),
+            MIN_CONNECTIONS
+        );
+        assert_eq!(connections_for(limited(GIB, GIB), 2 * GIB), 4096); // a budget above the memory: half kept
+        assert_eq!(
+            connections_for(limited(1 << 40, 1 << 40), GIB),
+            MAX_CONNECTIONS
+        );
+        assert_eq!(
+            connections_for(Memory::default(), GIB),
+            UNKNOWN_MEMORY_CONNECTIONS
+        );
+    }
+
+    #[test]
+    fn files_and_connections_agree() {
+        assert_eq!(files_for(3072), 9280);
+        assert_eq!(connections_in(files_for(3072)), 3072);
+        assert_eq!(connections_in(1024), 320); // the usual soft limit
+        assert_eq!(connections_in(10), 1);
+    }
+
+    #[test]
+    fn the_soft_limit_is_raised_to_what_is_wanted_never_lowered_never_above_hard() {
+        assert_eq!(target(1024, 524_288, 9280), Some(9280));
+        assert_eq!(target(1024, 4096, 9280), Some(4096));
+        assert_eq!(target(1_048_576, 1_048_576, 9280), None); // set higher by its owner: kept, the cap bounds use
+        assert_eq!(target(1024, 512, 9280), None);
+    }
+
+    #[test]
+    fn preparing_never_promises_more_connections_than_the_files_hold() {
+        let (before, _) = current().expect("the limits");
+        let prepared = prepare(3072);
+        let (after, _) = current().expect("the limits");
         assert!(after >= before);
-        assert!(after <= hard.max(before));
-        assert_eq!(current().expect("the limits").0, after);
+        assert_eq!(prepared.files, after);
+        assert!(prepared.connections <= 3072);
+        assert!(files_for(prepared.connections) <= after.max(files_for(1)));
     }
 }

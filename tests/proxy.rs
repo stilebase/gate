@@ -2804,3 +2804,74 @@ async fn a_101_to_a_paid_request_that_didnt_ask_is_the_payments_503() {
         "{answer}"
     );
 }
+
+#[tokio::test]
+async fn past_the_connection_cap_a_connection_waits_until_one_closes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let site = site().await;
+    let gate = gate_with(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[("STILEBASE_MAX_CONNECTIONS", "1")],
+        std::future::pending(),
+    )
+    .await;
+    // the one room taken by a connection that sends nothing yet
+    let first = tokio::net::TcpStream::connect(gate).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut second = tokio::net::TcpStream::connect(gate).await.unwrap();
+    second
+        .write_all(b"GET / HTTP/1.1\r\nhost: shop.example.com\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    let waited =
+        tokio::time::timeout(Duration::from_millis(500), second.read_to_end(&mut answer)).await;
+    assert!(waited.is_err(), "served past the cap");
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(5), second.read_to_end(&mut answer))
+        .await
+        .expect("served once the room is free")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"));
+}
+
+#[tokio::test]
+async fn headers_past_their_limit_are_431_and_never_reach_the_site() {
+    let site = site().await;
+    let gate = gate("", &closed_port().await, &site.url()).await;
+    let request = format!(
+        "GET / HTTP/1.1\r\nhost: shop.example.com\r\nx-big: {}\r\nconnection: close\r\n\r\n",
+        "a".repeat(4 * stilebase_gate::limits::MAX_HEADERS)
+    );
+    // the gate answers and closes while the headers are still coming: the rest of the write may be refused
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(gate).await.unwrap();
+    let _ = stream.write_all(request.as_bytes()).await;
+    let mut answer = vec![0; 64];
+    let read = stream.read(&mut answer).await.unwrap_or(0);
+    let answer = String::from_utf8_lossy(&answer[..read]).into_owned();
+    assert!(answer.starts_with("HTTP/1.1 431"), "{answer}");
+    assert!(site.calls("/").is_empty());
+}
+
+#[test]
+fn the_connection_cap_must_be_a_number_in_range() {
+    for bad in ["0", "-1", "lots", "1048577"] {
+        let env: HashMap<&str, String> = HashMap::from([
+            ("STILEBASE_UPSTREAM", "http://127.0.0.1:3000".to_string()),
+            ("STILEBASE_MAX_CONNECTIONS", bad.to_string()),
+        ]);
+        assert!(
+            Config::from(|name| env.get(name).cloned()).is_err(),
+            "{bad}"
+        );
+    }
+    let env: HashMap<&str, String> = HashMap::from([
+        ("STILEBASE_UPSTREAM", "http://127.0.0.1:3000".to_string()),
+        ("STILEBASE_MAX_CONNECTIONS", "2000".to_string()),
+    ]);
+    let config = Config::from(|name| env.get(name).cloned()).unwrap();
+    assert_eq!(config.max_connections, Some(2000));
+}

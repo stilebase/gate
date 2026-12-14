@@ -481,6 +481,11 @@ fn epoch_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+/// The most calls to Stilebase under way at once, from one gate: a flood of visitors never becomes a flood of
+/// connections to Stilebase.
+pub const MAX_CALLS: usize = 256;
+static CALLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CALLS);
+
 fn https_client() -> HttpsClient {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
@@ -493,6 +498,7 @@ fn https_client() -> HttpsClient {
         .wrap_connector(http);
     Client::builder(TokioExecutor::new())
         .pool_idle_timeout(KEEP_ALIVE)
+        .pool_max_idle_per_host(MAX_CALLS)
         .pool_timer(TokioTimer::new())
         .build(https)
 }
@@ -503,7 +509,11 @@ async fn call_with_headers(
     client: HttpsClient,
     request: Option<http::Request<Full<Bytes>>>,
 ) -> Option<(u16, Option<String>, Value)> {
-    let answer = client.request(request?).await.ok()?;
+    let request = request?;
+    // the calls under way at once, each a connection to Stilebase: past it, a call waits within its caller's time
+    // limit (whose expiry is what a slow Stilebase gives)
+    let _turn = CALLS.acquire().await.ok()?;
+    let answer = client.request(request).await.ok()?;
     let status = answer.status().as_u16();
     let retry_after = answer
         .headers()
