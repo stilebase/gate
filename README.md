@@ -122,48 +122,22 @@ nothing in front of the gate may cache the pages it protects.
 
 **A restarter.** `STILEBASE_WATCHDOG_EXIT=1` with a restart policy (Docker's `--restart unless-stopped`, Compose's
 `restart: unless-stopped`) restarts a gate whose loop stalled. It can't restart a gate that is stopped whole (a
-paused container, a frozen process): that one never exits, and Docker doesn't restart a container for being
-unhealthy. Behind nginx, which keeps sending it requests, the site then waits on it. A restarter that covers it:
+frozen process, a container paused by something other than you): that one never exits, and Docker doesn't restart a
+container for being unhealthy. Behind nginx, which keeps sending it requests, the site then waits on it. A restarter
+that covers it:
 
 - checks `/healthz/live` from outside the container, over the network, with a short timeout of its own (2-3 s): a
   frozen gate still accepts the connection and never answers, and Docker neither runs the image's `HEALTHCHECK` nor
   allows `docker exec` while a container is paused, so its health status can't be relied on;
 - restarts only after about a minute of failures in a row: `/healthz/live` also fails while the gate is so overloaded
-  that its loop is more than 5 s behind, though it still finishes answers, and that gate must not be cut off;
-- unpauses it first, and restarts it with a stop timeout of the paid budget plus 5 s (`docker restart -t 30` with the
-  default budget), so a gate that was only slow still finishes the paid answers it holds;
-- leaves alone a gate it hasn't seen answering since it last started (one still starting).
+  that its loop is more than 5 s behind, though it still finishes answers;
+- acts only on a gate Docker reports as running, never on one stopped on purpose (`docker stop`), and gives the
+  restart the full stop time above (`docker restart -t <stop time>`), so a gate that was only slow still finishes the
+  paid answers it holds;
+- gives a gate that has just started a few minutes before counting its failures.
 
-Caddy takes such a gate out by its own checks, but a restarter brings it back.
-
-**Kubernetes.** Run the gate as a sidecar in the site's pod:
-
-- the Service (or Ingress) sends traffic to the gate's port (`STILEBASE_LISTEN`, 8080), never the app's, and the
-  gate's `STILEBASE_UPSTREAM` is the app on `localhost`; the app's own port is on no Service or Ingress, or every
-  request goes around the gate;
-- the gate's ports (8080, 8081) are free in the pod, the probes use the health port (`STILEBASE_HEALTH_PORT`), and the
-  health checks listen on the pod's address (not `STILEBASE_HEALTH_LISTEN=127.0.0.1`: the kubelet can't reach it);
-- the pod's `terminationGracePeriodSeconds` is at least the stop time below, and the app keeps serving until the gate
-  has stopped (a `preStop` sleep of that long on the app's container), since the gate's drain still sends requests
-  to it.
-
-```yaml
-livenessProbe:
-  httpGet: { path: /healthz/live, port: 8081 }
-  timeoutSeconds: 5
-  periodSeconds: 10
-  failureThreshold: 6              # a minute behind, never a passing overload
-  terminationGracePeriodSeconds: 30  # the paid budget + 5 s, not the pod's: a stuck gate is back in about 90 s
-readinessProbe:
-  httpGet: { path: /healthz/ready, port: 8081 }
-  timeoutSeconds: 5
-  periodSeconds: 10
-  failureThreshold: 6
-```
-
-`/healthz/ready` fails while the loop is more than 5 s behind, like `/healthz/live`, and a pod that isn't ready
-leaves the Service with its app, since nothing in Kubernetes goes around the gate: the readiness probe's minute keeps
-a passing overload from taking every replica out at once.
+Caddy takes such a gate out by its own checks, but a restarter brings it back. An overload lasting more than that
+minute is restarted too (TODO.md).
 
 ## When something fails
 

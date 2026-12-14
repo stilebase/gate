@@ -13,6 +13,16 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
 - **Capture** (SPEC section 9, AgentView): ignored until then, as SPEC allows.
 - **Health, later:** an opt-in restarter for Docker and Compose (a frozen process stops its own watchdog), and a test
   that runs the binary out of file descriptors.
+- **A live check that knows about progress:** `/healthz/live` fails once the loop is 5 s behind, even while answers
+  still finish (the watchdog spares such a gate). A restarter or a Kubernetes liveness probe on it restarts a gate
+  overloaded for longer than its threshold, every replica at once in a long flood. Fail it only when the loop is
+  behind and no answer finished. Waits: a gate change and a release; the README's restarter waits a minute meanwhile.
+- **A Kubernetes guide:** the gate as an ordinary container in the site's pod (not a native sidecar, which stops after
+  the app); the Service's `targetPort` on the gate, the app bound to localhost; `STILEBASE_DRAIN_IDLE_S` for the
+  endpoints' delay and a `preStop` on the app so it outlives the gate's drain; the pod's grace at the full stop time
+  and the liveness probe's own grace; readiness failing the pod out with its app (nothing goes around the gate); the
+  visitor's address through an Ingress (`STILEBASE_TRUSTED_PROXIES`, `externalTrafficPolicy: Local`); `[::]` on IPv6
+  clusters. Waits: tested in a cluster before it's published, after the progress-aware live check.
 - **The watchdog on by default:** it now ends the process only when no answer finished for 10 s. Whether that's safe as the default is decided after a load test of the proxy.
 - **A crash handling Stilebase's answer is 503, not a pass** (decided in slice 4a's review): the gate's own code
   while deciding, Stilebase's answer included, answers `503` when it crashes, so a request crafted to crash it never
