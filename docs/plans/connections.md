@@ -1,140 +1,126 @@
-# Connections at once: a cap that can't be held full, and the open files to match
+# Connections at once: a gate that never falls over, scaled out by adding gates
 
-**Status:** built on `feature/raise-nofile` (approved December 14, 2026), without reclaiming (decided the same day,
-after three review cycles). Release 0.1.2.
+**Status:** revised plan, December 14, 2026, waiting for approval. It replaces the first plan (approved the same
+day), built on `feature/raise-nofile` through five review cycles that didn't converge. Release 0.1.2.
 
-**As built, where it differs:**
-- **No reclaiming (section 2's "Reclaiming" and "Timeouts tightened under pressure" left out).** Three reviews showed
-  each way of closing connections to make room either loses a request already on its way (a front proxy then sends
-  it around the gate) or lets connections hold the gate full. Without it, connections that do nothing can hold
-  every place until their timeouts (`STILEBASE_IDLE_TIMEOUT_S`); then `/healthz` fails after 10 s full
-  (`"overloaded"`), so a proxy that checks it routes around the gate, the site staying up: what a gate out of files
-  did before the cap, but never out of memory. Reclaiming waits for a load-test rig (TODO.md).
-- The listener's queue is sized to the cap (`limits::backlog`), within `net.core.somaxconn`.
-- Only decisions wait for a turn: settings, enrolling and settling never do (a few a site; settles are payments
-  already made, bounded by the hold budget). A decision that ran out of the time its wait for a turn left it never
-  counts against Stilebase; one that failed (refused, unreadable) does.
-- The health checks time a connection accepted and waiting for a place: connections wait "without a break" until one
-  finds a place free at once, so places freeing one by one under a steady queue still count as full, and a gate
-  whose places are held while nobody waits (a proxy's idle pooled connections) is never called overloaded.
-- The file reserve counts what can be open: two files for each call, never more calls than connections, and the
-  health port's usual 64 checks, so a hard limit of 1,024 holds 166 connections.
-- The site client keeps hyper's own buffer limit: a 64 KiB one broke answers with large headers.
-- A low open-files limit (the usual 1,024 hard) still gets 64 connections, below the reserve's worst case, with the
-  warning at start.
-- `STILEBASE_MAX_CALLS` sets the call cap (256).
+## What went wrong with the first plan
 
-## Why
+It tried to make **one gate** survive any load by itself: closing connections to make room, a cap on the calls to
+Stilebase, a health check that fails when the gate is full. Every one of those is the gate deciding something under
+overload, and each decision had a way to go wrong:
 
-A gate 0.1.1 has no cap on the connections it serves at once. The open-files limit (often 1,024) acts as one by
-accident:
-- Past a few hundred requests at once, its calls to Stilebase and its connections to the site fail. Requests then go
-  around the gate: through nginx's `@stilebase_unreachable`, Caddy's health check, or a CDN's failover.
-- Raising the limit alone, as the README advised, swaps that for running out of memory. The gate is then killed with
-  every request in flight, paid ones included.
+| Mechanism | What the reviews found |
+| --- | --- |
+| Closing idle connections to make room | Closes one as its request arrives: the proxy in front sends that request around the gate |
+| A cap on calls to Stilebase | A request with no turn passes unasked: 300 requests at once read free. A hung Stilebase no longer opens the breaker. Slow paid checks hold every turn |
+| `/healthz` fails when full | Stays failed after one burst; the proxy in front then sends everything around a gate that's fine. With several gates, taking a full one out fills the others |
 
-A plain cap, tried on `feature/raise-nofile`, isn't enough either:
-- **Idle connections can hold it full.** A connection that sends nothing keeps its place for 150 s, and an open
-  WebSocket keeps it until it closes. A few thousand such connections stop the gate taking any new one.
-- **The health check waits in the same queue.** Caddy's `/healthz` self-check queues behind everyone, so Caddy takes
-  a working gate out.
+## The idea now
 
-nginx solves this with `worker_connections` plus reclaiming idle connections when it runs short. The gate needs the
-same.
+**With autoscaling, a gate doesn't have to survive overload. It has to do three things:**
+
+1. **Never fall over.** A fixed cap on connections, sized to its memory. Past it, connections wait; nothing else
+   changes. No request is ever treated differently because the gate is busy.
+2. **Say how full it is.** A number the autoscaler reads, so more gates come before the cap is reached.
+3. **Leave cleanly** when the autoscaler removes it: finish what's in flight, lose nothing.
+
+Everything the gate did *about* overload goes. Below the cap a 0.1.2 gate behaves exactly as 0.1.1 does: every
+request is asked about, the breaker counts as before. The cap is only the wall that the open-files limit was by
+accident, put at the right height (2,688 connections for 512 MiB, where 0.1.1 has about 340) and made of something
+that doesn't break.
+
+**What gives when every gate is full and new ones haven't started yet:** connections wait in the listener's queue;
+when the proxy in front gives up waiting, it does what the owner configured it to do when the gate can't be reached
+(the way around, for page reads). That's what 0.1.1 does past 340 requests, now past the whole fleet's capacity and
+only until the autoscaler catches up. It's stated in the README, not hidden.
 
 ## Design
 
-### 1. A budget, worked out once at start (`limits.rs`)
+### 1. The cap (kept from the branch)
 
-**Memory.**
-- The memory counted is `min(cgroup limit, host)`. With no limit, it's a quarter of the host's (the site shares it).
-- From that, take a fixed baseline (32 MiB: runtime, binary, caches) and the Stilebase calls' share (`MAX_CALLS` ×
-  64 KiB).
-- Take the hold budget, counted up to half of what's left.
-- The rest goes to connections at **128 KiB each**. That covers at most 64 KiB of headers (`431` past it), the site
-  client's buffers (also capped at 64 KiB, `http1_max_buf_size`), and usual socket buffers.
-- The cap is bounded to 64–65,536 connections. `STILEBASE_MAX_CONNECTIONS` overrides it.
+- Sized once at start from the memory (`limits.rs`), `STILEBASE_MAX_CONNECTIONS` overrides, logged at start.
+- Each connection takes a place before it's accepted; past the cap, connections wait in the listener's queue (sized
+  to the cap).
+- **Place first, then accept** (as before cycle 4). The gate never holds an accepted connection it can't serve, so a
+  shutdown or drain can't drop one.
+- Request headers limited to 64 KiB (`431`).
+- A WebSocket keeps its connection's place; at most half the places are WebSockets (past that `503` with
+  `Retry-After`, before the site sees the switch).
 
-**Open files.**
-- Needed: three per connection, plus the health port's worst case (2 × 256), plus `MAX_CALLS` × 2 Stilebase sockets,
-  plus 64 for everything else.
-- The soft limit is raised to that, never above the hard limit and never lowered.
-- When the hard limit holds less, the cap shrinks to fit and the log says how to raise it.
+### 2. No cap on calls to Stilebase (removed)
 
-**The log at start.** One line with the memory counted, the cap, the open files, and why when shrunk.
+- `STILEBASE_MAX_CALLS`, the turns and the "queued miss" logic all go. `gate.rs` returns to 0.1.1's calls: every
+  request that should be asked is asked; every failure counts against the breaker.
+- The calls are bounded by the connection cap instead: a connection has one request at a time, so one call. The
+  memory and open files are sized for that: **each connection is counted with its call** (128 KiB + 64 KiB, and 4
+  files: visitor, site, Stilebase, one spare for a connect still finishing).
+- Protecting Stilebase's API from a flood is the API's job (it scales and rate-limits); the gate already handles its
+  `429`/`503` (the breaker, fail open).
 
-### 2. Places, and reclaiming idle ones (`proxy.rs`)
+### 3. Health: alive or not, nothing else
 
-**Each connection takes a place before it's accepted.** While every place is taken, new connections wait in the
-listener's queue.
+- `/healthz` fails only when the gate's loop doesn't answer (the self-check through the internal listener, kept from
+  the branch, so the check never waits behind visitors). **A full gate is healthy.** The "overloaded" failure and
+  its timer go.
+- The file reserve counts 4 files per health check (the check's connection, the self-check's two ends, the upstream
+  check), 64 at once.
 
-**A connection is idle while:**
-- it has sent no request yet;
-- it's keep-alive between requests;
-- it's a WebSocket where nothing moved.
+### 4. The number for the autoscaler (new, small)
 
-**Reclaiming.** When places run short (under 10% free), the accept loop closes the longest-idle connections, oldest
-first, to free places. A request in progress is never closed, and neither is a paid request.
+- `/healthz`'s body: `"connections": {"open": 1830, "max": 2688}`.
+- `GET /metrics` on the health port, Prometheus text: `stilebase_gate_connections`,
+  `stilebase_gate_connections_max`, `stilebase_gate_websockets`. Three gauges, written by hand, no new dependency.
+- README, "Running more than one gate":
+  - scale out on **connections ÷ max above 60%** (or on CPU where that's all the platform offers);
+  - balance by **least connections**, not round robin, so a new gate takes the load at once;
+  - scale-in: the platform sends `SIGTERM`; the gate drains (`STILEBASE_DRAIN_S`, already there). Set the platform's
+    grace period above it;
+  - the proxy's pool of kept-alive connections to each gate must stay well below the gate's cap (they hold places
+    while idle);
+  - a Kubernetes HPA example and an ECS target-tracking example.
 
-**Timeouts tightened under pressure.**
-- A connection's first request must arrive within 10 s while places are short (150 s otherwise, as now).
-- An idle keep-alive connection closes at once.
+### 5. Idle and slow connections: the proxy in front's job
 
-**WebSockets.**
-- A WebSocket keeps its HTTP connection's place; it never takes a second one.
-- At most half the places may be WebSockets. Past that, a switch is refused before the request reaches the site
-  (`503`, `Retry-After`), so the site's handler never opens and is dropped.
+The gate always runs behind the owner's nginx, Caddy or load balancer (SPEC.md section 12). That proxy opens a
+connection to the gate only when it has a request to send, and absorbs slow clients itself. So connections that do
+nothing reach the gate only as the proxy's own kept-alive pool, which the owner sizes. The gate closes nothing to
+make room. README says so, and that the proxy port must not be reachable from the internet directly.
 
-**The 101 race.** The place is handed over in the connection's own slot (a `oneshot` the service takes), so a
-switch never fails for want of a second place.
+## Proof: measured, not reviewed on paper
 
-### 3. The health check outside the queue (`health.rs`)
+Five reviews argued about races nobody had measured. This time the load cases are part of the build, in
+`ci/setups` (real nginx and Caddy from `examples/` in front of the real image, the test site, the fake Stilebase):
 
-**The self-check proves the loop is alive without taking a place.** It goes to a second, internal listener bound to
-`127.0.0.1` on an ephemeral port, served by the same runtime and accept loop. It answers the self-check only; it never
-proxies.
+| Case | Must hold |
+| --- | --- |
+| Steady load below the cap, 5 minutes | Every agent request asked about; none reaches the site unasked |
+| Burst to 3× the cap for 30 s, then back | The gate stays up, memory within its limit; after the burst `/healthz` is 200 and every request is asked about again within seconds; requests that went around are counted and reported |
+| Stilebase hangs under load | The breaker opens within about a second, as on 0.1.1; closes when it's back |
+| 1,000 requests at once from one client | All asked about (0.1.1's behaviour); none passes unasked |
+| Two gates, one sent `SIGTERM` under load | No request lost, none around the gate |
+| A second gate added under load | It takes connections at once (least connections); the first one's count falls |
+| Hard open-files limit 1,024 | Starts, warns, holds its cap, no `EMFILE` with health checks running |
 
-**What `/healthz` then says.**
-- "Every place taken, loop answering" counts as healthy. The gate is busy, not broken, so Caddy keeps it.
-- Overload is reported in the body (`connections: full`) for monitoring.
+The short ones run in CI's `setups` job; the 5-minute one by hand before the release, its numbers in the pull request.
 
-### 4. Calls to Stilebase (`gate.rs`)
+## What's removed from the branch
 
-**A call's turn is taken within its request's budget, before the background task is spawned.**
-- No turn within the budget: the request is decided as when Stilebase can't be reached (fail open; a payment gets
-  `503`). Nothing is sent later.
-- Waiting for a turn is local queueing. It never counts towards the breaker or marks Stilebase failing.
+- `Calls` turns, `STILEBASE_MAX_CALLS`, `call_unqueued`, the queued-miss branch, their two tests.
+- `Places::full_for`, `FULL_FOR`, `"overloaded"`.
+- `accept_then_place`.
 
-**The cap.** `MAX_CALLS` = 256 at once per gate, with the idle pool at most `MAX_CALLS`.
+## Not in it (TODO.md)
 
-## Tests
-
-- **Cap:** a connection past the cap waits and is served when a place frees.
-- **Idle connections:**
-  - idle connections are closed first under pressure;
-  - a request in progress is never closed;
-  - a slowloris of N idle connections never stops a real request from being served.
-- **WebSockets:**
-  - a WebSocket keeps its own place;
-  - the WebSocket share is refused before the site sees it.
-- **Health:** `/healthz` answers 200 with every place taken.
-- **Calls to Stilebase:**
-  - a call with no turn within budget fails open, is never sent, and doesn't move the breaker;
-  - 300 decides at once with a fast Stilebase never open the breaker.
-- **Limits:** headers past 64 KiB get `431`, and the site client's buffer limit holds.
-- **Sizing:** the numbers for 128 MiB, 512 MiB, 4 GiB, no limit, and a limit above the host.
-- **Load (`ci/setups` or by hand):**
-  - a flood of idle connections plus real traffic: real requests served, no request around the gate;
-  - a slow-reader test watching memory.
-
-## Not in it (TODO)
-
-- Capping the kernel's socket buffers. That needs a slow-reader measure first.
-- Per-address limits on connections. A rate limit in front is the answer for now.
+- Closing idle connections under pressure (only matters for a gate reachable without a proxy in front).
+- Per-address limits. A rate limit in front is the answer.
+- A readiness check that takes a full gate out of rotation: wrong with one gate, risky with several (all full: all
+  out). Least-connections balancing does the job.
 
 ## Steps
 
-1. Build on `feature/raise-nofile`, keeping what's there: the cap, the 431, the open-files raise, the call cap.
-2. Two or three review cycles, then the PR.
-3. Release 0.1.2.
-4. Pin it on the platform's install page.
+1. Approve this plan.
+2. Cut the branch down (sections 2, 3, "What's removed"), add `/metrics` and the README section.
+3. Build the load cases in `ci/setups`; run them; fix what they show.
+4. One `/code-review xhigh` on the result. It's a sixth review on this branch: blocking findings come back to the
+   user before any more work.
+5. Pull request, release 0.1.2, pin it on the install page (each asked first).
