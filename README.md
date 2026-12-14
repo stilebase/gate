@@ -69,8 +69,8 @@ way, so set it generously, or not at all).
 **Stopping:** on `SIGTERM`, the readiness checks answer `503`, answers carry `Connection: close`, idle connections are
 left `STILEBASE_DRAIN_IDLE_S` to close, then requests under way finish within the paid budget (and 5 s), after which
 connections switched to another protocol (WebSockets) are closed. Give the stop at least
-`STILEBASE_DRAIN_IDLE_S` + 35 s (Docker's `--stop-timeout`, Compose's `stop_grace_period`, Kubernetes'
-`terminationGracePeriodSeconds`): a gate killed mid-request can cut a paid answer after its payment settled.
+`STILEBASE_DRAIN_IDLE_S` + the paid budget + 10 s (+ 35 s with the default budget; Docker's `--stop-timeout`, Compose's
+`stop_grace_period`, Kubernetes' `terminationGracePeriodSeconds`): a gate killed mid-request can cut a paid answer after its payment settled.
 
 The health port listens on `STILEBASE_HEALTH_LISTEN` (else `STILEBASE_LISTEN`'s address); publish it only where your
 load balancer or orchestrator checks it. It takes at most 4 connections at once from one client (an IPv6 address counts
@@ -123,30 +123,47 @@ nothing in front of the gate may cache the pages it protects.
 **A restarter.** `STILEBASE_WATCHDOG_EXIT=1` with a restart policy (Docker's `--restart unless-stopped`, Compose's
 `restart: unless-stopped`) restarts a gate whose loop stalled. It can't restart a gate that is stopped whole (a
 paused container, a frozen process): that one never exits, and Docker doesn't restart a container for being
-unhealthy. Behind nginx, which keeps sending it requests, the site then waits on it. So run something that checks
-`/healthz/live` every few seconds and restarts the gate after a few failures in a row (`docker restart -t 0`: a gate
-that stopped answering has nothing left to drain), only for a gate it has seen answering since it last started, so a
-gate still starting isn't restarted. Caddy takes such a gate out by its own checks, but a restarter brings it back.
+unhealthy. Behind nginx, which keeps sending it requests, the site then waits on it. A restarter that covers it:
 
-**Kubernetes.** Run the gate as a sidecar with the pod's `terminationGracePeriodSeconds` at least
-`STILEBASE_DRAIN_IDLE_S` + 35 s (above), and give the liveness probe its own, shorter grace: a gate that fails it
-is stuck, and waiting the pod's grace before killing it keeps it out of service for minutes.
+- checks `/healthz/live` from outside the container, over the network, with a short timeout of its own (2-3 s): a
+  frozen gate still accepts the connection and never answers, and Docker neither runs the image's `HEALTHCHECK` nor
+  allows `docker exec` while a container is paused, so its health status can't be relied on;
+- restarts only after about a minute of failures in a row: `/healthz/live` also fails while the gate is so overloaded
+  that its loop is more than 5 s behind, though it still finishes answers, and that gate must not be cut off;
+- unpauses it first, and restarts it with a stop timeout of the paid budget plus 5 s (`docker restart -t 30` with the
+  default budget), so a gate that was only slow still finishes the paid answers it holds;
+- leaves alone a gate it hasn't seen answering since it last started (one still starting).
+
+Caddy takes such a gate out by its own checks, but a restarter brings it back.
+
+**Kubernetes.** Run the gate as a sidecar in the site's pod:
+
+- the Service (or Ingress) sends traffic to the gate's port (`STILEBASE_LISTEN`, 8080), never the app's, and the
+  gate's `STILEBASE_UPSTREAM` is the app on `localhost`; the app's own port is on no Service or Ingress, or every
+  request goes around the gate;
+- the gate's ports (8080, 8081) are free in the pod, the probes use the health port (`STILEBASE_HEALTH_PORT`), and the
+  health checks listen on the pod's address (not `STILEBASE_HEALTH_LISTEN=127.0.0.1`: the kubelet can't reach it);
+- the pod's `terminationGracePeriodSeconds` is at least the stop time below, and the app keeps serving until the gate
+  has stopped (a `preStop` sleep of that long on the app's container), since the gate's drain still sends requests
+  to it.
 
 ```yaml
 livenessProbe:
   httpGet: { path: /healthz/live, port: 8081 }
   timeoutSeconds: 5
   periodSeconds: 10
-  failureThreshold: 6            # a minute behind: never a passing overload
-  terminationGracePeriodSeconds: 15
+  failureThreshold: 6              # a minute behind, never a passing overload
+  terminationGracePeriodSeconds: 30  # the paid budget + 5 s, not the pod's: a stuck gate is back in about 90 s
 readinessProbe:
   httpGet: { path: /healthz/ready, port: 8081 }
   timeoutSeconds: 5
+  periodSeconds: 10
+  failureThreshold: 6
 ```
 
-A gate so overloaded that its loop is more than 5 s behind fails `/healthz/live` while it still finishes answers, so
-the watchdog leaves it running; the liveness probe's minute is what keeps a passing overload from losing its drain: a gate killed mid-request can cut a paid answer
-after its payment settled (above).
+`/healthz/ready` fails while the loop is more than 5 s behind, like `/healthz/live`, and a pod that isn't ready
+leaves the Service with its app, since nothing in Kubernetes goes around the gate: the readiness probe's minute keeps
+a passing overload from taking every replica out at once.
 
 ## When something fails
 
