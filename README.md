@@ -125,11 +125,12 @@ With either, run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter. Eith
 nothing in front of the gate may cache the pages it protects.
 
 **The gate's open-files limit.** The gate holds up to three files for each request at once (the connection from your
-proxy, its call to Stilebase, the connection to your site) and doesn't raise its own limit, often 1,024: past a few
-hundred requests at once its connections fail and requests go around it. Set it high, whatever your traffic:
+proxy, its call to Stilebase, the connection to your site). From 0.1.2 it raises its own limit at start, to the
+system's hard limit (at most 1,048,576), and logs it (`open-files limit`). Docker, systemd and Kubernetes' usual hard
+limits are far above what it needs, so there's nothing to set. If its log warns that the limit is low (under 4,096),
+the hard limit itself is low: past about a third as many requests at once, requests go around the gate. Raise it:
 `docker run --ulimit nofile=1048576`, Compose's `ulimits: { nofile: 1048576 }`, `LimitNOFILE=1048576` under systemd,
-or, in Kubernetes, your container runtime's configuration (its default may be 1,024: containerd 2.0 and later; check
-`/proc/<gate's pid>/limits` on the node). An unused limit costs nothing.
+or your container runtime's configuration in Kubernetes. Gates before 0.1.2 don't raise it: set it high for them.
 
 ## When something fails
 

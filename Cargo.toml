@@ -25,6 +25,7 @@ hex = "0.4"
 hmac = "0.12"
 http = "1"
 http-body-util = "0.1"
+libc = "0.2"
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "ring", "webpki-tokio"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "http1", "client-legacy"] }

@@ -1,7 +1,7 @@
 //! stilebase-gate: Stilebase's gate as a reverse proxy in front of a whole site (spec/SPEC.md, section 12).
 
 use stilebase_gate::config::Config;
-use stilebase_gate::{health, proxy, VERSION};
+use stilebase_gate::{health, limits, proxy, VERSION};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +27,8 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // before any connection: a few hundred requests at once would use up the usual 1,024
+    let (open_files, refused) = limits::raise();
     // without its health port the gate still serves the site (the checks it can't answer fail, never the site)
     let health_listener = config.health_listen.and_then(|address| {
         std::net::TcpListener::bind(address)
@@ -55,6 +57,17 @@ fn main() {
             upstream = %config.upstream,
             "stilebase-gate {VERSION} serving"
         );
+        if let Some(error) = refused {
+            tracing::warn!(open_files, %error, "can't raise the open-files limit");
+        }
+        if open_files < limits::LOW {
+            tracing::warn!(
+                open_files,
+                "the open-files limit is low: past about a third as many requests at once, requests go around the gate; raise the hard limit (docker run --ulimit nofile=1048576, LimitNOFILE=1048576)"
+            );
+        } else {
+            tracing::info!(open_files, "open-files limit");
+        }
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .expect("a SIGTERM handler");
