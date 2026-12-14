@@ -60,9 +60,11 @@ JSON body says `key`: `missing`, `enrolling` (an install key without a site yet)
 - `/healthz`: also the proxy's own port answering (for nginx and Caddy).
 - `/healthz/upstream`: also your site reachable (TCP and TLS, at most every 5 s; failing after 3 failures in a row).
 
-A stalled loop shows as `/healthz/live` failing after 5 s; with `STILEBASE_WATCHDOG_EXIT=1` the gate also exits after
-10 s in which it finished no answer. A gate only overloaded keeps finishing answers, so it's
-left running. Off by default for now; the setups we publish turn it on. Under
+A stalled loop shows as `/healthz/live` (and the readiness checks) failing after 5 s in which its heartbeat was late
+and it finished no answer for a visitor; with `STILEBASE_WATCHDOG_EXIT=1` the gate also exits after 10 s of that. A
+gate only overloaded keeps finishing answers, so both leave it running (a restart would cut the answers under way),
+within limits: its readiness checks fail once its heartbeat is 10 s late (every request there waits as long), and
+`/healthz/live` once it's 60 s late, answers or not. Off by default for now; the setups we publish turn it on. Under
 systemd the gate sends `READY=1`, `WATCHDOG=1` and `STOPPING=1` (`Type=notify`; `WatchdogSec=` restarts it the same
 way, so set it generously, or not at all).
 

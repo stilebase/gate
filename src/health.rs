@@ -22,8 +22,15 @@ use tokio::net::TcpStream;
 
 use crate::gate::{Gate, KeyState, Reach};
 
-/// A heartbeat older than this: the loop is stalled (`/healthz/live` and the readiness checks `503`).
+/// A heartbeat older than this, with no answer finished in as long either: the loop is stalled (`/healthz/live` and
+/// the readiness checks `503`). A late heartbeat alone is a busy loop, its timer queued behind the work.
 const STALE: Duration = Duration::from_secs(5);
+/// A busy loop's heartbeat later than this fails the readiness checks anyway: every request there waits as long, so a
+/// load balancer should send them elsewhere (the watchdog's limit).
+const BUSY_READY: Duration = Duration::from_secs(10);
+/// A busy loop's heartbeat later than this fails `/healthz/live` anyway: answers trickling out of a runtime whose
+/// other workers are stuck aren't a gate to keep.
+const BUSY_LIVE: Duration = Duration::from_secs(60);
 /// A heartbeat older than this: the watchdog ends the process.
 pub const WATCHDOG: Duration = Duration::from_secs(10);
 /// The header a self-check request carries, with the process's own token: answered by the proxy itself.
@@ -56,6 +63,8 @@ pub struct Health {
     /// Answers finished, counted: a loop still finishing them isn't stalled, only busy. (Not connections accepted:
     /// they're accepted off the workers, so they'd count while every worker is stuck.)
     progress: AtomicU64,
+    /// When an answer last finished, in milliseconds since `base` plus one (0: none yet).
+    moved_at: AtomicU64,
     upstream: tokio::sync::Mutex<UpstreamCheck>,
 }
 
@@ -71,6 +80,7 @@ impl Health {
             closing: AtomicBool::new(false),
             token: hex::encode(bytes),
             progress: AtomicU64::new(0),
+            moved_at: AtomicU64::new(0),
             upstream: tokio::sync::Mutex::default(),
         };
         Arc::new(health)
@@ -88,6 +98,7 @@ impl Health {
             closing: AtomicBool::new(false),
             token: health.token.clone(),
             progress: AtomicU64::new(0),
+            moved_at: AtomicU64::new(0),
             upstream: tokio::sync::Mutex::default(),
         })
     }
@@ -95,6 +106,20 @@ impl Health {
     /// An answer finished.
     pub fn moved(&self) {
         self.progress.fetch_add(1, Ordering::Relaxed);
+        let now = self.base.elapsed().as_millis() as u64;
+        self.moved_at.store(now + 1, Ordering::Relaxed);
+    }
+
+    /// How long since an answer last finished; None: none yet.
+    fn since_moved(&self) -> Option<Duration> {
+        match self.moved_at.load(Ordering::Relaxed) {
+            0 => None,
+            at => Some(
+                self.base
+                    .elapsed()
+                    .saturating_sub(Duration::from_millis(at - 1)),
+            ),
+        }
     }
 
     fn progress(&self) -> u64 {
@@ -113,8 +138,11 @@ impl Health {
         self.base.elapsed().saturating_sub(last)
     }
 
-    fn fresh(&self) -> bool {
-        self.age() < STALE
+    /// Not stalled: the heartbeat is recent, or the loop is late but still finishing answers (busy, as the watchdog
+    /// sees it: it would be wrong to restart or take out a gate that is serving).
+    fn fresh(&self, busy_limit: Duration) -> bool {
+        let age = self.age();
+        age < STALE || (age < busy_limit && self.since_moved().is_some_and(|since| since < STALE))
     }
 
     /// Whether `value` is this process's self-check token (compared in constant time).
@@ -374,10 +402,10 @@ impl Checks {
 
     /// The status and body for `path`; None: not a check.
     pub async fn answer(&self, path: &str) -> Option<(StatusCode, serde_json::Value)> {
-        let fresh = self.health.fresh();
+        let fresh = self.health.fresh(BUSY_READY);
         let draining = self.health.draining.load(Ordering::Relaxed);
         let ok = match path {
-            "/healthz/live" => fresh,
+            "/healthz/live" => self.health.fresh(BUSY_LIVE),
             "/healthz/ready" => fresh && !draining,
             "/healthz" => fresh && !draining && self_check(self.proxy, &self.health.token).await,
             "/healthz/upstream" => {
@@ -705,6 +733,52 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_late_heartbeat_with_answers_finishing_is_busy_not_stalled() {
+        // overloaded: the heartbeat 6 s late, but an answer just finished
+        let health = Health::aged(Duration::from_secs(6));
+        health.moved();
+        let busy = checks(health.clone(), 1).await;
+        for path in ["/healthz/live", "/healthz/ready"] {
+            assert_eq!(busy.answer(path).await.unwrap().0, StatusCode::OK, "{path}");
+        }
+        // the last answer finished as long ago as the heartbeat: stalled
+        let stalled = Health::aged(Duration::from_secs(12));
+        stalled.moved_at.store(1, Ordering::Relaxed); // at `base`, 12 s ago
+        let frozen = checks(stalled, 1).await;
+        for path in ["/healthz/live", "/healthz/ready"] {
+            assert_eq!(
+                frozen.answer(path).await.unwrap().0,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_gate_too_late_leaves_rotation_and_far_too_late_is_stalled() {
+        // 20 s late, still answering: out of rotation, still live
+        let late = Health::aged(Duration::from_secs(20));
+        late.moved();
+        let late = checks(late, 1).await;
+        assert_eq!(
+            late.answer("/healthz/live").await.unwrap().0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            late.answer("/healthz/ready").await.unwrap().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // 70 s late, a trickle of answers: stalled
+        let wedged = Health::aged(Duration::from_secs(70));
+        wedged.moved();
+        let wedged = checks(wedged, 1).await;
+        assert_eq!(
+            wedged.answer("/healthz/live").await.unwrap().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[tokio::test]
