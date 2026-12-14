@@ -28,7 +28,7 @@ fn main() {
         }
     };
     // before any connection: a few hundred requests at once would use up the usual 1,024
-    let (open_files, refused) = limits::raise();
+    let (open_files, refused) = limits::raise(stilebase_gate::config::own_memory());
     // without its health port the gate still serves the site (the checks it can't answer fail, never the site)
     let health_listener = config.health_listen.and_then(|address| {
         std::net::TcpListener::bind(address)
@@ -60,7 +60,7 @@ fn main() {
         if let Some(error) = refused {
             tracing::warn!(open_files, %error, "can't raise the open-files limit");
         }
-        if open_files < limits::LOW {
+        if open_files < limits::FLOOR {
             tracing::warn!(
                 open_files,
                 "the open-files limit is low: past about a third as many requests at once, requests go around the gate; raise the hard limit (docker run --ulimit nofile=1048576, LimitNOFILE=1048576)"

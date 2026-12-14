@@ -1,7 +1,9 @@
 //! The gate's open-files limit: each request in flight holds up to three connections (the proxy's, the call to
 //! Stilebase, the one to the site), and the usual soft limit of 1,024 runs out at a few hundred requests at once,
-//! when requests go around the gate. At start the gate raises its soft limit to its hard limit, as nginx's
-//! `worker_rlimit_nofile` does; the hard limit stays the system's.
+//! when requests go around the gate. At start the gate raises its soft limit towards its hard limit, as nginx's
+//! `worker_rlimit_nofile` does, but no further than its memory holds: the limit is also the gate's only cap on
+//! connections at once, and past it new connections wait to be accepted (as they did at 1,024) instead of the gate
+//! running out of memory and dropping every request in flight, paid ones included. The hard limit stays the system's.
 
 use std::io;
 
@@ -9,12 +11,24 @@ use std::io;
 /// limit can't be the soft one.
 pub const CEILING: u64 = 1 << 20;
 
-/// Below this after raising, the gate warns: the hard limit itself is low.
-pub const LOW: u64 = 4096;
+/// The memory each open file is given: a request in flight costs about 57 KB and holds up to three.
+pub const MEMORY_PER_FILE: u64 = 64 * 1024;
 
-/// What the soft limit should become, or None to leave it: never lowered, never above the hard limit or [`CEILING`].
-pub fn target(soft: u64, hard: u64) -> Option<u64> {
-    let wanted = hard.min(CEILING);
+/// The floor of the memory-sized ceiling, for small or unreadable memory: what the gate safely held before.
+pub const FLOOR: u64 = 4096;
+
+/// The most the memory holds ([`MEMORY_PER_FILE`] each), between [`FLOOR`] and [`CEILING`]; [`FLOOR`] when the
+/// memory can't be read.
+pub fn memory_ceiling(memory: Option<u64>) -> u64 {
+    memory.map_or(FLOOR, |bytes| {
+        (bytes / MEMORY_PER_FILE).clamp(FLOOR, CEILING)
+    })
+}
+
+/// What the soft limit should become, or None to leave it: never lowered, never above the hard limit or `ceiling`
+/// ([`memory_ceiling`]).
+pub fn target(soft: u64, hard: u64, ceiling: u64) -> Option<u64> {
+    let wanted = hard.min(ceiling.min(CEILING));
     (wanted > soft).then_some(wanted)
 }
 
@@ -32,15 +46,15 @@ pub fn current() -> io::Result<(u64, u64)> {
     Ok((limit.rlim_cur as u64, limit.rlim_max as u64))
 }
 
-/// Raises the soft limit as far as [`target`] says; answers the soft limit in force afterwards (the old one when the
-/// system refuses, with the error).
+/// Raises the soft limit as far as [`target`] says, for `memory` bytes; answers the soft limit in force afterwards
+/// (the old one when the system refuses, with the error).
 #[allow(clippy::unnecessary_cast)]
-pub fn raise() -> (u64, Option<io::Error>) {
+pub fn raise(memory: Option<u64>) -> (u64, Option<io::Error>) {
     let (soft, hard) = match current() {
         Ok(limits) => limits,
         Err(error) => return (0, Some(error)),
     };
-    let Some(wanted) = target(soft, hard) else {
+    let Some(wanted) = target(soft, hard, memory_ceiling(memory)) else {
         return (soft, None);
     };
     let limit = libc::rlimit {
@@ -58,28 +72,45 @@ pub fn raise() -> (u64, Option<io::Error>) {
 mod tests {
     use super::*;
 
+    const GIB: u64 = 1 << 30;
+
     #[test]
-    fn raises_to_the_hard_limit() {
-        assert_eq!(target(1024, 524_288), Some(524_288));
+    fn raises_to_the_hard_limit_when_the_memory_holds_it() {
+        assert_eq!(target(1024, 524_288, CEILING), Some(524_288));
+    }
+
+    #[test]
+    fn never_above_what_the_memory_holds() {
+        // 512 MiB: 8,192 files, about 2,700 requests at once
+        assert_eq!(memory_ceiling(Some(GIB / 2)), 8192);
+        assert_eq!(
+            target(1024, 524_288, memory_ceiling(Some(GIB / 2))),
+            Some(8192)
+        );
+        assert_eq!(memory_ceiling(Some(8 * GIB)), 131_072);
+        assert_eq!(memory_ceiling(Some(64 * 1024 * 1024)), FLOOR); // tiny: what it held safely before
+        assert_eq!(memory_ceiling(None), FLOOR); // unreadable
+        assert_eq!(memory_ceiling(Some(1 << 40)), CEILING);
     }
 
     #[test]
     fn never_above_the_ceiling() {
-        assert_eq!(target(1024, u64::MAX), Some(CEILING)); // an unlimited hard limit
-        assert_eq!(target(1024, 4 * CEILING), Some(CEILING));
+        assert_eq!(target(1024, u64::MAX, u64::MAX), Some(CEILING)); // an unlimited hard limit
+        assert_eq!(target(1024, 4 * CEILING, CEILING), Some(CEILING));
     }
 
     #[test]
     fn never_lowers() {
-        assert_eq!(target(65_536, 65_536), None);
-        assert_eq!(target(2 * CEILING, 4 * CEILING), None); // set higher by its owner: kept
-        assert_eq!(target(1024, 512), None);
+        assert_eq!(target(65_536, 65_536, CEILING), None);
+        assert_eq!(target(2 * CEILING, 4 * CEILING, CEILING), None); // set higher by its owner: kept
+        assert_eq!(target(16_384, 524_288, 8192), None); // set by its owner above what the memory suggests: kept
+        assert_eq!(target(1024, 512, CEILING), None);
     }
 
     #[test]
     fn raising_leaves_at_least_what_was_there() {
         let (before, hard) = current().expect("the limits");
-        let (after, error) = raise();
+        let (after, error) = raise(Some(GIB));
         assert!(error.is_none() || after == before, "{error:?}");
         assert!(after >= before);
         assert!(after <= hard.max(before));

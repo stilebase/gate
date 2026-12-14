@@ -250,17 +250,29 @@ fn memory_limit(root: &Path, self_cgroup: &Path) -> Option<u64> {
     limits.into_iter().min()
 }
 
-/// A quarter of the memory: the process's cgroup limit (its own or any above it) when there is one, else the host's
-/// (`meminfo`); 64 MiB where neither can be read.
-pub fn default_hold_budget(root: &Path, self_cgroup: &Path, meminfo: &Path) -> u64 {
+/// The process's memory: its cgroup limit (its own or any above it) when there is one, else the host's (`meminfo`).
+pub fn memory(root: &Path, self_cgroup: &Path, meminfo: &Path) -> Option<u64> {
     let host = || {
         let text = std::fs::read_to_string(meminfo).ok()?;
         let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
         let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
         Some(kib * 1024)
     };
-    memory_limit(root, self_cgroup)
-        .or_else(host)
+    memory_limit(root, self_cgroup).or_else(host)
+}
+
+/// The memory of the process running here (`memory` on the system's own paths).
+pub fn own_memory() -> Option<u64> {
+    memory(
+        Path::new("/sys/fs/cgroup"),
+        Path::new("/proc/self/cgroup"),
+        Path::new("/proc/meminfo"),
+    )
+}
+
+/// A quarter of the memory ([`memory`]); 64 MiB where it can't be read.
+pub fn default_hold_budget(root: &Path, self_cgroup: &Path, meminfo: &Path) -> u64 {
+    memory(root, self_cgroup, meminfo)
         .map_or(64 * 1024 * 1024, |bytes| (bytes / 4).max(1024 * 1024))
 }
 
