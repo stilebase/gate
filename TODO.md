@@ -26,10 +26,6 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   and the liveness probe's own grace; readiness failing the pod out with its app (nothing goes around the gate); the
   visitor's address through an Ingress (an origin secret from the ingress, `STILEBASE_ORIGIN_SECRETS`, or a NetworkPolicy letting only the ingress reach the gate; never trusting the whole pod range, which lets any pod set the address; `externalTrafficPolicy: Local`); `[::]` on IPv6
   clusters. Waits: tested in a cluster before it's published.
-- **nginx's connection limit:** the nginx image's default `worker_connections 1024` (two per proxied request) gives
-  nginx's own `500`, which isn't sent around the gate, past about 1,000 slow requests at once; Caddy held 1,200
-  (found in a load test). `examples/nginx` should tell owners to raise it. Waits: a change to the example, tested by
-  `ci/setups`.
 - **A held paid answer's memory:** it grows in a `BytesMut` whose capacity doubles, while the hold budget counts the
   bytes read, so real memory under many large paid answers could approach twice the budget (from reading the code;
   paid holds weren't load tested). Count capacity, or reserve `max_bytes` up front. Waits: measured first.
