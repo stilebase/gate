@@ -22,7 +22,8 @@ use tokio::net::TcpStream;
 
 use crate::gate::{Gate, KeyState, Reach};
 
-/// A heartbeat older than this: the loop is stalled (`/healthz/live` and the readiness checks `503`).
+/// A heartbeat older than this, with no answer finished in as long either: the loop is stalled (`/healthz/live` and
+/// the readiness checks `503`). A late heartbeat alone is a busy loop, its timer queued behind the work.
 const STALE: Duration = Duration::from_secs(5);
 /// A heartbeat older than this: the watchdog ends the process.
 pub const WATCHDOG: Duration = Duration::from_secs(10);
@@ -56,6 +57,8 @@ pub struct Health {
     /// Answers finished, counted: a loop still finishing them isn't stalled, only busy. (Not connections accepted:
     /// they're accepted off the workers, so they'd count while every worker is stuck.)
     progress: AtomicU64,
+    /// When an answer last finished, in milliseconds since `base` plus one (0: none yet).
+    moved_at: AtomicU64,
     upstream: tokio::sync::Mutex<UpstreamCheck>,
 }
 
@@ -71,6 +74,7 @@ impl Health {
             closing: AtomicBool::new(false),
             token: hex::encode(bytes),
             progress: AtomicU64::new(0),
+            moved_at: AtomicU64::new(0),
             upstream: tokio::sync::Mutex::default(),
         };
         Arc::new(health)
@@ -88,6 +92,7 @@ impl Health {
             closing: AtomicBool::new(false),
             token: health.token.clone(),
             progress: AtomicU64::new(0),
+            moved_at: AtomicU64::new(0),
             upstream: tokio::sync::Mutex::default(),
         })
     }
@@ -95,6 +100,20 @@ impl Health {
     /// An answer finished.
     pub fn moved(&self) {
         self.progress.fetch_add(1, Ordering::Relaxed);
+        let now = self.base.elapsed().as_millis() as u64;
+        self.moved_at.store(now + 1, Ordering::Relaxed);
+    }
+
+    /// How long since an answer last finished; None: none yet.
+    fn since_moved(&self) -> Option<Duration> {
+        match self.moved_at.load(Ordering::Relaxed) {
+            0 => None,
+            at => Some(
+                self.base
+                    .elapsed()
+                    .saturating_sub(Duration::from_millis(at - 1)),
+            ),
+        }
     }
 
     fn progress(&self) -> u64 {
@@ -113,8 +132,10 @@ impl Health {
         self.base.elapsed().saturating_sub(last)
     }
 
+    /// Not stalled: the heartbeat is recent, or the loop is late but still finishing answers (busy, as the watchdog
+    /// sees it: it would be wrong to restart or take out a gate that is serving).
     fn fresh(&self) -> bool {
-        self.age() < STALE
+        self.age() < STALE || self.since_moved().is_some_and(|since| since < STALE)
     }
 
     /// Whether `value` is this process's self-check token (compared in constant time).
@@ -701,6 +722,28 @@ mod tests {
         for path in ["/healthz/live", "/healthz/ready", "/healthz"] {
             assert_eq!(
                 checks.answer(path).await.unwrap().0,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_heartbeat_with_answers_finishing_is_busy_not_stalled() {
+        // overloaded: the heartbeat 6 s late, but an answer just finished
+        let health = Health::aged(Duration::from_secs(6));
+        health.moved();
+        let busy = checks(health.clone(), 1).await;
+        for path in ["/healthz/live", "/healthz/ready"] {
+            assert_eq!(busy.answer(path).await.unwrap().0, StatusCode::OK, "{path}");
+        }
+        // the last answer finished as long ago as the heartbeat: stalled
+        let stalled = Health::aged(Duration::from_secs(12));
+        stalled.moved_at.store(1, Ordering::Relaxed); // at `base`, 12 s ago
+        let frozen = checks(stalled, 1).await;
+        for path in ["/healthz/live", "/healthz/ready"] {
+            assert_eq!(
+                frozen.answer(path).await.unwrap().0,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "{path}"
             );
