@@ -120,6 +120,34 @@ against the real image (`ci/setups/run.sh`: the gate up, stopped, hung, and unab
 With either, run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter. Either way, the proxy's own timeouts must be longer than the gate's paid budget (`STILEBASE_PAID_BUDGET_MS`), and
 nothing in front of the gate may cache the pages it protects.
 
+**A restarter.** `STILEBASE_WATCHDOG_EXIT=1` with a restart policy (Docker's `--restart unless-stopped`, Compose's
+`restart: unless-stopped`) restarts a gate whose loop stalled. It can't restart a gate that is stopped whole (a
+paused container, a frozen process): that one never exits, and Docker doesn't restart a container for being
+unhealthy. Behind nginx, which keeps sending it requests, the site then waits on it. So run something that checks
+`/healthz/live` every few seconds and restarts the gate after a few failures in a row (`docker restart -t 0`: a gate
+that stopped answering has nothing left to drain), only for a gate it has seen answering since it last started, so a
+gate still starting isn't restarted. Caddy takes such a gate out by its own checks, but a restarter brings it back.
+
+**Kubernetes.** Run the gate as a sidecar with the pod's `terminationGracePeriodSeconds` at least
+`STILEBASE_DRAIN_IDLE_S` + 35 s (above), and give the liveness probe its own, shorter grace: a gate that fails it
+is stuck, and waiting the pod's grace before killing it keeps it out of service for minutes.
+
+```yaml
+livenessProbe:
+  httpGet: { path: /healthz/live, port: 8081 }
+  timeoutSeconds: 5
+  periodSeconds: 10
+  failureThreshold: 6            # a minute behind: never a passing overload
+  terminationGracePeriodSeconds: 15
+readinessProbe:
+  httpGet: { path: /healthz/ready, port: 8081 }
+  timeoutSeconds: 5
+```
+
+A gate so overloaded that its loop is more than 5 s behind fails `/healthz/live` while it still finishes answers, so
+the watchdog leaves it running; the liveness probe's minute is what keeps a passing overload from losing its drain: a gate killed mid-request can cut a paid answer
+after its payment settled (above).
+
 ## When something fails
 
 Your proxy in front of the gate (CloudFront, nginx, Caddy) may send a request around it, straight to your site, on
