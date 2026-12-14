@@ -39,9 +39,12 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   gets a page free. The cost: a gate bug triggered by an answer Stilebase sends would answer `503` until fixed.
   Telling the two apart needs the crash caught inside the decision, around the reading of Stilebase's answer alone;
   worth it only if such a crash is ever seen.
-- **Busy connections without progress:** a slow reader or a trickling upload holds its place as long as it moves at
-  all; with every place so held, `/healthz` fails after 10 s and the proxy in front routes around. A minimum rate
-  (or "busy without progress for N s" closable) would keep the gate serving. Waits: a measure of real slow clients.
+- **Reclaiming connections under pressure** (docs/plans/connections.md, left out of 0.1.2): connections that do
+  nothing hold their places until `STILEBASE_IDLE_TIMEOUT_S`; with every place held, `/healthz` fails after 10 s and
+  the proxy in front routes around. Closing them to make room needs care three reviews found hard: never close one
+  whose request is on its way (peek the socket for waiting bytes; drop rather than wind down one with partial
+  headers; count those told under the same lock as the places), and keep-alive ones only where the client retries.
+  Waits: a load-test rig with real proxies (nginx, Caddy, CloudFront-like) in front, to prove no request is lost.
 - **The site client's buffers:** a fast site's answer to a slow reader is buffered up to hyper's own limit (about
   400 KiB) on the site side, past the 128 KiB a connection is sized for; capping it broke answers with large
   headers. Waits: a separate limit for the body's buffering.

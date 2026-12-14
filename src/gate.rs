@@ -537,6 +537,16 @@ async fn call_with_headers(
     call_in_turn(calls.client, request).await
 }
 
+/// A call that takes no turn (a settle).
+async fn call_unqueued(
+    calls: Calls,
+    request: Option<http::Request<Full<Bytes>>>,
+) -> Option<(u16, Value)> {
+    call_in_turn(calls.client, request?)
+        .await
+        .map(|(status, _, value)| (status, value))
+}
+
 /// [`call_with_headers`] for a call that has its turn already.
 async fn call_in_turn(
     client: HttpsClient,
@@ -1381,10 +1391,18 @@ impl Gate {
                 None => None,
             }
         });
+        // the wait for a turn shortened the call's time: missing that shortened time is the gate's own queue, never
+        // counted against Stilebase (its reach, the breaker)
+        let shortened = left + Duration::from_millis(5) < budget;
+        let mut queued_miss = false;
         let answer = match tokio::time::timeout(left, running).await {
             Ok(Ok(Some((status, value)))) => {
                 self.heard(&signing_key, Some(status));
                 read_answer(status, &value)
+            }
+            _ if shortened => {
+                queued_miss = true;
+                UNUSABLE
             }
             _ => {
                 self.heard(&signing_key, None);
@@ -1396,7 +1414,7 @@ impl Gate {
         {
             let mut state = site.state.lock().unwrap_or_else(|e| e.into_inner());
             let probe = probing.probe.take();
-            if current {
+            if current && !queued_miss {
                 state
                     .breaker
                     .record(answer.usable, Instant::now(), probe, &settings);
@@ -1483,7 +1501,9 @@ impl Gate {
             false,
         );
         let answer =
-            match tokio::time::timeout(hold.settle_timeout, call(self.client.clone(), request))
+            // never queued for a turn: a settle is a payment already made, and paid requests are bounded by the hold
+            // budget
+            match tokio::time::timeout(hold.settle_timeout, call_unqueued(self.client.clone(), request))
                 .await
             {
                 Ok(Some((status, value))) => {

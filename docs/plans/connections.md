@@ -1,18 +1,19 @@
 # Connections at once: a cap that can't be held full, and the open files to match
 
-**Status:** built on `feature/raise-nofile` (approved December 14, 2026). Release 0.1.2.
+**Status:** built on `feature/raise-nofile` (approved December 14, 2026), without reclaiming (decided the same day,
+after three review cycles). Release 0.1.2.
 
 **As built, where it differs:**
-- Only connections that never sent a request are closed under pressure: silent a quarter of a second after being accepted
-  (`places::GRACE`), or still sending their first headers after 10 s (`places::SLOW_HEADERS`). A keep-alive
-  connection that has sent a request is never closed this way (a proxy could be sending its next request as it's
-  closed: the answer would be lost). This replaces the shorter first-request timeout under pressure.
-- An open WebSocket is busy (never closed this way); the half share bounds them.
-- Busy connections can still hold every place (slow readers, long requests): full for more than 10 s while
-  connections wait, `/healthz` fails (`"overloaded"`), so a front proxy that checks it routes around, as before the
-  cap.
+- **No reclaiming (section 2's "Reclaiming" and "Timeouts tightened under pressure" left out).** Three reviews showed
+  each way of closing connections to make room either loses a request already on its way (a front proxy then sends
+  it around the gate) or lets connections hold the gate full. Without it, connections that do nothing can hold
+  every place until their timeouts (`STILEBASE_IDLE_TIMEOUT_S`); then `/healthz` fails after 10 s full
+  (`"overloaded"`), so a proxy that checks it routes around the gate, the site staying up: what a gate out of files
+  did before the cap, but never out of memory. Reclaiming waits for a load-test rig (TODO.md).
 - The listener's queue is sized to the cap (`limits::backlog`), within `net.core.somaxconn`.
-- An eighth of the call turns are kept for settings, enrolling and settling.
+- An eighth of the call turns are kept for settings and enrolling; settles take no turn (a payment already made;
+  paid requests are bounded by the hold budget). A call cut short by its wait for a turn never counts against
+  Stilebase either.
 - The site client keeps hyper's own buffer limit: a 64 KiB one broke answers with large headers.
 - A low open-files limit (the usual 1,024 hard) still gets 64 connections, below the reserve's worst case, with the
   warning at start.

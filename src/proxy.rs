@@ -29,7 +29,7 @@ use crate::gate::{Check, Gate};
 use crate::health::{self, Health, SELF_CHECK_HEADER};
 use crate::keys;
 use crate::limits;
-use crate::places::{Answering, Connection, Noted, Place, Places, WebSocketShare};
+use crate::places::{Place, Places, WebSocketShare};
 use crate::protocol::{
     body_allowed, gate_failed, not_payable, unknown_payment, unreachable, GateRequest, Headers,
     Respond, UNKNOWN_RETRY,
@@ -502,23 +502,15 @@ async fn serve(
     let accept = |stream: tokio::net::TcpStream, peer: SocketAddr, place: Place| {
         let _ = stream.set_nodelay(true);
         keep_alive(&stream);
-        place.accepted();
         let serving = proxy.clone();
-        let connection_state = place.connection.clone();
-        let stream = Noted::new(stream, connection_state.clone());
         let own = Owned {
             place: Arc::new(Mutex::new(Some(place))),
-            connection: connection_state.clone(),
         };
         let kept = own.place.clone();
         let service = service_fn(move |mut request: Request<Incoming>| {
             let proxy = serving.clone();
-            let busy = own.connection.busy();
             request.extensions_mut().insert(own.clone());
-            async move {
-                let response = proxy.handle(request, peer).await;
-                Ok::<_, Infallible>(response.map(|body| Answering::new(body, busy).boxed()))
-            }
+            async move { Ok::<_, Infallible>(proxy.handle(request, peer).await) }
         });
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
@@ -536,8 +528,6 @@ async fn serve(
             tokio::select! {
                 _ = connection.as_mut() => return,
                 _ = stop.wait_for(|s| *s) => connection.as_mut().graceful_shutdown(),
-                // it never sent a request, and places ran short
-                () = connection_state.told_to_close() => connection.as_mut().graceful_shutdown(),
             }
             let _ = connection.await;
         });
@@ -606,11 +596,10 @@ async fn place_then_accept(
     (place, listener.accept().await)
 }
 
-/// A connection's place and state, as its requests see them: a WebSocket takes the place over.
+/// A connection's place, as its requests see it: a WebSocket takes it over.
 #[derive(Clone)]
 struct Owned {
     place: Arc<Mutex<Option<Place>>>,
-    connection: Arc<Connection>,
 }
 
 /// A payment header, also as spelled with underscores (`X_Payment`), which many servers read as the same header.
@@ -1269,18 +1258,18 @@ impl Proxy {
             headers.insert(header::UPGRADE, protocol);
         }
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-        // the joined connection keeps its HTTP connection's place, busy (never reclaimed) while it's open
-        let (share, place, busy) = match joining {
+        // the joined connection keeps its HTTP connection's place while it's open
+        let (share, place) = match joining {
             Some((share, owned)) => {
                 let place = owned.place.lock().unwrap_or_else(|e| e.into_inner()).take();
-                (Some(share), place, Some(owned.connection.busy()))
+                (Some(share), place)
             }
-            None => (None, None, None),
+            None => (None, None),
         };
         let switched = self.switched.clone();
         tokio::spawn(async move {
             let _open = switched.open;
-            let _held = (share, place, busy);
+            let _held = (share, place);
             let (Ok(visitor), Ok(site)) = (visitor_side.await, site_side.await) else {
                 return;
             };

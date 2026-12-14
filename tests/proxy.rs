@@ -2856,29 +2856,45 @@ async fn past_the_connection_cap_a_connection_waits_while_every_one_is_busy() {
     assert!(String::from_utf8_lossy(&slow).starts_with("HTTP/1.1 200"));
 }
 
-#[tokio::test]
-async fn connections_that_send_nothing_never_keep_a_request_out() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn calls_queued_for_a_turn_never_open_the_breaker() {
     let site = site().await;
+    // Stilebase answers within the budget (1 s), but a call that waited for its turn misses what's left of it
+    let api = Fake::start(|call| {
+        if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else {
+            std::thread::sleep(Duration::from_millis(700));
+            json_answer(json!({"action": "respond", "status": 402, "body": "pay"}))
+        }
+    })
+    .await;
     let gate = gate_with(
-        "",
-        &closed_port().await,
+        KEY,
+        &api.url(),
         &site.url(),
-        &[("STILEBASE_MAX_CONNECTIONS", "20")],
+        &[("STILEBASE_MAX_CALLS", "2")], // one turn for decisions
         std::future::pending(),
     )
     .await;
-    // more idle connections than places, each sending nothing
-    let mut idle = Vec::new();
-    for _ in 0..40 {
-        idle.push(tokio::net::TcpStream::connect(gate).await.unwrap());
+    get(gate, "/warm-up", &[]).await;
+    // requests 350 ms apart: each waits about 350 ms for the turn, then has 650 ms for a 700 ms call, more than the
+    // breaker's 5 failures in a row
+    let mut asking = Vec::new();
+    for n in 0..10 {
+        asking.push(tokio::spawn(async move {
+            get(gate, &format!("/r{n}"), &[]).await.status
+        }));
+        tokio::time::sleep(Duration::from_millis(350)).await;
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let got = tokio::time::timeout(Duration::from_secs(5), get(gate, "/", &[]))
-        .await
-        .expect("served though idle connections hold the places");
-    assert_eq!(got.status, 200);
+    for one in asking {
+        let status = one.await.unwrap();
+        assert!(status == 402 || status == 200, "{status}");
+    }
+    // the breaker is still closed: the next request is asked, and gets Stilebase's answer
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(get(gate, "/after", &[]).await.status, 402);
 }
-
 #[tokio::test]
 async fn headers_past_their_limit_are_431_and_never_reach_the_site() {
     let site = site().await;
