@@ -124,13 +124,20 @@ pub fn here(address: Option<SocketAddr>) -> Vec<Finding> {
             "the gate's health checks are off (STILEBASE_HEALTH_PORT=off): its state can't be read here",
         )];
     };
-    let Some((_, body)) = local_get(address, "/healthz") else {
+    let Some((status, body)) = local_get(address, "/healthz") else {
         return vec![fail(format!(
             "can't reach the gate's health checks at {address}: run this where the gate runs (docker exec, \
              kubectl exec, or on its server)"
         ))];
     };
-    read_health(&body)
+    let mut findings = read_health(&body);
+    if status != 200 && body["draining"].as_bool() != Some(true) {
+        findings.push(fail(
+            "the gate's own health check fails (/healthz): it's stalled or its proxy port doesn't answer; a front \
+             that checks it (Caddy, a load balancer) sends visitors around the gate. Look at its log, or restart it",
+        ));
+    }
+    findings
 }
 
 /// Whether the gate's upstream (its settings here, `STILEBASE_UPSTREAM`) can be reached now, connecting to it
@@ -140,7 +147,8 @@ pub async fn upstream_here() -> Finding {
         Ok(config) => config,
         Err(problem) => {
             return fail(format!(
-                "can't read the gate's settings here ({problem}): run this where the gate runs"
+                "can't read the gate's settings here ({problem}): run this with the gate's own settings in the \
+                 environment (docker exec, kubectl exec; under systemd, with its EnvironmentFile loaded)"
             ))
         }
     };
@@ -338,7 +346,8 @@ pub async fn visitors(url: &Uri) -> Vec<Finding> {
                 }
                 Ok(answer) if (200..300).contains(&answer.status) => fail(format!(
                     "an AI agent gets the page at {variant} ({}): a cache or a path rule in front (one by \
-                     extension, such as *.css) takes it for another page: {}",
+                     extension, such as *.css) takes it for another page; fix the rule and purge that address \
+                     from the cache: {}",
                     answer.status,
                     why_served(&answer.headers)
                 )),
@@ -392,7 +401,13 @@ pub fn judge(unpaid: &str, status: u16, required: Option<&str>) -> Result<String
                     .into(),
             ),
         },
-        403 => Ok("a forged payment is refused (403)".into()),
+        // Stilebase refuses a payment with its own 402; a 403 here is something else's (a firewall rule on the
+        // payment header in front of the gate, say), which would stop real payments too
+        403 => Err(
+            "a forged payment got 403, not Stilebase's 402: something in front of the gate may refuse payments \
+             (a firewall rule on PAYMENT-SIGNATURE): agents may not be able to pay"
+                .into(),
+        ),
         503 => Err(
             "a forged payment got 503: Stilebase couldn't judge it now; run this again in a minute".into(),
         ),
@@ -415,7 +430,9 @@ pub fn why_served(headers: &HeaderMap) -> String {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .is_some_and(|age| age > 0);
     if cached {
-        "a cache in front answered (its headers say so): turn caching off for your pages".into()
+        "a cache in front answered (its headers say so): turn caching off for your pages, and purge this address \
+         from it (this check's own visit may have put the page there)"
+            .into()
     } else {
         "the gate isn't in front of this address, a cache answered, or this page is free under your prices \
          (try a page that costs something)"
@@ -544,6 +561,32 @@ mod tests {
     }
 
     #[test]
+    fn a_failing_health_check_is_said_even_when_the_rest_is_fine() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(1) {
+                let mut stream = stream.unwrap();
+                let mut buffer = [0u8; 512];
+                let _ = stream.read(&mut buffer);
+                let body = r#"{"status":"failing","draining":false,"key":"ok","stilebase":"ok","connected":true}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 503 Service Unavailable\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let findings = here(Some(address));
+        assert!(
+            findings
+                .iter()
+                .any(|f| !f.ok && f.text.contains("own health check fails")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
     fn no_health_checks_here_is_said() {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = closed.local_addr().unwrap();
@@ -617,7 +660,9 @@ mod tests {
         assert!(judge(&unpaid, 503, None)
             .unwrap_err()
             .contains("run this again"));
-        assert!(judge(&unpaid, 403, None).is_ok());
+        assert!(judge(&unpaid, 403, None)
+            .unwrap_err()
+            .contains("in front of the gate"));
     }
 
     #[test]
