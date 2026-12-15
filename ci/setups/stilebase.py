@@ -21,23 +21,25 @@ decides: Counter = Counter()
 
 
 # what Stilebase asks on a priced page (the install check reads it to forge a payment)
-REQUIRED = base64.b64encode(
-    json.dumps(
-        {
-            "x402Version": 2,
-            "accepts": [
-                {
-                    "scheme": "exact",
-                    "network": "eip155:84532",
-                    "amount": "10000",
-                    "asset": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
-                    "payTo": "0x000000000000000000000000000000000000dEaD",
-                    "maxTimeoutSeconds": 60,
-                }
-            ],
-        }
-    ).encode()
-).decode()
+def required(error: str) -> str:
+    return base64.b64encode(
+        json.dumps(
+            {
+                "x402Version": 2,
+                "error": error,
+                "accepts": [
+                    {
+                        "scheme": "exact",
+                        "network": "eip155:84532",
+                        "amount": "10000",
+                        "asset": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+                        "payTo": "0x000000000000000000000000000000000000dEaD",
+                        "maxTimeoutSeconds": 60,
+                    }
+                ],
+            }
+        ).encode()
+    ).decode()
 
 
 def answer(path: str, headers: list) -> dict:
@@ -46,7 +48,9 @@ def answer(path: str, headers: list) -> dict:
     # /priced: the install check's page; Stilebase's check is asked to pay there (and on any spelling of it), a
     # forged payment refused, people served
     if path.lower().startswith("/priced") and agent:
-        return {"action": "respond", "status": 402, "headers": {"payment-required": REQUIRED}, "body": "pay"}
+        # a payment here can only be the check's forged one: refused, as Stilebase refuses a bad signature
+        error = "invalid_exact_evm_payload_signature" if paid else "PAYMENT-SIGNATURE header is required"
+        return {"action": "respond", "status": 402, "headers": {"payment-required": required(error)}, "body": "pay"}
     if path.startswith("/pay"):
         return {"action": "respond", "status": 402, "headers": {"content-type": "text/plain"}, "body": "pay"}
     if path.startswith("/blocked"):

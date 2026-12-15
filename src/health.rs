@@ -453,7 +453,7 @@ impl UpstreamTarget {
 
     /// Connects to the upstream (TCP, and TLS when it's https) within the connect timeout. None: the gate itself was
     /// out of open files, which says nothing of the site.
-    async fn reachable(&self) -> Option<bool> {
+    pub async fn reachable(&self) -> Option<bool> {
         let attempt = async {
             let stream = match TcpStream::connect((self.host.as_str(), self.port)).await {
                 Ok(stream) => stream,

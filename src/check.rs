@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{HeaderMap, Request, Uri};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::Empty;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use serde_json::{json, Value};
@@ -85,18 +85,19 @@ pub fn cli(args: &[String]) -> i32 {
             return 2;
         }
     };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("stilebase-gate check: {error}");
+            return 2;
+        }
+    };
     let mut findings = here(crate::health::checks_address());
+    findings.push(runtime.block_on(upstream_here()));
     if let Some(url) = url {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                eprintln!("stilebase-gate check: {error}");
-                return 2;
-            }
-        };
         findings.extend(runtime.block_on(visitors(&url)));
     }
     for finding in &findings {
@@ -129,12 +130,33 @@ pub fn here(address: Option<SocketAddr>) -> Vec<Finding> {
              kubectl exec, or on its server)"
         ))];
     };
-    let upstream = local_get(address, "/healthz/upstream").map(|(status, _)| status);
-    read_health(&body, upstream)
+    read_health(&body)
 }
 
-/// Findings from `/healthz`'s body and `/healthz/upstream`'s status (None: no answer).
-pub fn read_health(body: &Value, upstream: Option<u16>) -> Vec<Finding> {
+/// Whether the gate's upstream (its settings here, `STILEBASE_UPSTREAM`) can be reached now, connecting to it
+/// directly: the health checks' own upstream check only fails after several attempts, for a site briefly away.
+pub async fn upstream_here() -> Finding {
+    let config = match crate::config::Config::from(|name| std::env::var(name).ok()) {
+        Ok(config) => config,
+        Err(problem) => {
+            return fail(format!(
+                "can't read the gate's settings here ({problem}): run this where the gate runs"
+            ))
+        }
+    };
+    let upstream = config.upstream.to_string();
+    match crate::health::UpstreamTarget::of(&config).reachable().await {
+        Some(true) => ok(format!("your site is reachable from the gate ({upstream})")),
+        Some(false) => fail(format!(
+            "the gate can't reach your site at {upstream} (STILEBASE_UPSTREAM): check the address, and that \
+             your site lets the gate in (its firewall or allow-list); visitors get an error or go around the gate"
+        )),
+        None => fail("the gate is out of open files: its upstream can't be checked now"),
+    }
+}
+
+/// Findings from `/healthz`'s body.
+pub fn read_health(body: &Value) -> Vec<Finding> {
     let mut findings = vec![];
     let version = body["version"].as_str().unwrap_or("?");
     findings.push(match body["key"].as_str() {
@@ -172,14 +194,6 @@ pub fn read_health(body: &Value, upstream: Option<u16>) -> Vec<Finding> {
             "the gate is stopping (draining): run this again on a gate that's serving",
         ));
     }
-    findings.push(match upstream {
-        Some(200) => ok("your site is reachable from the gate (STILEBASE_UPSTREAM)"),
-        Some(_) => fail(
-            "the gate can't reach your site (STILEBASE_UPSTREAM): check the address, and that your site lets \
-             the gate in (its firewall or allow-list); visitors get an error or go around the gate",
-        ),
-        None => fail("the gate's upstream check didn't answer"),
-    });
     findings
 }
 
@@ -216,22 +230,17 @@ async fn get(client: &Https, url: &Uri, headers: &[(&str, &str)]) -> Result<Answ
     let request = request
         .body(Empty::new())
         .map_err(|error| error.to_string())?;
-    let answer = tokio::time::timeout(LIMIT, async {
-        let response = client
-            .request(request)
-            .await
-            .map_err(|error| format!("no answer ({error})"))?;
-        let (parts, body) = response.into_parts();
-        // read (and drop) the body, so the connection can be reused
-        let _ = body.collect().await;
-        Ok::<_, String>(Answer {
-            status: parts.status.as_u16(),
-            headers: parts.headers,
-        })
+    // the status and headers only: the body (a priced page may be a large file) is never read, its connection
+    // dropped with it
+    let response = tokio::time::timeout(LIMIT, client.request(request))
+        .await
+        .map_err(|_| format!("no answer within {} s", LIMIT.as_secs()))?
+        .map_err(|error| format!("no answer ({error})"))?;
+    let (parts, _body) = response.into_parts();
+    Ok(Answer {
+        status: parts.status.as_u16(),
+        headers: parts.headers,
     })
-    .await
-    .map_err(|_| format!("no answer within {} s", LIMIT.as_secs()))??;
-    Ok(answer)
 }
 
 /// What visitors get at `url`, as a person and as Stilebase's test agent.
@@ -267,7 +276,8 @@ pub async fn visitors(url: &Uri) -> Vec<Finding> {
         }
     }
 
-    let agent = [("user-agent", AGENT), ("accept", "*/*")];
+    // the same accept and encoding as the person: a cache keeping a copy by them (Vary) would answer the agent too
+    let agent = agent_headers(&[]);
     let required = match get(&client, url, &agent).await {
         Ok(answer) if answer.status == 402 => match header(&answer.headers, "payment-required") {
             Some(required) => {
@@ -309,17 +319,9 @@ pub async fn visitors(url: &Uri) -> Vec<Finding> {
     if let Some(required) = required {
         match forged_payment(&required, epoch_seconds(), random_nonce()) {
             Some(payment) => {
-                let paying = [
-                    ("user-agent", AGENT),
-                    ("accept", "*/*"),
-                    ("payment-signature", payment.as_str()),
-                ];
+                let paying = agent_headers(&[("payment-signature", payment.as_str())]);
                 findings.push(match get(&client, url, &paying).await {
-                    Ok(answer) if (200..300).contains(&answer.status) => fail(format!(
-                        "a forged payment got the page at {url} ({}): payments aren't checked by Stilebase there",
-                        answer.status
-                    )),
-                    Ok(answer) => ok(format!("a forged payment is refused ({})", answer.status)),
+                    Ok(answer) => judged(&required, &answer, url),
                     Err(error) => fail(format!("a forged payment got nothing at {url}: {error}")),
                 });
             }
@@ -328,6 +330,8 @@ pub async fn visitors(url: &Uri) -> Vec<Finding> {
             )),
         }
         for variant in variants(url) {
+            // a person first, as for the page: a cache keyed by extension keeps what a person got there
+            let _ = get(&client, &variant, BROWSER).await;
             findings.push(match get(&client, &variant, &agent).await {
                 Ok(answer) if answer.status == 402 => {
                     ok(format!("an AI agent is asked to pay at {variant} too"))
@@ -345,6 +349,55 @@ pub async fn visitors(url: &Uri) -> Vec<Finding> {
         }
     }
     findings
+}
+
+/// Stilebase's test agent with the person's accept and encoding, and `extra`.
+fn agent_headers<'a>(extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut headers: Vec<(&str, &str)> = BROWSER
+        .iter()
+        .filter(|(name, _)| matches!(*name, "accept" | "accept-encoding" | "accept-language"))
+        .copied()
+        .collect();
+    headers.push(("user-agent", AGENT));
+    headers.extend_from_slice(extra);
+    headers
+}
+
+fn judged(unpaid: &str, answer: &Answer, url: &Uri) -> Finding {
+    let required = header(&answer.headers, "payment-required");
+    match judge(unpaid, answer.status, required.as_deref()) {
+        Ok(text) => ok(text),
+        Err(text) => fail(format!("{text} ({url})")),
+    }
+}
+
+/// What a forged payment's answer says, from its status and `PAYMENT-REQUIRED`: Stilebase judged and refused it (a
+/// 402 whose error isn't the unpaid one's, or a 403), or what went wrong. `unpaid` is the unpaid 402's.
+pub fn judge(unpaid: &str, status: u16, required: Option<&str>) -> Result<String, String> {
+    let error = |header: &str| -> Option<Value> {
+        let value: Value = serde_json::from_slice(&base64_decode(header.trim())?).ok()?;
+        Some(value["error"].clone())
+    };
+    match status {
+        200..=299 => Err(format!(
+            "a forged payment got the page ({status}): payments aren't checked by Stilebase there"
+        )),
+        402 => match required.and_then(error) {
+            Some(refused) if Some(&refused) != error(unpaid).as_ref() => {
+                Ok(format!("a forged payment is refused by Stilebase ({refused})"))
+            }
+            _ => Err(
+                "a forged payment got the same 402 as no payment: it never reached the gate; something in front \
+                 removes PAYMENT-SIGNATURE (a CDN's header allow-list): agents can't pay"
+                    .into(),
+            ),
+        },
+        403 => Ok("a forged payment is refused (403)".into()),
+        503 => Err(
+            "a forged payment got 503: Stilebase couldn't judge it now; run this again in a minute".into(),
+        ),
+        _ => Err(format!("a forged payment got {status}, not Stilebase's refusal")),
+    }
 }
 
 fn header(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -471,7 +524,7 @@ mod tests {
     fn a_healthy_gate_is_all_ok() {
         let body = json!({"status": "ok", "draining": false, "key": "ok", "stilebase": "ok", "connected": true,
             "version": "0.2.0"});
-        let findings = read_health(&body, Some(200));
+        let findings = read_health(&body);
         assert!(findings.iter().all(|f| f.ok), "{findings:?}");
         assert!(findings[0].text.contains("0.2.0"));
     }
@@ -480,13 +533,13 @@ mod tests {
     fn each_problem_says_what_to_do() {
         let body =
             json!({"key": "missing", "stilebase": "failing", "connected": false, "draining": true});
-        let findings = read_health(&body, Some(503));
+        let findings = read_health(&body);
         let failed: Vec<_> = findings.iter().filter(|f| !f.ok).collect();
-        assert_eq!(failed.len(), 5, "{findings:?}");
+        assert_eq!(failed.len(), 4, "{findings:?}");
         assert!(failed[0].text.contains("STILEBASE_KEY_FILE"));
         assert!(failed[1].text.contains("outbound HTTPS"));
-        assert!(failed[4].text.contains("STILEBASE_UPSTREAM"));
-        let enrolling = read_health(&json!({"key": "enrolling"}), None);
+        assert!(failed[3].text.contains("stopping"));
+        let enrolling = read_health(&json!({"key": "enrolling"}));
         assert!(enrolling[0].text.contains("STILEBASE_DOMAIN"));
     }
 
@@ -535,6 +588,45 @@ mod tests {
         );
         assert!(forged_payment("not base64!", 0, String::new()).is_none());
         assert!(forged_payment(&crate::proxy::base64_encode(b"{}"), 0, String::new()).is_none());
+    }
+
+    #[test]
+    fn a_forged_payment_counts_as_refused_only_when_stilebase_judged_it() {
+        let header = |error: &str| {
+            crate::proxy::base64_encode(
+                json!({"x402Version": 2, "error": error, "accepts": []})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        let unpaid = header("PAYMENT-SIGNATURE header is required");
+        assert!(judge(
+            &unpaid,
+            402,
+            Some(&header("invalid_exact_evm_payload_signature"))
+        )
+        .is_ok());
+        // the same 402 as without a payment: it never got there
+        assert!(judge(&unpaid, 402, Some(&unpaid))
+            .unwrap_err()
+            .contains("removes PAYMENT-SIGNATURE"));
+        assert!(judge(&unpaid, 402, None).is_err());
+        assert!(judge(&unpaid, 200, None)
+            .unwrap_err()
+            .contains("got the page"));
+        assert!(judge(&unpaid, 503, None)
+            .unwrap_err()
+            .contains("run this again"));
+        assert!(judge(&unpaid, 403, None).is_ok());
+    }
+
+    #[test]
+    fn the_agent_asks_with_the_persons_accept_and_encoding() {
+        let headers = agent_headers(&[]);
+        for (name, value) in BROWSER.iter().filter(|(n, _)| n.starts_with("accept")) {
+            assert!(headers.contains(&(*name, *value)), "{name}");
+        }
+        assert!(headers.contains(&("user-agent", AGENT)));
     }
 
     #[test]

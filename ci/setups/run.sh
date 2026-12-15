@@ -131,6 +131,10 @@ for p in "${PROXIES[@]}"; do
   want=$([ "$n" = nginx ] && echo "200|" || echo "503|5")
   expect "$n: a POST the gate couldn't send on" "$(ask "$p" POST /b-post -d x=1 | cut -d'|' -f1,3)" "$want"
 done
+# the check tries the site itself: its first run says so (the health checks' own count needs several failures)
+out=$(gate_check) && fail "the install check passed with the site unreachable: $out" ||
+  { echo "$out" | grep -q "can't reach your site" && pass "the install check says the gate can't reach the site" ||
+    fail "the install check with the site unreachable: $out"; }
 compose start relay >/dev/null
 
 echo "== the gate stopped"
