@@ -32,7 +32,11 @@ set -euo pipefail
 
 STACK_ENV=${STACK_ENV:-/etc/stilebase-gate/stack.env}
 ETC=/etc/stilebase-gate
-STATE=/run/stilebase-gate
+# what lasts across a reboot (launched, terminated), and what doesn't (the reporter's count)
+KEEP=${KEEP:-/var/lib/stilebase-gate}
+STATE=${STATE:-/run/stilebase-gate}
+# the most a boot takes, its launch hook's heartbeat renewed meanwhile
+BOOT_LIMIT=${BOOT_LIMIT:-600}
 BIN=/usr/local/bin/stilebase-gate
 SELF=/usr/local/sbin/stilebase-gate-instance
 UNITS=${UNITS:-/etc/systemd/system}
@@ -75,19 +79,48 @@ imds() {
   curl -sSf -m 5 -H "X-aws-ec2-metadata-token: $token" "$IMDS_URL/latest/meta-data/$1"
 }
 
+dirs() { install -d -m 755 "$KEEP" "$STATE"; }
+
+# An AWS call tried 3 times: a throttled or dropped call never leaves a hook waiting out its timeout.
+retried() {
+  local attempt
+  for attempt in 1 2 3; do
+    "$@" && return 0
+    [ "$attempt" = 3 ] || sleep 2
+  done
+  return 1
+}
+
 lifecycle() { # hook result
   [ -n "$1" ] || return 0
-  aws autoscaling complete-lifecycle-action --auto-scaling-group-name "$ASG_NAME" --lifecycle-hook-name "$1" \
+  retried aws autoscaling complete-lifecycle-action --auto-scaling-group-name "$ASG_NAME" --lifecycle-hook-name "$1" \
     --instance-id "$INSTANCE" --lifecycle-action-result "$2" >/dev/null
 }
 
-secret() { aws secretsmanager get-secret-value --secret-id "$1" --query SecretString --output text; }
+heartbeat() { # hook
+  [ -z "$1" ] || aws autoscaling record-lifecycle-action-heartbeat --auto-scaling-group-name "$ASG_NAME" \
+    --lifecycle-hook-name "$1" --instance-id "$INSTANCE" >/dev/null || true
+}
+
+unhealthy() {
+  # outside the group's grace period too: a gate down in its first minutes is replaced as well
+  retried aws autoscaling set-instance-health --instance-id "$INSTANCE" --health-status Unhealthy \
+    --no-should-respect-grace-period
+}
+
+# A secret, from its own region (the ARN's), as the gate reads its key.
+secret() {
+  aws secretsmanager get-secret-value --region "$(cut -d: -f4 <<<"$1")" --secret-id "$1" \
+    --query SecretString --output text
+}
+
+left() { echo $((DEADLINE - SECONDS)); }
 
 # A free address of the pool, never another instance's (no reassociation). One still held by an instance being
-# terminated frees up within its drain: tried again for up to 4 minutes, inside the launch hook's 5.
+# terminated frees up within its drain: tried again until the boot's limit.
 take_address() {
-  local allocation attempt
-  for attempt in $(seq 1 48); do
+  local allocation
+  while :; do
     for allocation in $POOL; do
       if aws ec2 associate-address --allocation-id "$allocation" --instance-id "$INSTANCE" \
         --no-allow-reassociation >/dev/null 2>&1; then
@@ -95,7 +128,8 @@ take_address() {
         return 0
       fi
     done
-    [ "$attempt" = 48 ] || sleep 5
+    [ "$(left)" -gt 5 ] || break
+    sleep 5
   done
   log "no free address in the pool"
   return 1
@@ -111,7 +145,7 @@ install_binary() {
   esac
   url="$RELEASES_URL/v$GATE_VERSION/stilebase-gate-$GATE_VERSION-linux-$arch"
   tmp=$(mktemp "$BIN.XXXXXX")
-  if ! curl -sSfL --retry 5 --retry-all-errors -m 120 -o "$tmp" "$url"; then
+  if ! curl -sSfL --retry 5 --retry-all-errors -m "$(left)" -o "$tmp" "$url"; then
     rm -f "$tmp"
     log "couldn't download $url"
     return 1
@@ -134,15 +168,16 @@ ensure_user() {
 # held paid answers.
 memory_max() { awk '/^MemTotal:/ { printf "%d", $2 * 1024 * 3 / 4 }' /proc/meminfo; }
 
+# Called on its own (never inside $(...), where set -e doesn't hold): any step that fails stops the boot.
 write_settings() {
-  local memory origin headers
-  memory=$(memory_max)
+  local origin headers
   origin=$(secret "$ORIGIN_SECRET_ARN")
   [[ "$origin" =~ ^[!-~]{32,256},[!-~]{32,256}$ && "$origin" != *[\"\\\$\`\']* ]] ||
     { log "the origin secret isn't two secrets of 32 to 256 characters, comma-separated"; return 1; }
   install -d -m 755 "$ETC"
   if [ -n "$UPSTREAM_HEADERS_SECRET_ARN" ]; then
     headers=$(secret "$UPSTREAM_HEADERS_SECRET_ARN")
+    [ -n "$headers" ] || { log "the upstream headers' secret is empty"; return 1; }
     (umask 027 && printf '%s\n' "$headers" >"$ETC/upstream-headers")
     chgrp stilebase-gate "$ETC/upstream-headers"
   fi
@@ -161,10 +196,9 @@ write_settings() {
       echo "STILEBASE_ORIGIN_SECRETS=$origin"
       echo "STILEBASE_DRAIN_IDLE_S=65"
       echo "STILEBASE_WATCHDOG_EXIT=1"
-      echo "STILEBASE_HOLD_BUDGET_BYTES=$((memory / 4))"
+      echo "STILEBASE_HOLD_BUDGET_BYTES=$((MEMORY / 4))"
     } >"$ETC/gate.env"
   )
-  echo "$memory"
 }
 
 write_units() { # memory
@@ -236,50 +270,58 @@ EOF
 # The gate's own checks only (it runs and serves), never Stilebase or the site: an outage of either must not stop a
 # rollout or a replacement.
 wait_ready() {
-  local attempt
-  for attempt in $(seq 1 120); do
+  while :; do
     if curl -sf -m 2 -o /dev/null "$HEALTH/healthz/live" && curl -sf -m 2 -o /dev/null "$HEALTH/healthz"; then
       return 0
     fi
-    [ "$attempt" = 120 ] || sleep 2
+    [ "$(left)" -gt 2 ] || return 1
+    sleep 2
   done
-  return 1
 }
 
-# A boot that stops anywhere before the end abandons the launch: the group replaces the instance at once rather than
-# waiting out the hook.
-abandon_unless_launched() {
-  [ ! -e "$STATE/launched" ] || return 0
+# A boot that stops anywhere before the end abandons the launch (or, with no launch hook, reports the instance
+# unhealthy): the group replaces it at once.
+boot_ended() {
+  [ -z "${BEATING:-}" ] || kill "$BEATING" 2>/dev/null || true
+  [ ! -e "$KEEP/launched" ] || return 0
   [ -n "${INSTANCE:-}" ] || return 0
-  log "boot failed: the launch is abandoned"
-  lifecycle "$LAUNCH_HOOK" ABANDON || true
+  log "boot failed: the instance is given back"
+  if [ -n "$LAUNCH_HOOK" ]; then
+    lifecycle "$LAUNCH_HOOK" ABANDON || true
+  else
+    unhealthy || true
+  fi
 }
 
 boot() {
   read_stack
   require GATE_VERSION GATE_SHA256 AWS_REGION ASG_NAME POOL KEY_SECRET_ARN ORIGIN_SECRET_ARN UPSTREAM
-  install -d -m 755 "$STATE"
+  dirs
+  DEADLINE=$((SECONDS + BOOT_LIMIT))
   INSTANCE=$(imds instance-id)
-  trap abandon_unless_launched EXIT
+  trap boot_ended EXIT
+  # the launch hook's heartbeat renewed while the boot lasts (an address held by a draining instance, a slow download)
+  (while sleep 60; do heartbeat "$LAUNCH_HOOK"; done) &
+  BEATING=$!
   take_address
   install_binary
   ensure_user
-  local memory
-  memory=$(write_settings)
+  MEMORY=$(memory_max)
+  write_settings
   install -m 755 "$0" "$SELF"
-  write_units "$memory"
+  write_units "$MEMORY"
   systemctl daemon-reload
-  systemctl enable --now stilebase-gate.service stilebase-gate-on-terminate.timer
-  wait_ready || { log "the gate's own checks didn't answer within 4 minutes"; return 1; }
-  touch "$STATE/launched"
-  systemctl enable --now stilebase-gate-report-health.timer
+  systemctl enable --now stilebase-gate.service stilebase-gate-on-terminate.timer stilebase-gate-report-health.timer
+  wait_ready || { log "the gate's own checks didn't answer within the boot's $BOOT_LIMIT s"; return 1; }
   lifecycle "$LAUNCH_HOOK" CONTINUE
+  touch "$KEEP/launched"
   log "the gate is up"
 }
 
 report_health() {
   read_stack
-  [ -e "$STATE/launched" ] && [ ! -e "$STATE/terminating" ] || return 0
+  dirs
+  [ -e "$KEEP/launched" ] && [ ! -e "$STATE/terminating" ] && [ ! -e "$KEEP/terminated" ] || return 0
   if curl -sf -m 3 -o /dev/null "$HEALTH/healthz/live"; then
     rm -f "$STATE/failures"
     return 0
@@ -290,30 +332,29 @@ report_health() {
   log "the gate's liveness check failed ($failures in a row)"
   if [ "$failures" -ge 6 ] && [ ! -e "$STATE/reported" ]; then
     INSTANCE=$(imds instance-id)
-    aws autoscaling set-instance-health --instance-id "$INSTANCE" --health-status Unhealthy
+    unhealthy
     touch "$STATE/reported"
     log "reported unhealthy: the group replaces this instance"
   fi
 }
 
+# Each run until the hook is completed: a failed call is tried again at the next (the gate, once stopped, stays so).
 on_terminate() {
   read_stack
-  [ ! -e "$STATE/terminating" ] || return 0
+  dirs
+  [ ! -e "$KEEP/terminated" ] || return 0
   [ "$(imds autoscaling/target-lifecycle-state 2>/dev/null || true)" = Terminated ] || return 0
-  touch "$STATE/terminating"
   INSTANCE=$(imds instance-id)
+  # the reporter stands aside: a gate draining or stopped is meant to be
+  touch "$STATE/terminating"
   log "the group terminates this instance: the gate drains"
   # the hook's heartbeat (4 minutes) renewed while the gate drains
-  (
-    while sleep 60; do
-      [ -z "$TERMINATE_HOOK" ] || aws autoscaling record-lifecycle-action-heartbeat --auto-scaling-group-name \
-        "$ASG_NAME" --lifecycle-hook-name "$TERMINATE_HOOK" --instance-id "$INSTANCE" >/dev/null || true
-    done
-  ) &
+  (while sleep 60; do heartbeat "$TERMINATE_HOOK"; done) &
   local beating=$!
   systemctl stop stilebase-gate.service || true
   kill "$beating" 2>/dev/null || true
   lifecycle "$TERMINATE_HOOK" CONTINUE
+  touch "$KEEP/terminated"
   log "drained: termination continues"
 }
 

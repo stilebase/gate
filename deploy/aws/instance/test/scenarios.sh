@@ -26,11 +26,11 @@ GATE_VERSION=9.9.9
 GATE_SHA256=$1
 AWS_REGION=eu-west-1
 ASG_NAME=gate-asg
-LAUNCH_HOOK=gate-launch
 TERMINATE_HOOK=gate-terminate
-POOL=eipalloc-busy eipalloc-free
+POOL=${POOL:-eipalloc-busy eipalloc-free}
+LAUNCH_HOOK=${LAUNCH_HOOK-gate-launch}
 KEY_SECRET_ARN=arn:aws:secretsmanager:eu-west-1:111122223333:secret:gate-key-AbCdEf
-ORIGIN_SECRET_ARN=arn:aws:secretsmanager:eu-west-1:111122223333:secret:gate-origin-AbCdEf
+ORIGIN_SECRET_ARN=arn:aws:secretsmanager:us-east-1:111122223333:secret:gate-origin-AbCdEf
 UPSTREAM=http://127.0.0.1:9
 API_URL=http://127.0.0.1:9
 RELEASES_URL=http://127.0.0.1:8099/releases
@@ -54,8 +54,28 @@ $SCRIPT boot 2>/work/out.txt && fail "booted a binary that doesn't match" || pas
 expect "... not installed" "$([ -e /usr/local/bin/stilebase-gate ] && echo yes || echo no)" "no"
 expect "... the launch abandoned" "$(calls 'complete-lifecycle-action.*gate-launch.*ABANDON')" "1"
 
+echo "== a secret that can't be read"
+stack "$sha" "UPSTREAM_HEADERS_SECRET_ARN=arn:aws:secretsmanager:eu-west-1:111122223333:secret:headers-unreadable"
+$SCRIPT boot 2>/dev/null && fail "booted without the upstream headers" || pass "the upstream headers unread: no boot"
+expect "... the launch abandoned" "$(calls 'gate-launch.*ABANDON')" "1"
+expect "... no settings written" "$([ -e /etc/stilebase-gate/gate.env ] && echo written || echo none)" "none"
+
+echo "== no free address within the boot's limit"
+POOL=eipalloc-busy stack "$sha"
+start=$SECONDS
+BOOT_LIMIT=8 $SCRIPT boot 2>/dev/null && fail "booted without an address" || pass "no address: no boot"
+expect "... within the limit" "$((SECONDS - start < 20))" "1"
+expect "... the launch abandoned" "$(calls 'gate-launch.*ABANDON')" "1"
+
+echo "== a failed boot without a launch hook"
+LAUNCH_HOOK="" stack "$(printf '0%.0s' {1..64})"
+$SCRIPT boot 2>/dev/null && fail "booted a binary that doesn't match" || pass "refused"
+expect "... the instance reported unhealthy, grace period or not" \
+  "$(calls 'set-instance-health.*Unhealthy.*--no-should-respect-grace-period')" "1"
+
 echo "== boot"
-stack "$sha" "DOMAIN=shop.example.com"
+stack "$sha" "DOMAIN=shop.example.com
+UPSTREAM_HEADERS_SECRET_ARN=arn:aws:secretsmanager:eu-west-1:111122223333:secret:gate-headers-AbCdEf"
 if $SCRIPT boot 2>/work/out.txt; then pass "booted"; else fail "boot: $(cat /work/out.txt)"; fi
 expect "the busy address left, the free one taken" \
   "$(grep associate-address /work/calls.log | grep -o 'eipalloc-[a-z]*' | tr '\n' ' ')" "eipalloc-busy eipalloc-free "
@@ -64,6 +84,10 @@ expect "the binary installed" "$(sha256sum /usr/local/bin/stilebase-gate | cut -
 expect "the gate answers its checks" "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/healthz)" "200"
 expect "the launch completed" "$(calls 'complete-lifecycle-action.*gate-launch.*CONTINUE')" "1"
 env=/etc/stilebase-gate/gate.env
+expect "each secret read in its own region" "$(grep -c 'get-secret-value --region us-east-1 .*gate-origin' /work/calls.log) $(grep -c 'get-secret-value --region eu-west-1 .*gate-headers' /work/calls.log)" "1 1"
+expect "the upstream headers in their file, for the gate only" \
+  "$(cat /etc/stilebase-gate/upstream-headers) $(stat -c '%a %G' /etc/stilebase-gate/upstream-headers)" \
+  "X-Origin-Auth: s3cret 640 stilebase-gate"
 expect "the settings readable by root only" "$(stat -c %a $env)" "600"
 expect "... the origin secrets from their secret" "$(grep -c "^STILEBASE_ORIGIN_SECRETS=a\{40\},b\{40\}$" $env)" "1"
 expect "... behind CloudFront" "$(grep -c -e '^STILEBASE_IP_HEADER=CloudFront-Viewer-Address$' -e '^STILEBASE_DRAIN_IDLE_S=65$' -e '^STILEBASE_WATCHDOG_EXIT=1$' -e '^STILEBASE_DOMAIN=shop.example.com$' $env)" "4"
@@ -81,7 +105,8 @@ out=$(SYSTEMD_LOG_LEVEL=warning /usr/bin/systemd-analyze verify /etc/systemd/sys
   /etc/systemd/system/stilebase-gate*.timer 2>&1)
 expect "systemd accepts the units" "$out" ""
 
-echo "== the health reporter"
+echo "== the health reporter, after a reboot (what /run held is gone)"
+rm -rf /run/stilebase-gate
 : >/work/calls.log
 /usr/local/sbin/stilebase-gate-instance report-health 2>/dev/null
 expect "a gate that answers: nothing reported" "$(calls set-instance-health)" "0"
@@ -89,7 +114,8 @@ kill -STOP "$(cat /work/gate.pid)"
 for _ in 1 2 3 4 5; do /usr/local/sbin/stilebase-gate-instance report-health 2>/dev/null; done
 expect "a hung gate: not after 5 checks" "$(calls set-instance-health)" "0"
 /usr/local/sbin/stilebase-gate-instance report-health 2>/dev/null
-expect "... unhealthy after 6 (a minute)" "$(calls 'set-instance-health.*Unhealthy')" "1"
+expect "... unhealthy after 6 (a minute), grace period or not" \
+  "$(calls 'set-instance-health.*Unhealthy.*--no-should-respect-grace-period')" "1"
 /usr/local/sbin/stilebase-gate-instance report-health 2>/dev/null
 expect "... reported once" "$(calls set-instance-health)" "1"
 kill -CONT "$(cat /work/gate.pid)"
@@ -100,11 +126,14 @@ echo "== termination"
 /usr/local/sbin/stilebase-gate-instance on-terminate
 expect "in service: nothing" "$(wc -l </work/calls.log | tr -d ' ')" "0"
 echo Terminated >/work/target-lifecycle-state
-/usr/local/sbin/stilebase-gate-instance on-terminate 2>/dev/null
+echo 3 >/work/fail-complete
+/usr/local/sbin/stilebase-gate-instance on-terminate 2>/dev/null && fail "the hook's completion failed, unsaid" ||
+  pass "the hook's completion failed 3 times: said"
+expect "... tried again at the next run" "$(/usr/local/sbin/stilebase-gate-instance on-terminate 2>/dev/null; calls 'gate-terminate.*CONTINUE')" "4"
 expect "terminated: the gate stopped" "$(kill -0 "$(cat /work/gate.pid)" 2>/dev/null && echo running || echo stopped)" "stopped"
-expect "... then the hook completed" "$(grep -n -e 'stop stilebase-gate' -e 'gate-terminate.*CONTINUE' /work/calls.log | cut -d: -f2 | cut -c1-20 | tr '\n' '|')" "systemctl stop stile|autoscaling complete|"
+expect "... then the hook completed" "$(grep -e 'stop stilebase-gate' -e 'gate-terminate.*CONTINUE' /work/calls.log | head -2 | cut -c1-20 | tr '\n' '|')" "systemctl stop stile|autoscaling complete|"
 /usr/local/sbin/stilebase-gate-instance on-terminate 2>/dev/null
-expect "... once" "$(calls 'gate-terminate.*CONTINUE')" "1"
+expect "... then no more" "$(calls 'gate-terminate.*CONTINUE')" "4"
 /usr/local/sbin/stilebase-gate-instance report-health 2>/dev/null
 expect "a stopped gate while terminating isn't reported" "$(calls set-instance-health)" "0"
 

@@ -6,7 +6,22 @@ case "$1 $2" in
     [[ "$*" == *eipalloc-busy* ]] && { echo "AddressInUse" >&2; exit 254; }
     echo '{"AssociationId": "eipassoc-1"}' ;;
   "secretsmanager get-secret-value")
-    [[ "$*" == *origin* ]] && echo "$(printf 'a%.0s' {1..40}),$(printf 'b%.0s' {1..40})" ;;
+    if [[ "$*" == *unreadable* ]]; then
+      echo "AccessDenied" >&2
+      exit 254
+    elif [[ "$*" == *headers* ]]; then
+      echo "X-Origin-Auth: s3cret"
+    elif [[ "$*" == *origin* ]]; then
+      echo "$(printf 'a%.0s' {1..40}),$(printf 'b%.0s' {1..40})"
+    fi ;;
+  "autoscaling complete-lifecycle-action")
+    # /work/fail-complete holds how many calls fail before one goes through
+    left=$(cat /work/fail-complete 2>/dev/null || echo 0)
+    if [ "$left" -gt 0 ]; then
+      echo $((left - 1)) >/work/fail-complete
+      echo "Throttling" >&2
+      exit 254
+    fi ;;
   autoscaling\ *) ;;
   *) echo "unexpected: $*" >&2; exit 1 ;;
 esac
