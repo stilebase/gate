@@ -108,8 +108,9 @@ Stilebase. Until it has a site, every request passes. A site key rotated or a si
 ## Checking an install
 
 Where the gate runs, with its settings (`docker exec stilebase-gate /stilebase-gate check …`, `kubectl exec`; under
-systemd, with the unit's `EnvironmentFile` loaded, for example `sudo sh -c 'set -a; . /etc/stilebase-gate.env;
-stilebase-gate check …'`), with the public address of a page that costs something:
+systemd, with the unit's `EnvironmentFile` read the way systemd reads it, for example `sudo systemd-run --pipe
+--wait -p EnvironmentFile=/etc/stilebase-gate.env /usr/local/bin/stilebase-gate check …`), with the public address
+of a page that costs something (the one your pages are served at: the check follows no redirect):
 
 ```bash
 stilebase-gate check https://shop.example.com/listings/42

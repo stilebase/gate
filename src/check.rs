@@ -95,7 +95,16 @@ pub fn cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let mut findings = here(crate::health::checks_address());
+    let disabled = crate::config::Config::from(|name| std::env::var(name).ok())
+        .is_ok_and(|config| config.disabled);
+    let mut findings = if disabled {
+        // its key, Stilebase and the connection are never tried: naming them would send the owner after the wrong thing
+        vec![fail(
+            "STILEBASE_DISABLED is set: the gate passes every request without asking Stilebase; remove it to gate",
+        )]
+    } else {
+        here(crate::health::checks_address())
+    };
     findings.push(runtime.block_on(upstream_here()));
     if let Some(url) = url {
         findings.extend(runtime.block_on(visitors(&url)));
@@ -266,7 +275,11 @@ pub async fn visitors(url: &Uri) -> Vec<Finding> {
 
     // a person first: a cache in front would keep their page and give it to the agent after
     match get(&client, url, BROWSER).await {
-        Ok(person) if (200..400).contains(&person.status) => {
+        Ok(person) if (300..400).contains(&person.status) => {
+            findings.push(fail(redirected(url, &person)));
+            return findings;
+        }
+        Ok(person) if (200..300).contains(&person.status) => {
             findings.push(ok(format!("a person gets {url} ({})", person.status)))
         }
         Ok(person) if matches!(person.status, 402 | 403) => findings.push(fail(format!(
@@ -302,6 +315,10 @@ pub async fn visitors(url: &Uri) -> Vec<Finding> {
                 None
             }
         },
+        Ok(answer) if (300..400).contains(&answer.status) => {
+            findings.push(fail(redirected(url, &answer)));
+            None
+        }
         Ok(answer) if (200..300).contains(&answer.status) => {
             findings.push(fail(format!(
                 "an AI agent gets the page at {url} ({}): {}",
@@ -412,6 +429,21 @@ pub fn judge(unpaid: &str, status: u16, required: Option<&str>) -> Result<String
             "a forged payment got 503: Stilebase couldn't judge it now; run this again in a minute".into(),
         ),
         _ => Err(format!("a forged payment got {status}, not Stilebase's refusal")),
+    }
+}
+
+/// A redirect: the check asks one address, never following, so it names where to run it instead.
+fn redirected(url: &Uri, answer: &Answer) -> String {
+    match header(&answer.headers, "location") {
+        Some(location) => format!(
+            "{url} redirects ({}) to {location}: run the check on the address your pages are served at",
+            answer.status
+        ),
+        None => format!(
+            "{url} answers a redirect ({}) without a Location: run the check on the address your pages are \
+             served at",
+            answer.status
+        ),
     }
 }
 
@@ -672,6 +704,32 @@ mod tests {
             assert!(headers.contains(&(*name, *value)), "{name}");
         }
         assert!(headers.contains(&("user-agent", AGENT)));
+    }
+
+    #[test]
+    fn a_redirect_names_where_to_run_the_check() {
+        let mut headers = HeaderMap::new();
+        headers.insert("location", "https://www.shop.example/x".parse().unwrap());
+        let url: Uri = "http://shop.example/x".parse().unwrap();
+        let text = redirected(
+            &url,
+            &Answer {
+                status: 301,
+                headers,
+            },
+        );
+        assert!(
+            text.contains("https://www.shop.example/x") && text.contains("301"),
+            "{text}"
+        );
+        let none = redirected(
+            &url,
+            &Answer {
+                status: 302,
+                headers: HeaderMap::new(),
+            },
+        );
+        assert!(none.contains("without a Location"));
     }
 
     #[test]
