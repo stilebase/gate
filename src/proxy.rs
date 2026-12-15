@@ -36,6 +36,24 @@ use crate::protocol::{
 
 type Body = BoxBody<Bytes, hyper::Error>;
 type Connector = hyper_rustls::HttpsConnector<HttpConnector>;
+
+/// The blocks a held paid answer is kept in.
+const HOLD_BLOCK: usize = 64 * 1024;
+
+/// Copies `data` into `held`'s blocks of [`HOLD_BLOCK`], `block` the one being filled.
+fn keep(held: &mut Vec<Bytes>, block: &mut Vec<u8>, mut data: &[u8]) {
+    while !data.is_empty() {
+        if block.capacity() == 0 {
+            block.reserve_exact(HOLD_BLOCK);
+        }
+        let take = data.len().min(HOLD_BLOCK - block.len());
+        block.extend_from_slice(&data[..take]);
+        data = &data[take..];
+        if block.len() == HOLD_BLOCK {
+            held.push(Bytes::from(std::mem::take(block)));
+        }
+    }
+}
 type Upstream = Client<Timed, Sent>;
 
 /// The header carrying the origin secret (`STILEBASE_ORIGIN_SECRETS`), added by the owner's CDN.
@@ -306,7 +324,20 @@ impl tower_service::Service<Uri> for Timed {
         let limit = self.limit;
         Box::pin(async move {
             match tokio::time::timeout(limit, connecting).await {
-                Ok(connected) => connected,
+                Ok(Ok(stream)) => {
+                    // the site's kernel buffers capped when it's near (limits.rs)
+                    let tcp = match &stream {
+                        hyper_rustls::MaybeHttpsStream::Http(io) => io.inner(),
+                        hyper_rustls::MaybeHttpsStream::Https(tls) => {
+                            tls.inner().get_ref().0.inner().inner()
+                        }
+                    };
+                    if let Ok(peer) = tcp.peer_addr() {
+                        limits::cap_near_socket(tcp, peer.ip());
+                    }
+                    Ok(stream)
+                }
+                Ok(Err(error)) => Err(error),
                 Err(_) => Err("connecting to the site took too long".into()),
             }
         })
@@ -318,9 +349,6 @@ fn upstream_client(config: &Config) -> Upstream {
     http.enforce_http(false);
     http.set_nodelay(true);
     http.set_keepalive(Some(Duration::from_secs(60)));
-    // the site's connections' kernel buffers capped, as the proxy's (limits.rs)
-    http.set_send_buffer_size(Some(limits::SOCKET_BUFFER));
-    http.set_recv_buffer_size(Some(limits::SOCKET_BUFFER));
     http.set_connect_timeout(Some(config.connect_timeout));
     let mut builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_webpki_roots()
@@ -457,7 +485,7 @@ async fn serve(
     });
     let accept = |stream: tokio::net::TcpStream, peer: SocketAddr| {
         let _ = stream.set_nodelay(true);
-        limits::cap_socket_buffers(&stream);
+        limits::cap_near_socket(&stream, peer.ip());
         keep_alive(&stream);
         let serving = proxy.clone();
         let service = service_fn(move |request| {
@@ -1007,7 +1035,11 @@ impl Proxy {
         // the bytes held are counted against the hold budget as they're read, and kept until the answer is sent
         let limit = usize::try_from(hold.max_bytes).unwrap_or(usize::MAX);
         let mut reading = Limited::new(body, limit);
+        // copied into blocks of HOLD_BLOCK: a frame is a slice of the connection's read buffer, which it would keep
+        // whole (a site flushing a few bytes at a time pins a buffer each), so held memory is what's counted plus
+        // the block being filled
         let mut held: Vec<Bytes> = Vec::new();
+        let mut block: Vec<u8> = Vec::new();
         let mut room: Option<OwnedSemaphorePermit> = None;
         while let Some(frame) = reading.frame().await {
             let frame = match frame {
@@ -1033,7 +1065,10 @@ impl Proxy {
                     return own(unknown_payment(UNKNOWN_RETRY));
                 }
             }
-            held.push(data);
+            keep(&mut held, &mut block, &data);
+        }
+        if !block.is_empty() {
+            held.push(Bytes::from(block));
         }
         self.fail_at(Fault::Settling);
         let settled = match self.gate.settle(hold, parts.status.as_u16(), &held).await {
@@ -1312,6 +1347,22 @@ fn base64_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_answer_is_copied_into_whole_blocks_never_kept_as_its_frames() {
+        let mut held = vec![];
+        let mut block = vec![];
+        let mut sent = vec![];
+        // a site flushing a few hundred bytes at a time, each frame a slice of a larger buffer
+        for i in 0..1000u32 {
+            let frame = Bytes::from(vec![(i % 251) as u8; 300 + (i as usize % 7)]);
+            sent.extend_from_slice(&frame);
+            keep(&mut held, &mut block, &frame);
+        }
+        held.push(Bytes::from(block));
+        assert!(held[..held.len() - 1].iter().all(|b| b.len() == HOLD_BLOCK));
+        assert_eq!(held.concat(), sent);
+    }
 
     #[test]
     fn a_websocket_switch_is_checked_as_rfc_6455_says() {

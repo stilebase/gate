@@ -94,6 +94,13 @@ fn main() {
                 "requests at once the memory holds (past them, requests pass or go around)"
             );
         }
+        if let Some(soft) = ceiling.lowered {
+            tracing::warn!(
+                was = soft,
+                open_files = ceiling.files,
+                "the open-files limit set for the gate was lowered to what its memory holds (a flood past it would get the gate killed); for many WebSockets, set STILEBASE_OPEN_FILES"
+            );
+        }
         if config.open_files.is_none() && ceiling.wanted < limits::SMALL_REQUESTS {
             tracing::warn!(
                 requests = ceiling.wanted,

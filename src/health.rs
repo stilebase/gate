@@ -115,15 +115,21 @@ impl Health {
         self.accepted_at.store(self.millis() + 1, Ordering::Relaxed);
     }
 
-    /// At its ceiling within the last 3 s, and still accepting connections (one within 2 s): a self-check that failed
+    /// At its ceiling within the last 3 s, and still serving: a connection accepted or an answer finished within 2 s
+    /// (a front keeping connections open sends its requests on them, accepting nothing new). A self-check that failed
     /// then says the gate is full, which more gates answer, not that it's broken (failing it would send every request
-    /// around, not only those past the ceiling). A gate that stays out of files, accepting nothing, isn't full but
+    /// around, not only those past the ceiling). A gate that stays out of files, serving nothing, isn't full but
     /// stuck: its checks fail, and its proxy takes it out.
     pub fn full(&self) -> bool {
+        // read before the clock: one stored since by another thread is never ahead of it
+        let out_of_files = self.out_of_files_at.load(Ordering::Relaxed);
+        let served = self
+            .accepted_at
+            .load(Ordering::Relaxed)
+            .max(self.moved_at.load(Ordering::Relaxed));
         let now = self.millis() + 1;
-        let within = |at: u64, ms: u64| at != 0 && now - at < ms;
-        within(self.out_of_files_at.load(Ordering::Relaxed), 3000)
-            && within(self.accepted_at.load(Ordering::Relaxed), 2000)
+        let within = |at: u64, ms: u64| at != 0 && now.saturating_sub(at) < ms;
+        within(out_of_files, 3000) && within(served, 2000)
     }
 
     fn millis(&self) -> u64 {
@@ -1233,8 +1239,13 @@ mod tests {
         let health = Health::aged(Duration::from_secs(10));
         // an accept long ago, none since
         health.accepted_at.store(1, Ordering::Relaxed);
+        health.moved_at.store(1, Ordering::Relaxed);
         health.out_of_files();
         assert!(!health.full());
+        // an answer finished on a connection kept open: still serving
+        health.moved();
+        assert!(health.full());
+        health.moved_at.store(1, Ordering::Relaxed);
         assert!(!self_check(address, &health).await);
     }
 

@@ -24,13 +24,37 @@ pub const BUFFER: usize = 64 * 1024;
 
 /// The kernel's buffers on the gate's own sockets, each way (`SO_SNDBUF`, `SO_RCVBUF`): the proxy's connection's (what it sends a slow reader)
 /// and the site's (what it receives ahead of one). Left to the kernel, a slow reader's grew to megabytes, charged to
-/// the gate's memory (about 460 KiB a request measured, ci/setups/measure.sh). Both ends are local (the proxy in
-/// front, the site behind), so this costs little speed: the kernel doubles it, 64 KiB at 1 ms is 64 MB/s a
-/// connection (at 20 ms, a CDN in front of the gate, 3 MB/s).
+/// the gate's memory (about 460 KiB a request measured, ci/setups/measure.sh). Only on connections to near addresses
+/// (loopback, private: the proxy in front, the site behind, on the same host or network), where it costs little speed:
+/// the kernel doubles it, 64 KiB at 1 ms is 64 MB/s a connection. A peer across the internet (a CDN straight in front,
+/// a remote site) keeps the kernel's own, which a capped window would slow to a few MB/s; such a setup can take more
+/// memory a request than [`PER_REQUEST`] counts (README).
 pub const SOCKET_BUFFER: usize = 32 * 1024;
 
 /// What the site's answer may queue in the gate's HTTP buffers (its headers among it): a site's own headers are small.
 pub const SITE_BUFFER: usize = 64 * 1024;
+
+/// A near address: loopback, private, link-local, unique-local.
+pub fn near(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => near(v4.into()),
+            None => {
+                v6.is_loopback()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        },
+    }
+}
+
+/// Caps a socket's kernel buffers when its peer is [`near`].
+pub fn cap_near_socket(socket: &impl std::os::fd::AsRawFd, peer: std::net::IpAddr) {
+    if near(peer) {
+        cap_socket_buffers(socket);
+    }
+}
 
 /// Caps a socket's kernel buffers at [`SOCKET_BUFFER`] each way. Best effort: a socket left as it was still works.
 pub fn cap_socket_buffers(socket: &impl std::os::fd::AsRawFd) {
@@ -145,6 +169,8 @@ pub struct Ceiling {
     pub wanted: u64,
     /// Why the limit couldn't be read or set.
     pub error: Option<io::Error>,
+    /// The soft limit it lowered, below the hard one: set by someone (a runtime's own default is its hard limit).
+    pub lowered: Option<u64>,
 }
 
 /// Sets the soft open-files limit for `wanted` requests at once by the rule above ([`target`]).
@@ -158,9 +184,11 @@ pub fn set(wanted: u64, limited: bool, chosen: Option<u64>) -> Ceiling {
                 requests: requests_in(1024),
                 wanted,
                 error: Some(error),
+                lowered: None,
             }
         }
     };
+    let set_by_someone = |files: u64| (files < soft && soft < hard).then_some(soft);
     let files = target(soft, hard, files_for(wanted), limited, chosen);
     if files == soft {
         return Ceiling {
@@ -168,6 +196,7 @@ pub fn set(wanted: u64, limited: bool, chosen: Option<u64>) -> Ceiling {
             requests: requests_in(files),
             wanted,
             error: None,
+            lowered: None,
         };
     }
     let limit = libc::rlimit {
@@ -181,6 +210,7 @@ pub fn set(wanted: u64, limited: bool, chosen: Option<u64>) -> Ceiling {
             requests: requests_in(files),
             wanted,
             error: None,
+            lowered: set_by_someone(files),
         }
     } else {
         Ceiling {
@@ -188,6 +218,7 @@ pub fn set(wanted: u64, limited: bool, chosen: Option<u64>) -> Ceiling {
             requests: requests_in(soft),
             wanted,
             error: Some(io::Error::last_os_error()),
+            lowered: None,
         }
     }
 }
@@ -276,6 +307,26 @@ mod tests {
         assert_eq!(target(1024, 1_048_576, 4274, true, Some(65_536)), 65_536);
         assert_eq!(target(1_048_576, 1_048_576, 4274, true, Some(2000)), 2000);
         assert_eq!(target(1024, 4096, 4274, false, Some(65_536)), 4096);
+    }
+
+    #[test]
+    fn only_near_peers_get_capped_buffers() {
+        for near_ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.20.0.5",
+            "192.168.1.1",
+            "169.254.1.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(near(near_ip.parse().unwrap()), "{near_ip}");
+        }
+        for far in ["1.1.1.1", "13.32.0.1", "2600:9000::1", "::ffff:8.8.8.8"] {
+            assert!(!near(far.parse().unwrap()), "{far}");
+        }
     }
 
     #[test]

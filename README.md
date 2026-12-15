@@ -141,7 +141,12 @@ within the same ceiling (two files and about 70 KiB each: three in a request's r
 number yourself; past what the memory holds, the gate warns that a flood can then get it killed. If the log warns
 that the open-files limit holds fewer requests than the memory would, the system's hard limit is low (`LimitNOFILE`
 under systemd, your container runtime's configuration). A visitor's headers are limited to 64 KiB (`431`), above what
-nginx (32 KB), CloudFront and ALBs take anyway; the Caddy example refuses past 48 KiB itself.
+nginx (32 KB by default), CloudFront and ALBs take anyway; the Caddy example refuses past 48 KiB itself. Never raise
+your front's limit past 64 KiB (nginx's `large_client_header_buffers` above `4 12k`): a request the gate refuses for
+its size can reach the front as a failed gate, and be sent around it. The kernel's buffers are capped (32 KiB each
+way) only on connections to near addresses (loopback, private networks): a CDN straight in front of the gate or a
+site reached across the internet keeps the kernel's own, for speed, and a slow reader there can take more memory than
+the ceiling counts.
 
 A burst of new connections can also overflow the gate's listen queue (1,024 waiting connections, as on 0.1.1):
 those retried past nginx's `proxy_connect_timeout` (Caddy's `dial_timeout`) go around it. The examples keep
