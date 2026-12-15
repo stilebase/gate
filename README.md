@@ -105,6 +105,26 @@ Stilebase. Until it has a site, every request passes. A site key rotated or a si
 - `503` for every other failure, and always for a request carrying a payment.
 - Your site's own `502` and `504` go out as `503`, with your status in `X-Stilebase-Upstream-Status`.
 
+## Checking an install
+
+Where the gate runs, with its settings (`docker exec stilebase-gate /stilebase-gate check …`, `kubectl exec`; under
+systemd, with the unit's `EnvironmentFile` read the way systemd reads it, for example `sudo systemd-run --pipe
+--wait -p EnvironmentFile=/etc/stilebase-gate.env /usr/local/bin/stilebase-gate check …`), with the public address
+of a page that costs something (the one your pages are served at: the check follows no redirect):
+
+```bash
+stilebase-gate check https://shop.example.com/listings/42
+```
+
+It reads the gate's own health checks (its key accepted, Stilebase reached, connected) and connects to your site
+from the gate, then asks the page as a visitor would (the status and headers only: a large page is never downloaded):
+a person must get it; Stilebase's test agent (`StilebaseCheck`, asked to pay in watch mode too, with the person's
+`Accept` and `Accept-Encoding`) must get the `402`, also right after the person (no cache in front of the gate); a
+forged payment must be refused by Stilebase itself (not the same `402` as no payment, which means something in front
+removes the payment header); and two spellings a cache or a path rule could take for another page (`;x.css` added, the
+path's case changed), each asked as a person first, must get the `402` too, or no page. Each line is `ok` or `fail` with what to do; it exits `0` when every
+check passes. Without an address it checks only the gate itself.
+
 ## In front of the gate
 
 Your nginx or Caddy (or load balancer) sends traffic to the gate, and your site directly only when the gate can't be

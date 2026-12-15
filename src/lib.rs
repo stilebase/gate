@@ -1,6 +1,7 @@
 //! stilebase-gate: Stilebase's gate as a reverse proxy in front of a whole site (spec/SPEC.md, section 12).
 
 pub mod address;
+pub mod check;
 pub mod config;
 pub mod gate;
 pub mod health;

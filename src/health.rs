@@ -453,7 +453,7 @@ impl UpstreamTarget {
 
     /// Connects to the upstream (TCP, and TLS when it's https) within the connect timeout. None: the gate itself was
     /// out of open files, which says nothing of the site.
-    async fn reachable(&self) -> Option<bool> {
+    pub async fn reachable(&self) -> Option<bool> {
         let attempt = async {
             let stream = match TcpStream::connect((self.host.as_str(), self.port)).await {
                 Ok(stream) => stream,
@@ -791,10 +791,22 @@ pub fn cli(args: &[String]) -> i32 {
             return 2;
         }
     };
+    match checks_address() {
+        Some(address) => ask(address, path),
+        None => {
+            eprintln!(
+                "stilebase-gate health: the health checks are off (STILEBASE_HEALTH_PORT=off)"
+            );
+            1
+        }
+    }
+}
+
+/// Where this host reaches the health checks, from the gate's own settings; None: they're off.
+pub fn checks_address() -> Option<SocketAddr> {
     let port_text = std::env::var("STILEBASE_HEALTH_PORT").unwrap_or_default();
     if port_text.trim().eq_ignore_ascii_case("off") {
-        eprintln!("stilebase-gate health: the health checks are off (STILEBASE_HEALTH_PORT=off)");
-        return 1;
+        return None;
     }
     let port: u16 = port_text.trim().parse().unwrap_or(8081);
     // the address the checks listen on: STILEBASE_HEALTH_LISTEN, else STILEBASE_LISTEN's; reached from this host
@@ -808,7 +820,7 @@ pub fn cli(args: &[String]) -> i32 {
                 .map(|l| l.ip())
         })
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    ask(local(SocketAddr::new(ip, port)), path)
+    Some(local(SocketAddr::new(ip, port)))
 }
 
 /// Asks the health checks at `address` for `path`: 0 when they answer `200`, 1 otherwise.
