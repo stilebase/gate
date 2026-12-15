@@ -1,13 +1,14 @@
 # Connections at once: a gate that never falls over, scaled out by adding gates
 
-**Status:** built on `feature/raise-nofile`, December 14, 2026, without a cap of the gate's own (decided with the
-user after the review below). Release 0.1.2. It replaces the first plan (approved the same day), built through five
-review cycles that didn't converge.
+**Status:** built on `feature/raise-nofile`, December 15, 2026. Release 0.1.2. It replaces the first plan (approved
+December 14), built through five review cycles that didn't converge.
 
-**As built, where it differs:** 0.1.2 is 0.1.1 with the open-files limit raised to the hard limit at start (as nginx's
-`worker_rlimit_nofile`), Caddy's example bounding requests to each gate (`max_conns_per_host 1024`), the load on
-`/metrics` and in `/healthz`'s body, the README's "Running more than one gate", and the load cases (`ci/setups/load.sh`). **The gate
-never makes a request wait**; the proxy in front bounds requests at once, and more gates are the answer to more.
+**As built, where it differs:** 0.1.2 is 0.1.1 with its open-files limit set at start to what its memory holds
+(`limits.rs`: 192 KiB and six files a request (three alone ran out at 1,000 at once, measured), about 1,900 at once for 512 MiB; lowered from a system's higher
+default too), the load on `/metrics` and in `/healthz`'s body, the README's "Running more than one gate", and the
+load cases (`ci/setups/load.sh`). **The gate never makes a request wait and is never killed for its memory**: past
+its ceiling it fails as 0.1.1 did (requests pass or go around), only five times later; scaling out (the user's
+decision: "as the proxy we have no choice, that's why we will have scaling") keeps traffic below it.
 
 How it got there, each step measured or reviewed:
 - A cap on connections (section 1 below) deadlocked behind nginx and Caddy: the connections back in their idle pools
@@ -18,8 +19,10 @@ How it got there, each step measured or reviewed:
   deadlocking; a paid request's wait outside its budget; requests waiting when the gate stops, never answered.
 - Its review found the 64 KiB header limit sent agents around the gate behind Caddy (the 431 lost to a reset) and the
   4,096 listen queue made a stalled gate fail slower: both left out, 0.1.1's kept.
-- Without a cap none of these arise, and 0.1.1's real failure (the files) is gone. The cap waits (TODO.md) for a
-  design that answers those ten, tested against the load cases.
+- Without a ceiling at all, its next review found nothing bounds a gate's memory (ALB, CloudFront and Kubernetes have
+  no setting, nginx's is large; a Caddy `max_conns_per_host` made requests wait in Caddy instead): a flood would get
+  the gate killed with paid requests in flight. The ceiling sized to memory answers that without any waiting.
+- A cap that makes requests wait stays on TODO.md, for a design that answers those ten.
 
 ## What went wrong with the first plan
 

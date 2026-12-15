@@ -110,17 +110,8 @@ gate 512m 1048576 # a fresh gate: the hang above left its breaker open
 control "delay_ms=200&hang=0"
 many=$(load --target nginx:80 --concurrency 1000 --seconds 10 --tag mnginx)
 check "nginx: every one of them asked about" "$many" 'set(d["totals"]) == {"asked"}'
-# 1,500 at once through Caddy: its max_conns_per_host holds the gate to 1,024 at once, the rest wait in Caddy
-(sleep 6 && curl -s http://127.0.0.1:8081/metrics | grep '^stilebase_gate_requests ' | awk '{print $2}' >out/inflight.txt) &
 many=$(load --target caddy:80 --concurrency 1500 --seconds 10 --tag mcaddy)
-wait
 check "caddy, 1,500 at once: every one of them asked about" "$many" 'set(d["totals"]) == {"asked"}'
-inflight=$(cat out/inflight.txt)
-if [ -n "$inflight" ] && [ "$inflight" -gt 900 ] && [ "$inflight" -le 1024 ]; then
-  pass "... at most 1,024 at once in the gate ($inflight mid-run)"
-else
-  fail "... in the gate mid-run: '$inflight', wanted 901 to 1,024"
-fi
 gate_survived stilebase-gate
 
 echo "== live-update streams and slow uploads beside the traffic"
@@ -162,10 +153,26 @@ check "caddy (sees the drain in its checks): every request asked about, none los
   'set(d["totals"]) == {"asked"}'
 gate_survived stilebase-gate
 
-echo "== a hard open-files limit of 1,024: the warning at start"
+echo "== a flood past the ceiling (a 96 MiB gate: 256 requests at once), 2,000 at once"
 compose --profile two rm -sf stilebase-gate-2 >/dev/null 2>&1
+gate 96m 1048576
+control "delay_ms=200"
+log=$(docker logs "$(compose ps -q stilebase-gate)" 2>&1)
+echo "$log" | grep -q 'requests=256' && pass "the ceiling: 256 requests at once" || fail "its start: $(echo "$log" | grep -i requests)"
+flood=$(load --target caddy:80 --concurrency 2000 --seconds 15 --tag flood)
+echo "      (past the ceiling, as on 0.1.1: $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["totals"])' "$flood"))"
+check "every answer asked about, passed, or around the gate: nothing broken" "$flood" \
+  'set(d["totals"]) <= {"asked", "unasked", "around"} and d["totals"].get("asked", 0) > 0'
+id=$(compose ps -aq stilebase-gate)
+[ "$(docker inspect -f '{{.State.OOMKilled}}|{{.RestartCount}}' "$id")" = "false|0" ] &&
+  pass "the gate never killed for its memory, never restarted" || fail "$(docker inspect -f 'OOMKilled={{.State.OOMKilled}} restarts={{.RestartCount}}' "$id")"
+control "delay_ms=50"
+after=$(load --target caddy:80 --concurrency 8 --seconds 5 --tag after-flood)
+check "after the flood: asked about again at once" "$after" 'set(d["totals"]) == {"asked"} and d["p99_s"] < 1'
+
+echo "== a hard open-files limit of 1,024: the warning at start"
 gate 256m 1024
-if docker logs "$(compose ps -q stilebase-gate)" 2>&1 | grep -q 'the open-files limit is low'; then
+if docker logs "$(compose ps -q stilebase-gate)" 2>&1 | grep -q 'holds fewer requests at once than the memory would'; then
   pass "the gate warns that its open-files limit is low"
 else
   fail "no warning: $(docker logs "$(compose ps -q stilebase-gate)" 2>&1 | grep -i 'open' | head -3)"

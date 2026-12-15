@@ -124,18 +124,17 @@ against the real image (`ci/setups/run.sh`: the gate up, stopped, hung, and unab
 With either, run the gate with `STILEBASE_WATCHDOG_EXIT=1` and a restarter. Either way, the proxy's own timeouts must be longer than the gate's paid budget (`STILEBASE_PAID_BUDGET_MS`), and
 nothing in front of the gate may cache the pages it protects.
 
-**Open files.** Each request in flight holds up to three files (its connection, your site's, the call to Stilebase).
-From 0.1.2 the gate raises its own open-files limit to the hard limit at start, as nginx's `worker_rlimit_nofile`
-does, and logs it (`open-files limit`). If its log warns that the limit is low, the system's hard limit is: raise it
-(`docker run --ulimit nofile=1048576`, Compose's `ulimits: { nofile: 1048576 }`, `LimitNOFILE=1048576` under systemd,
-or your container runtime's configuration in Kubernetes). Gates before 0.1.2 keep the system's limit, often 1,024:
-past a few hundred requests at once, requests go around them.
-
-**Requests at once.** The gate never makes a request wait: it serves what your proxy sends it, so your proxy must
-bound how many at once. nginx does (`worker_connections` times its workers); Caddy doesn't by default, so the example
-sets `max_conns_per_host 1024` (each gate); a load balancer, its own setting. Give the gate the memory for that many
-(about 100 KB a request in flight, plus the hold budget), or more gates (below): a gate out of memory is killed with
-every request in flight. Keep the gate's proxy port reachable only from your proxy.
+**Requests at once.** Each request in flight holds memory and open files (its connection, your site's, the call to
+Stilebase, and as many kept idle in the pools: six counted). From 0.1.2 the gate sets its open-files limit at start to what its memory holds, about 1,900
+requests at once for 512 MiB (192 KiB each, after 32 MiB for the gate and the hold budget), and logs it
+(`requests at once the memory holds`). That's its ceiling: past it, new connections and calls fail, and requests
+pass or go around the gate, as they did on 0.1.1 past a few hundred (its system limit, often 1,024 files). The gate
+never makes a request wait and is never killed for its memory with requests in flight. The answer to more traffic is
+more gates (below), added before the ceiling is reached. If the log warns that the open-files limit holds fewer
+requests than the memory would, the system's hard limit is low: raise it (`docker run --ulimit nofile=1048576`,
+Compose's `ulimits: { nofile: 1048576 }`, `LimitNOFILE=1048576` under systemd, or your container runtime's
+configuration in Kubernetes). Give the gate a memory limit (a container's): without one it counts a quarter of the
+host's. Keep the gate's proxy port reachable only from your proxy.
 
 ## Running more than one gate
 
@@ -144,8 +143,8 @@ traffic, behind your load balancer, and let your platform add and remove them:
 
 - **Scale on their load.** The health port's `/metrics` (Prometheus' text format) gives `stilebase_gate_requests`
   (in flight), `stilebase_gate_connections` and `stilebase_gate_websockets`; `/healthz`'s body has the same under
-  `load`. Add a gate when requests in flight stay above what one gate should carry (a few hundred for 512 MiB), or
-  when CPU stays above 60%.
+  `load`. Add a gate when requests in flight stay above a third of its ceiling (about 600 for 512 MiB, logged at
+  start), or when CPU stays above 60%.
 - **Balance by least connections** (nginx's `least_conn`, Caddy's `lb_policy least_conn`, an ALB's "least outstanding
   requests"), not round robin, so a new gate takes its share at once.
 - **Removing a gate:** your platform sends `SIGTERM`, and the gate drains (above, "Stopping"): its readiness check
@@ -173,7 +172,7 @@ spec:
     - type: Pods
       pods:
         metric: { name: stilebase_gate_requests }
-        target: { type: AverageValue, averageValue: "300" }
+        target: { type: AverageValue, averageValue: "600" } # a third of a 512 MiB gate's ceiling
 ```
 
 ECS: target tracking on `ECSServiceAverageCPUUtilization` at 60, or on `stilebase_gate_requests` published as a

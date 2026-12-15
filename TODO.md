@@ -39,14 +39,15 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   gets a page free. The cost: a gate bug triggered by an answer Stilebase sends would answer `503` until fixed.
   Telling the two apart needs the crash caught inside the decision, around the reading of Stilebase's answer alone;
   worth it only if such a crash is ever seen.
-- **A cap of the gate's own on requests at once** (docs/plans/connections.md): 0.1.2 has none; the proxy in front
-  bounds requests, and a gate given more than its memory holds is killed (paid requests in flight with it). A cap
-  makes requests wait, and the review of one (requests in flight, connections at four times) found what waiting
-  breaks: streams (SSE, long polls) and slow clients holding turns for good; a request with a body still queued
+- **A cap that makes requests wait** (docs/plans/connections.md): 0.1.2's ceiling (open files sized to the memory)
+  never makes a request wait; past it, requests pass or go around, as on 0.1.1. A cap that queues them instead
+  would keep agents asked about past it; the review of one (requests in flight, connections at four times) found
+  what waiting breaks: streams (SSE, long polls) and slow clients holding turns for good; a request with a body still queued
   after the proxy gave up, sent anyway; a site fetching its own URLs deadlocking; a paid request's wait outside its
   budget; requests waiting when the gate stops, never answered; `/healthz` not proving the proxy's listener accepts.
   A design: a turn only for the gate's own work (until the site's answer begins), a bounded wait answered `503`
-  and never forwarded, nested requests let through. Waits: a gate killed for its memory, seen once.
+  and never forwarded, nested requests let through. Waits: agents reading free past the ceiling, seen on a site
+  that scales.
 - **Reclaiming connections under pressure** (docs/plans/connections.md, left out of 0.1.2): connections that do
   nothing hold their places until `STILEBASE_IDLE_TIMEOUT_S`. Matters only for a gate reachable without a proxy in
   front (README says to keep the port private). Closing them to make room needs care three reviews found hard: never
@@ -64,6 +65,10 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   no longer waits behind visitors (a gate with every place busy passes), but a loop slowed by CPU still fails it.
   The proxy plan accepts this (never breaking the site wins; a rate limit in front is the answer). Worth revisiting
   with the load test.
+- **A cap on joined WebSocket connections:** each holds two sockets until it closes or goes idle
+  (`STILEBASE_IDLE_TIMEOUT_S`); none at once yet. From 0.1.2 they count against the open-files ceiling sized to the
+  memory, so many at once take the room of requests (which then pass or go around). A share of the ceiling
+  (a switch past it refused `503`, before the site sees it) waits for a site that needs it.
 - **What the health checks say to anyone:** their body (the key's state, Stilebase's, from 0.1.2 the load) and
   `/metrics` (the traffic in flight) answer whoever reaches the
   port. Load balancers and orchestrators check from other hosts, and the install check reads the body, so the port

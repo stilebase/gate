@@ -24,9 +24,7 @@ services:
   stilebase:
     ports: ["127.0.0.1:9000:9000"]
 
-  stilebase-gate:
-    <<: *gate
-    ports: ["127.0.0.1:8081:8081"] # its /metrics, read mid-run
+  stilebase-gate: *gate
 
   stilebase-gate-2:
     <<: *gate

@@ -1,6 +1,6 @@
 //! stilebase-gate: Stilebase's gate as a reverse proxy in front of a whole site (spec/SPEC.md, section 12).
 
-use stilebase_gate::config::Config;
+use stilebase_gate::config::{self, Config};
 use stilebase_gate::{health, limits, proxy, VERSION};
 
 fn main() {
@@ -27,8 +27,11 @@ fn main() {
             std::process::exit(2);
         }
     };
-    // before any connection: the open files a few thousand requests at once need
-    let raised = limits::raise();
+    // before any connection: the open files the memory holds, the gate's ceiling
+    let ceiling = limits::set(limits::requests_for(
+        config::own_memory(),
+        config.hold_budget_bytes,
+    ));
     // without its health port the gate still serves the site (the checks it can't answer fail, never the site)
     let health_listener = config.health_listen.and_then(|address| {
         std::net::TcpListener::bind(address)
@@ -57,16 +60,22 @@ fn main() {
             upstream = %config.upstream,
             "stilebase-gate {VERSION} serving"
         );
-        if let Some(error) = &raised.error {
-            tracing::warn!(open_files = raised.files, %error, "can't raise the open-files limit");
+        if let Some(error) = &ceiling.error {
+            tracing::warn!(open_files = ceiling.files, %error, "can't set the open-files limit");
         }
-        if raised.files < limits::LOW_FILES {
+        if ceiling.requests < ceiling.wanted {
             tracing::warn!(
-                open_files = raised.files,
-                "the open-files limit is low: past a few hundred requests at once, requests go around the gate; raise the hard limit (docker run --ulimit nofile=1048576, LimitNOFILE=1048576)"
+                open_files = ceiling.files,
+                requests = ceiling.requests,
+                wanted = ceiling.wanted,
+                "the open-files limit holds fewer requests at once than the memory would: past them, requests go around the gate; raise the hard limit (docker run --ulimit nofile=1048576, LimitNOFILE=1048576)"
             );
         } else {
-            tracing::info!(open_files = raised.files, "open-files limit");
+            tracing::info!(
+                open_files = ceiling.files,
+                requests = ceiling.requests,
+                "requests at once the memory holds (past them, requests pass or go around)"
+            );
         }
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

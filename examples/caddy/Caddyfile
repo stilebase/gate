@@ -84,9 +84,6 @@
 	health_fails 2
 	transport http {
 		dial_timeout 2s
-		# the most requests at once to each gate (more wait here): what bounds a gate's memory, as nginx's
-		# worker_connections does (README, "Requests at once")
-		max_conns_per_host 1024
 		# longer than the gate's paid budget (STILEBASE_PAID_BUDGET_MS) and its upstream timeout
 		response_header_timeout 120s
 	}
