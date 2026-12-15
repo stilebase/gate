@@ -46,6 +46,9 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   front (README says to keep the port private). Closing them to make room needs care three reviews found hard: never
   close one whose request is on its way (peek the socket for waiting bytes; drop rather than wind down one with
   partial headers), and keep-alive ones only where the client retries. Waits: a gate that must face clients directly.
+- **nginx's pool to the gate on small hosts:** `keepalive 128` a worker was load tested with 16 workers only; with
+  2 to 4 a burst opens more new connections, which past the gate's listen queue can go around it. Waits: a load case
+  with `worker_processes 2`.
 - **Per-address limits on connections:** one client can take many places. A rate limit in front is the answer for
   now.
 - **The site client's buffers:** a fast site's answer to a slow reader is buffered up to hyper's own limit (about

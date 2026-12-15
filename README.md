@@ -138,7 +138,7 @@ get the gate killed with every request in flight. If the log warns that the open
 the memory would, the hard limit is low: raise it. Give the gate a memory limit (a container's): without one it
 counts a quarter of the host's. A burst of new connections can also overflow its listen queue (1,024 waiting
 connections, as on 0.1.1): those retried past nginx's `proxy_connect_timeout` (Caddy's `dial_timeout`) go around it.
-The examples keep connections open to the gate (nginx's `keepalive 64` per worker, Caddy's
+The examples keep connections open to the gate (nginx's `keepalive 128` per worker, Caddy's
 `keepalive_idle_conns_per_host 512` in each of its two handlers, with `keepalive 2m`, below the gate's
 `STILEBASE_IDLE_TIMEOUT_S`), so a spike mostly reuses them: measured, a burst of 1,000 at once behind nginx with 16
 workers sent under 1% around, 1,500 behind Caddy none. Keep the gate's proxy port reachable only from your proxy.
@@ -148,10 +148,12 @@ workers sent under 1% around, 1,500 behind Caddy none. Keep the gate's proxy por
 Gates keep no state between them (each asks Stilebase, and remembers answers for itself), so add gates for more
 traffic, behind your load balancer, and let your platform add and remove them:
 
-- **Scale on memory and CPU.** Run at least two gates, each with a memory limit, and add one when any passes 80% of
-  its memory or of its CPU; one gate isn't sized to take a flood alone. The health port's `/metrics` (Prometheus'
-  text format) also gives `stilebase_gate_requests` (in flight), `stilebase_gate_connections` and
-  `stilebase_gate_websockets`; `/healthz`'s body has the same under `load`.
+- **Scale on memory, CPU and requests in flight.** Run at least two gates, each with a memory limit, and add one when
+  any passes 80% of its memory or of its CPU, or when its requests in flight pass 60% of its ceiling (logged at
+  start as `requests at once`): a gate waiting on a slow site or Stilebase reaches its ceiling with memory and CPU
+  to spare. One gate isn't sized to take a flood alone. The health port's `/metrics` (Prometheus' text format) gives
+  `stilebase_gate_requests` (in flight), `stilebase_gate_connections` and `stilebase_gate_websockets`; `/healthz`'s
+  body has the same under `load`.
 - **Balance by least connections** (nginx's `least_conn`, Caddy's `lb_policy least_conn`, an ALB's "least outstanding
   requests"), not round robin, so a new gate takes its share at once.
 - **Removing a gate:** your platform sends `SIGTERM`, and the gate drains (above, "Stopping"): its readiness check
@@ -165,7 +167,7 @@ traffic, behind your load balancer, and let your platform add and remove them:
   the rest busier.
 
 Kubernetes: each gate with its memory and CPU requested (what 80% is measured against) and a memory limit, and a
-HorizontalPodAutoscaler on both:
+HorizontalPodAutoscaler on all three (requests in flight through the Prometheus Adapter):
 
 ```yaml
       containers:
@@ -188,9 +190,14 @@ spec:
       resource: { name: memory, target: { type: Utilization, averageUtilization: 80 } }
     - type: Resource
       resource: { name: cpu, target: { type: Utilization, averageUtilization: 80 } }
+    - type: Pods
+      pods:
+        metric: { name: stilebase_gate_requests }
+        target: { type: AverageValue, averageValue: "1500" } # 60% of a 1 GiB gate's ceiling (2,560)
 ```
 
-ECS: target tracking on `ECSServiceAverageCPUUtilization` and `ECSServiceAverageMemoryUtilization`, each at 80.
+ECS: target tracking on `ECSServiceAverageCPUUtilization` and `ECSServiceAverageMemoryUtilization`, each at 80, and on
+`stilebase_gate_requests` published as a CloudWatch metric (the CloudWatch agent's Prometheus scraping).
 
 ## When something fails
 

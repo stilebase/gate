@@ -264,8 +264,8 @@ impl hyper::body::Body for Sent {
 
 /// A paid answer's body, keeping its room in the hold budget until it's sent or dropped.
 struct Held {
-    /// The answer in blocks of [`HOLD_BLOCK`] (`keep`): never one growing buffer, so it takes the bytes the hold budget
-    /// counts plus one block, not a buffer's doubled capacity.
+    /// The answer in blocks of [`HOLD_BLOCK`] (`keep`), the last one copied to its size: never one growing buffer, so
+    /// it takes the bytes the hold budget counts, not a buffer's doubled capacity.
     pieces: std::collections::VecDeque<Bytes>,
     _room: Option<OwnedSemaphorePermit>,
 }
@@ -1043,8 +1043,9 @@ impl Proxy {
             }
             keep(&mut held, &mut block, &data);
         }
+        // the last block copied to its size: a small answer never holds a whole block
         if !block.is_empty() {
-            held.push(Bytes::from(block));
+            held.push(Bytes::copy_from_slice(&block));
         }
         self.fail_at(Fault::Settling);
         let settled = match self.gate.settle(hold, parts.status.as_u16(), &held).await {
