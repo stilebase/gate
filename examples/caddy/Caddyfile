@@ -7,8 +7,8 @@
 #                        STILEBASE_UPSTREAM_TLS_NAME), `header_up Host ...` (its STILEBASE_UPSTREAM_HOST) and a
 #                        `header_up` line for each of its STILEBASE_UPSTREAM_HEADERS
 #   :80                  your site's address (Caddy then gets its certificate)
-# The gate sizes how many requests it takes at once to its memory (README, "Requests at once"). With several gates,
-# balance by least connections (README, "Running more than one gate").
+# Run several gates and add one when any passes 80% of its memory or CPU (README, "Running more than one gate");
+# balance them by least connections.
 # Caddy needs the gate's health port (STILEBASE_HEALTH_PORT, 8081), reachable from Caddy: without it Caddy's checks
 # fail and it takes a working gate out for good (people and agents then reach your site without it). Never set the
 # port off, or bind it (STILEBASE_HEALTH_LISTEN) where Caddy can't reach it.
@@ -38,14 +38,6 @@
 #   gate never hears of them.
 
 # Address headers set or cleared, to the gate and around it alike.
-{
-	servers {
-		# a visitor's headers past this are refused here (431), below the gate's own limit (64 KiB): a 431 of the
-		# gate's could reach Caddy as a reset, which it would send around the gate
-		max_header_size 48KiB
-	}
-}
-
 (stilebase_headers) {
 	header_up X-Real-IP {client_ip}
 	header_up X-Forwarded-For {client_ip}

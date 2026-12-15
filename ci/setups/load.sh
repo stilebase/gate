@@ -46,14 +46,13 @@ trap cleanup EXIT
 
 # a gate (re)started with: memory, open-files limit
 gate_runs=0
-# gate MEMORY HARD-LIMIT [SOFT-LIMIT [OPEN_FILES]]   (MEMORY 0: no memory limit)
 gate() {
   # the last gate's log kept, to look into a failure
   local last
   last=$(compose ps -aq stilebase-gate 2>/dev/null)
   [ -n "$last" ] && docker logs "$last" >"out/gate-$gate_runs.log" 2>&1
   gate_runs=$((gate_runs + 1))
-  export GATE_MEM=$1 GATE_NOFILE=$2 GATE_NOFILE_SOFT=${3:-1024} GATE_OPEN_FILES=${4:-}
+  export GATE_MEM=$1 GATE_NOFILE=$2 GATE_NOFILE_SOFT=${3:-1024}
   compose up -d --quiet-pull --force-recreate stilebase-gate >/dev/null 2>&1
   compose up -d --quiet-pull stilebase app nginx caddy >/dev/null 2>&1
   for _ in $(seq 1 60); do
@@ -80,7 +79,7 @@ gate_survived() {
 }
 
 echo "== steady, ${STEADY_SECONDS} s"
-gate 512m 1048576 # 563 requests at once
+gate 256m 1048576
 control "delay_ms=50&reset=1"
 load --target nginx:80 --concurrency 16 --seconds "$STEADY_SECONDS" --health stilebase-gate:8081 --tag sn >out/steady-nginx.json &
 caddy_steady=$(load --target caddy:80 --concurrency 16 --seconds "$STEADY_SECONDS" --tag sc)
@@ -117,7 +116,7 @@ check "... none around the gate, no errors, health always ok" "$hung" \
   'set(d["totals"]) <= {"asked", "unasked"} and d["health"].get("failing", 0) == 0'
 
 echo "== 1,000 requests at once from one client"
-gate 2g 1048576 # a fresh gate (the hang above left its breaker open), its ceiling (2,406) past 1,500 at once
+gate 1g 1048576 # a fresh gate (the hang above left its breaker open), its ceiling past 1,500 at once
 control "delay_ms=200&hang=0"
 many=$(load --target nginx:80 --concurrency 1000 --seconds 10 --tag mnginx)
 # a burst of new connections can overflow the gate's listen queue (1,024, as on 0.1.1): those retried past nginx's
@@ -180,13 +179,12 @@ check "caddy (sees the drain in its checks): every request asked about, none los
   'set(d["totals"]) == {"asked"}'
 gate_survived stilebase-gate
 
-echo "== a flood past the ceiling (a 96 MiB gate: 64 requests at once), 2,000 at once"
+echo "== a flood past the ceiling (a 96 MiB gate: 256 requests at once), 2,000 at once"
 compose --profile two rm -sf stilebase-gate-2 >/dev/null 2>&1
 gate 96m 1048576
 control "delay_ms=200"
 log=$(docker logs "$(compose ps -q stilebase-gate)" 2>&1)
-echo "$log" | grep -Eq 'memory holds .* requests=64( |$)' && pass "the ceiling: 64 requests at once" || fail "its start: $(echo "$log" | grep -i requests)"
-echo "$log" | grep -q 'memory holds few requests' && pass "... and the warning that its memory is small" || fail "no warning of small memory"
+echo "$log" | grep -q 'requests=256' && pass "the ceiling: 256 requests at once" || fail "its start: $(echo "$log" | grep -i requests)"
 flood=$(load --target caddy:80 --concurrency 2000 --seconds 15 --tag flood)
 echo "      (past the ceiling, as on 0.1.1: $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["totals"])' "$flood"))"
 check "every answer asked about, passed, or around the gate: nothing broken" "$flood" \
@@ -198,30 +196,13 @@ control "delay_ms=50"
 after=$(load --target caddy:80 --concurrency 8 --seconds 5 --tag after-flood)
 check "after the flood: asked about again at once" "$after" 'set(d["totals"]) == {"asked"} and d["p99_s"] < 1'
 
-echo "== a runtime's soft limit of 1,048,576 under a 256 MiB limit: lowered to the memory's, 1,000 slow readers"
+echo "== a soft limit set higher (an owner's): kept, never lowered"
 gate 256m 1048576 1048576
-control "delay_ms=0"
-log=$(docker logs "$(compose ps -q stilebase-gate)" 2>&1)
-echo "$log" | grep -Eq 'open_files=2432 requests=256( |$)' && pass "lowered: 2,432 files, 256 requests at once" ||
-  fail "its start: $(echo "$log" | grep -i 'open' | head -3)"
-# straight at the gate, a 1 MB page each never read: the most a request holds (ci/setups/measure.sh)
-slow=$(load --target stilebase-gate:8080 --hold 1000 --path /big --read-rate 0 --seconds 20)
-echo "      (1,000 slow readers at a 256-request gate: $slow)"
-id=$(compose ps -aq stilebase-gate)
-[ "$(docker inspect -f '{{.State.OOMKilled}}|{{.RestartCount}}' "$id")" = "false|0" ] &&
-  pass "the gate never killed for its memory, never restarted" || fail "$(docker inspect -f 'OOMKilled={{.State.OOMKilled}} restarts={{.RestartCount}}' "$id")"
-after=$(load --target caddy:80 --concurrency 8 --seconds 5 --tag after-slow)
-check "after them: asked about again at once" "$after" 'set(d["totals"]) == {"asked"} and d["p99_s"] < 1'
-
-echo "== without a memory limit, a soft limit set higher: kept"
-gate 0 1048576 1048576
-docker logs "$(compose ps -q stilebase-gate)" 2>&1 | grep -q 'open_files=1048576' && pass "kept at 1,048,576" ||
+if docker logs "$(compose ps -q stilebase-gate)" 2>&1 | grep -q 'open_files=1048576'; then
+  pass "the soft limit stays at 1,048,576"
+else
   fail "its start: $(docker logs "$(compose ps -q stilebase-gate)" 2>&1 | grep -i 'open' | head -3)"
-
-echo "== STILEBASE_OPEN_FILES: the owner's number"
-gate 256m 1048576 1024 5000
-docker logs "$(compose ps -q stilebase-gate)" 2>&1 | grep -Eq 'STILEBASE_OPEN_FILES.* open_files=5000( |$)' && pass "5,000 open files, as set" ||
-  fail "its start: $(docker logs "$(compose ps -q stilebase-gate)" 2>&1 | grep -i 'open' | head -3)"
+fi
 
 echo "== a hard open-files limit of 1,024: the warning at start"
 gate 256m 1024

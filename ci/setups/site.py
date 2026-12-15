@@ -52,7 +52,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return
         if url.path.startswith("/ws") and self.headers.get("upgrade", "").lower() == "websocket":
-            # a WebSocket, switched and then held open (the memory measurement, measure.sh)
+            # a WebSocket, switched and then held open (load.sh)
             accept = base64.b64encode(
                 hashlib.sha1((self.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC11B85").encode()).digest()
             ).decode()
@@ -70,7 +70,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         if url.path.startswith("/big"):
-            # a 1 MB page, for the memory measurement (measure.sh): read slowly, it's what a gate holds
+            # a 1 MB page, (load.sh): read slowly, it's what a gate holds
             self.reply(200, b"x" * 1_000_000)
             return
         if url.path == "/count":

@@ -264,8 +264,8 @@ impl hyper::body::Body for Sent {
 
 /// A paid answer's body, keeping its room in the hold budget until it's sent or dropped.
 struct Held {
-    /// The answer in the pieces it was read in: never joined, so it takes the bytes the hold budget counts, not a
-    /// growing buffer's capacity (which doubled).
+    /// The answer in blocks of [`HOLD_BLOCK`] (`keep`): never one growing buffer, so it takes the bytes the hold budget
+    /// counts plus one block, not a buffer's doubled capacity.
     pieces: std::collections::VecDeque<Bytes>,
     _room: Option<OwnedSemaphorePermit>,
 }
@@ -324,20 +324,7 @@ impl tower_service::Service<Uri> for Timed {
         let limit = self.limit;
         Box::pin(async move {
             match tokio::time::timeout(limit, connecting).await {
-                Ok(Ok(stream)) => {
-                    // the site's kernel buffers capped when it's near (limits.rs)
-                    let tcp = match &stream {
-                        hyper_rustls::MaybeHttpsStream::Http(io) => io.inner(),
-                        hyper_rustls::MaybeHttpsStream::Https(tls) => {
-                            tls.inner().get_ref().0.inner().inner()
-                        }
-                    };
-                    if let Ok(peer) = tcp.peer_addr() {
-                        limits::cap_near_socket(tcp, peer.ip());
-                    }
-                    Ok(stream)
-                }
-                Ok(Err(error)) => Err(error),
+                Ok(connected) => connected,
                 Err(_) => Err("connecting to the site took too long".into()),
             }
         })
@@ -373,8 +360,6 @@ fn upstream_client(config: &Config) -> Upstream {
         // site is closing
         .pool_idle_timeout(Duration::from_secs(4))
         .pool_timer(TokioTimer::new())
-        // what a site's answer may queue in the gate while the visitor reads slowly (limits.rs)
-        .http1_max_buf_size(limits::SITE_BUFFER)
         .build(https)
 }
 
@@ -485,7 +470,6 @@ async fn serve(
     });
     let accept = |stream: tokio::net::TcpStream, peer: SocketAddr| {
         let _ = stream.set_nodelay(true);
-        limits::cap_near_socket(&stream, peer.ip());
         keep_alive(&stream);
         let serving = proxy.clone();
         let service = service_fn(move |request| {
@@ -505,8 +489,6 @@ async fn serve(
         });
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
-            // a request's headers, and an answer queued for a slow reader, at most this (limits.rs)
-            .max_buf_size(limits::BUFFER)
             .header_read_timeout(proxy.config.idle_timeout)
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades();
@@ -526,10 +508,7 @@ async fn serve(
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, peer)) => {
-                    proxy.health.accepted();
-                    accept(stream, peer)
-                }
+                Ok((stream, peer)) => accept(stream, peer),
                 Err(error) => {
                     if limits::out_of_files(&error) {
                         proxy.health.out_of_files();
@@ -556,10 +535,7 @@ async fn serve(
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, peer)) => {
-                    proxy.health.accepted();
-                    accept(stream, peer)
-                }
+                    Ok((stream, peer)) => accept(stream, peer),
                     Err(error) => {
                         if limits::out_of_files(&error) {
                             proxy.health.out_of_files();

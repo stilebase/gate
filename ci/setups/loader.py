@@ -102,7 +102,7 @@ async def hold_upload(host: str, port: int, n: int, stop: asyncio.Event, out: Co
 
 
 async def hold_read(host: str, port: int, path: str, pad_kb: int, rate: int, stop: asyncio.Event, out: Counter) -> None:
-    """One request held in flight for the memory measurement (measure.sh): `pad_kb` KiB of headers, the answer read
+    """One request held in flight (load.sh): `pad_kb` KiB of headers, the answer read
     at `rate` bytes a second (0: never read)."""
     # in lines of 8 KiB at most: the gate takes 100 header lines
     upgrade = (
@@ -157,7 +157,7 @@ async def main() -> None:
     parser.add_argument("--tag", default="r")
     parser.add_argument("--streams", type=int, default=0)
     parser.add_argument("--slow", type=int, default=0)
-    # the memory measurement (measure.sh): --hold N requests held in flight for --seconds
+    # held requests (load.sh): --hold N requests held in flight for --seconds
     parser.add_argument("--hold", type=int, default=0)
     parser.add_argument("--path", default="/big")
     parser.add_argument("--pad-kb", type=int, default=0)

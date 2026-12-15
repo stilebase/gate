@@ -27,15 +27,11 @@ fn main() {
             std::process::exit(2);
         }
     };
-    // before any connection: the gate's ceiling, the open files its memory holds (limits.rs: set to it under a memory
-    // limit, raised to it without one; STILEBASE_OPEN_FILES, the owner's, wins)
-    let memory = config::own_memory();
-    let limited = memory.limit.is_some();
-    let ceiling = limits::set(
-        limits::requests_for(memory, config.hold_budget_bytes),
-        limited,
-        config.open_files,
-    );
+    // before any connection: the open files raised to what the memory holds (never lowered), the gate's ceiling
+    let ceiling = limits::set(limits::requests_for(
+        config::own_memory(),
+        config.hold_budget_bytes,
+    ));
     // without its health port the gate still serves the site (the checks it can't answer fail, never the site)
     let health_listener = config.health_listen.and_then(|address| {
         std::net::TcpListener::bind(address)
@@ -67,44 +63,18 @@ fn main() {
         if let Some(error) = &ceiling.error {
             tracing::warn!(open_files = ceiling.files, %error, "can't set the open-files limit");
         }
-        if config.open_files.is_some() {
-            tracing::info!(
-                open_files = ceiling.files,
-                requests = ceiling.requests,
-                "requests at once, by STILEBASE_OPEN_FILES (past them, requests pass or go around)"
-            );
-            if limited && ceiling.requests > ceiling.wanted {
-                tracing::warn!(
-                    requests = ceiling.requests,
-                    wanted = ceiling.wanted,
-                    "STILEBASE_OPEN_FILES allows more requests at once than the memory limit holds: a flood can get the gate killed with every request in flight"
-                );
-            }
-        } else if ceiling.requests < ceiling.wanted {
+        if ceiling.requests < ceiling.wanted {
             tracing::warn!(
                 open_files = ceiling.files,
                 requests = ceiling.requests,
                 wanted = ceiling.wanted,
-                "the open-files limit holds fewer requests at once than the memory would: past them, requests go around the gate; raise the hard limit (LimitNOFILE under systemd, your container runtime's configuration)"
+                "the open-files limit holds fewer requests at once than the memory would: past them, requests go around the gate; raise the hard limit (docker run --ulimit nofile=1024:1048576, LimitNOFILE=1024:1048576)"
             );
         } else {
             tracing::info!(
                 open_files = ceiling.files,
                 requests = ceiling.requests.min(ceiling.wanted),
                 "requests at once the memory holds (past them, requests pass or go around)"
-            );
-        }
-        if let Some(soft) = ceiling.lowered {
-            tracing::warn!(
-                was = soft,
-                open_files = ceiling.files,
-                "the open-files limit set for the gate was lowered to what its memory holds (a flood past it would get the gate killed); for many WebSockets, set STILEBASE_OPEN_FILES"
-            );
-        }
-        if config.open_files.is_none() && ceiling.wanted < limits::SMALL_REQUESTS {
-            tracing::warn!(
-                requests = ceiling.wanted,
-                "the gate's memory holds few requests at once: give it 512 MiB or more (or a smaller STILEBASE_HOLD_BUDGET_BYTES)"
             );
         }
         let mut terminate =

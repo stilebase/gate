@@ -27,8 +27,7 @@ docker rm -f stilebase-setups-taker >/dev/null 2>&1 || true
 
 echo "== Caddy's example, as Caddy reads it"
 # the idle time set with the pool (the pool's size alone drops Caddy's 2 min: the gate would then close connections
-# first, as Caddy sends a form on one) and below the gate's STILEBASE_IDLE_TIMEOUT_S (150 s); the header limit below
-# the gate's (64 KiB), so a 431 of the gate's never reaches Caddy
+# first, as Caddy sends a form on one) and below the gate's STILEBASE_IDLE_TIMEOUT_S (150 s)
 caddy_image=$(compose config --images | grep '^caddy' | head -1)
 adapted=$(docker run --rm -v "$PWD/../../examples/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" "$caddy_image" \
   caddy adapt --config /etc/caddy/Caddyfile 2>/dev/null)
@@ -44,11 +43,9 @@ def walk(x):
     elif isinstance(x, list):
         for v in x: walk(v)
 walk(d)
-servers = d["apps"]["http"]["servers"].values()
 ok = pools and all(0 < p.get("idle_timeout", 0) < 150e9 for p in pools)
-ok = ok and all(0 < s.get("max_header_bytes", 0) < 65536 for s in servers)
 sys.exit(0 if ok else 1)' "$adapted"; then
-  pass "Caddy closes idle connections to the gate before the gate does, and refuses headers past the gate's limit"
+  pass "Caddy closes idle connections to the gate before the gate does"
 else
   fail "Caddy's example: $adapted"
 fi
