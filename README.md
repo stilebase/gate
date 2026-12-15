@@ -129,7 +129,10 @@ Stilebase, and as many kept idle in the pools: six counted). From 0.1.2 the gate
 requests at once for 512 MiB (192 KiB each, after 32 MiB for the gate and the hold budget), and logs it
 (`requests at once the memory holds`). That's its ceiling: past it, new connections and calls fail, and requests
 pass or go around the gate, as they did on 0.1.1 past a few hundred (its system limit, often 1,024 files). The gate
-never makes a request wait and is never killed for its memory with requests in flight. The answer to more traffic is
+never makes a request wait and is never killed for its memory with requests in flight. A burst of new connections can also overflow
+its listen queue (1,024 waiting connections, as on 0.1.1): behind nginx, those retried past `proxy_connect_timeout`
+go around it (under 1% of a 1,000-at-once burst, measured). The nginx example keeps 256 connections open to the gate
+per worker, so a spike mostly reuses them. The answer to more traffic is
 more gates (below), added before the ceiling is reached. If the log warns that the open-files limit holds fewer
 requests than the memory would, the system's hard limit is low: raise it (`docker run --ulimit nofile=1048576`,
 Compose's `ulimits: { nofile: 1048576 }`, `LimitNOFILE=1048576` under systemd, or your container runtime's
