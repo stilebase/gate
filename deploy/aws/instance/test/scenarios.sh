@@ -81,11 +81,27 @@ $SCRIPT boot 2>/dev/null && fail "booted a binary that doesn't match" || pass "r
 expect "... the instance reported unhealthy, grace period or not" \
   "$(calls 'set-instance-health.*Unhealthy.*--no-should-respect-grace-period')" "1"
 
+echo "== one origin secret, or three"
+one="$(printf 'a%.0s' {1..40})"
+echo "$one" >/work/origin-secret
+stack "$sha"
+BOOT_LIMIT=60 $SCRIPT boot 2>/work/out.txt && pass "one secret: booted" || fail "one secret: $(cat /work/out.txt)"
+expect "... in the settings" "$(grep -c "^STILEBASE_ORIGIN_SECRETS=$one$" /etc/stilebase-gate/gate.env)" "1"
+systemctl stop stilebase-gate.service
+rm -f /var/lib/stilebase-gate/launched
+echo "$one,$one,$one" >/work/origin-secret
+stack "$sha"
+$SCRIPT boot 2>/work/out.txt && fail "three secrets: booted" || pass "three secrets: refused"
+expect "... said why" "$(grep -c "one or two secrets" /work/out.txt)" "1"
+rm -f /work/origin-secret
+
 echo "== the launch hook's answer lost"
 stack "$sha"
 echo 3 >/work/fail-complete
-$SCRIPT boot 2>/dev/null && fail "the hook's completion failed, unsaid" || pass "said"
+$SCRIPT boot 2>/work/out.txt && pass "a gate that's up isn't failed for it" || fail "the boot failed: $(cat /work/out.txt)"
+expect "... said" "$(grep -c "completion failed" /work/out.txt)" "1"
 expect "... the reporter watches all the same" "$([ -e /var/lib/stilebase-gate/launched ] && echo yes)" "yes"
+expect "... and the instance is never given back" "$(grep -c -e 'gate-launch.*ABANDON' -e set-instance-health /work/calls.log)" "0"
 rm -f /var/lib/stilebase-gate/launched /work/fail-complete
 systemctl stop stilebase-gate.service
 
@@ -94,7 +110,7 @@ stack "$sha" "DOMAIN=shop.example.com
 UPSTREAM_HEADERS_SECRET_ARN=arn:aws:secretsmanager:eu-west-1:111122223333:secret:gate-headers-AbCdEf"
 if $SCRIPT boot 2>/work/out.txt; then pass "booted"; else fail "boot: $(cat /work/out.txt)"; fi
 expect "the busy address left, the free one taken" \
-  "$(grep associate-address /work/calls.log | grep -o 'eipalloc-[a-z]*' | tr '\n' ' ')" "eipalloc-busy eipalloc-free "
+  "$(grep associate-address /work/calls.log | grep -o 'eipalloc-[a-z]*' | tr '\n' ' ')" "eipalloc-free "
 expect "... never taken from another instance" "$(grep associate-address /work/calls.log | grep -vc -- --no-allow-reassociation)" "0"
 expect "the binary installed" "$(sha256sum /usr/local/bin/stilebase-gate | cut -d' ' -f1)" "$sha"
 expect "the gate answers its checks" "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/healthz)" "200"

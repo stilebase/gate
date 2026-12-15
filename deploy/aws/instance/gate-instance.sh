@@ -119,17 +119,22 @@ left() { echo $((DEADLINE - SECONDS)); }
 # A free address of the pool, never another instance's (no reassociation). One still held by an instance being
 # terminated frees up within its drain: tried again until the boot's limit.
 take_address() {
-  local allocation
+  local allocation free pause=5
   while :; do
-    for allocation in $POOL; do
+    # only the addresses free now are tried (associating is a call EC2 limits more tightly than reading)
+    # shellcheck disable=SC2086
+    free=$(aws ec2 describe-addresses --allocation-ids $POOL \
+      --query 'Addresses[?AssociationId==null].AllocationId' --output text 2>/dev/null) || free=""
+    for allocation in $free; do
       if aws ec2 associate-address --allocation-id "$allocation" --instance-id "$INSTANCE" \
         --no-allow-reassociation >/dev/null 2>&1; then
         log "address $allocation taken"
         return 0
       fi
     done
-    [ "$(left)" -gt 5 ] || break
-    sleep 5
+    [ "$(left)" -gt "$pause" ] || break
+    sleep "$pause"
+    pause=$((pause < 20 ? pause + 5 : 20))
   done
   log "no free address in the pool"
   return 1
@@ -172,12 +177,24 @@ ensure_user() {
 # held paid answers.
 memory_max() { awk '/^MemTotal:/ { printf "%d", $2 * 1024 * 3 / 4 }' /proc/meminfo; }
 
+origin_ok() {
+  local -a parts
+  local part
+  [[ "$1" != *,  && "$1" != *[\"\\\$\`\']* ]] || return 1
+  IFS=, read -r -a parts <<<"$1"
+  [ "${#parts[@]}" -ge 1 ] && [ "${#parts[@]}" -le 2 ] || return 1
+  for part in "${parts[@]}"; do
+    [[ "$part" =~ ^[[:graph:]]{32,256}$ ]] || return 1
+  done
+}
+
 # Called on its own (never inside $(...), where set -e doesn't hold): any step that fails stops the boot.
 write_settings() {
   local origin headers
   origin=$(secret "$ORIGIN_SECRET_ARN")
-  [[ "$origin" =~ ^[!-~]{32,256},[!-~]{32,256}$ && "$origin" != *[\"\\\$\`\']* ]] ||
-    { log "the origin secret isn't two secrets of 32 to 256 characters, comma-separated"; return 1; }
+  # what the gate takes: one or two secrets (current, next) of 32 to 256 visible characters, comma-separated; none
+  # with a character systemd's environment file reads differently
+  origin_ok "$origin" || { log "the origin secret isn't one or two secrets of 32 to 256 characters, comma-separated"; return 1; }
   install -d -m 755 "$ETC"
   if [ -n "$UPSTREAM_HEADERS_SECRET_ARN" ]; then
     headers=$(secret "$UPSTREAM_HEADERS_SECRET_ARN")
@@ -330,8 +347,9 @@ boot() {
   # the reporter watches from here, whatever the hook's answer says: a CONTINUE that went through with its answer
   # lost reads as a failure, and the instance is in service all the same
   touch "$KEEP/launched"
-  lifecycle "$LAUNCH_HOOK" CONTINUE
   BOOTED=yes
+  lifecycle "$LAUNCH_HOOK" CONTINUE ||
+    log "the launch hook's completion failed (or its answer was lost): the hook's own default decides"
   log "the gate is up"
 }
 
