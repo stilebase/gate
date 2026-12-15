@@ -101,17 +101,65 @@ async def hold_upload(host: str, port: int, n: int, stop: asyncio.Event, out: Co
         out["upload_failed"] += 1
 
 
+async def hold_read(host: str, port: int, path: str, pad_kb: int, rate: int, stop: asyncio.Event, out: Counter) -> None:
+    """One request held in flight for the memory measurement (measure.sh): `pad_kb` KiB of headers, the answer read
+    at `rate` bytes a second (0: never read)."""
+    # in lines of 8 KiB at most: the gate takes 100 header lines
+    pad = "".join(f"X-Pad-{i}: {'p' * min(8192, (pad_kb - i * 8) * 1024)}\r\n" for i in range((pad_kb + 7) // 8))
+    try:
+        reader, writer = await asyncio.open_connection(host, port)
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: shop.example.com\r\nUser-Agent: Mozilla/5.0\r\n{pad}\r\n".encode())
+        await writer.drain()
+        out["sent"] += 1
+        got_head = False
+        while not stop.is_set():
+            if rate:
+                chunk = await reader.read(rate)
+                if not chunk:
+                    out["ended"] += 1
+                    break
+                if not got_head and b"\r\n\r\n" in chunk:
+                    got_head = True
+                    out["answered"] += 1
+            await asyncio.sleep(1)
+        writer.close()
+    except OSError:
+        out["failed"] += 1
+
+
+async def measure(args: argparse.Namespace) -> None:
+    host, port = args.target.rsplit(":", 1)
+    stop = asyncio.Event()
+    out: Counter = Counter()
+    tasks = [
+        asyncio.create_task(hold_read(host, int(port), f"{args.path}-{n}", args.pad_kb, args.read_rate, stop, out))
+        for n in range(args.hold)
+    ]
+    await asyncio.sleep(args.seconds)
+    print(json.dumps(dict(out)), flush=True)
+    stop.set()
+    await asyncio.gather(*tasks)
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", required=True)
-    parser.add_argument("--concurrency", type=int, required=True)
-    parser.add_argument("--seconds", type=float, required=True)
+    parser.add_argument("--concurrency", type=int, default=0)
+    parser.add_argument("--seconds", type=float, default=10)
     parser.add_argument("--timeout", type=float, default=150)
     parser.add_argument("--health")
     parser.add_argument("--tag", default="r")
     parser.add_argument("--streams", type=int, default=0)
     parser.add_argument("--slow", type=int, default=0)
+    # the memory measurement (measure.sh): --hold N requests held in flight for --seconds
+    parser.add_argument("--hold", type=int, default=0)
+    parser.add_argument("--path", default="/big")
+    parser.add_argument("--pad-kb", type=int, default=0)
+    parser.add_argument("--read-rate", type=int, default=0)
     args = parser.parse_args()
+    if args.hold:
+        await measure(args)
+        return
     host, port = args.target.rsplit(":", 1)
     totals: Counter = Counter()
     by_second: dict[int, Counter] = defaultdict(Counter)

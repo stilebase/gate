@@ -13,6 +13,41 @@ use std::io;
 
 use crate::config::Memory;
 
+/// The most each side of a request holds in the gate's HTTP buffers (hyper's `max_buf_size`, about 400 KiB by
+/// default): a slow reader's answer queued, a request's headers read. Measured (ci/setups/measure.sh), the defaults
+/// made a request held for a slow reader take 0.5 to 1.5 MB; headers past it are answered 431. Real visitors' stay
+/// far below, and the fronts refuse more themselves: nginx 32 KB by default, CloudFront about 20 KB, an ALB 64 KB,
+/// the Caddy example 48 KiB (so a 431 of the gate's never meets Caddy, which can lose it to a reset and send the
+/// request around).
+pub const BUFFER: usize = 64 * 1024;
+
+/// The kernel's buffers on the gate's own sockets, each way (`SO_SNDBUF`, `SO_RCVBUF`): the proxy's connection's (what it sends a slow reader)
+/// and the site's (what it receives ahead of one). Left to the kernel, a slow reader's grew to megabytes, charged to
+/// the gate's memory (about 460 KiB a request measured, ci/setups/measure.sh). Both ends are local (the proxy in
+/// front, the site behind), so this costs little speed: the kernel doubles it, 64 KiB at 1 ms is 64 MB/s a
+/// connection (at 20 ms, a CDN in front of the gate, 3 MB/s).
+pub const SOCKET_BUFFER: usize = 32 * 1024;
+
+/// What the site's answer may queue in the gate's HTTP buffers (its headers among it): a site's own headers are small.
+pub const SITE_BUFFER: usize = 64 * 1024;
+
+/// Caps a socket's kernel buffers at [`SOCKET_BUFFER`] each way. Best effort: a socket left as it was still works.
+pub fn cap_socket_buffers(socket: &impl std::os::fd::AsRawFd) {
+    let size = SOCKET_BUFFER as libc::c_int;
+    for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        // SAFETY: setsockopt only reads the int it's given, which lives for the call; the descriptor is the socket's.
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&size as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
 /// The memory a request in flight is given: its buffers (about 57 KB measured), its sockets' kernel buffers, and its
 /// call to Stilebase.
 pub const PER_REQUEST: u64 = 192 * 1024;

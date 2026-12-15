@@ -317,6 +317,9 @@ fn upstream_client(config: &Config) -> Upstream {
     http.enforce_http(false);
     http.set_nodelay(true);
     http.set_keepalive(Some(Duration::from_secs(60)));
+    // the site's connections' kernel buffers capped, as the proxy's (limits.rs)
+    http.set_send_buffer_size(Some(limits::SOCKET_BUFFER));
+    http.set_recv_buffer_size(Some(limits::SOCKET_BUFFER));
     http.set_connect_timeout(Some(config.connect_timeout));
     let mut builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_webpki_roots()
@@ -341,6 +344,8 @@ fn upstream_client(config: &Config) -> Upstream {
         // site is closing
         .pool_idle_timeout(Duration::from_secs(4))
         .pool_timer(TokioTimer::new())
+        // what a site's answer may queue in the gate while the visitor reads slowly (limits.rs)
+        .http1_max_buf_size(limits::SITE_BUFFER)
         .build(https)
 }
 
@@ -451,6 +456,7 @@ async fn serve(
     });
     let accept = |stream: tokio::net::TcpStream, peer: SocketAddr| {
         let _ = stream.set_nodelay(true);
+        limits::cap_socket_buffers(&stream);
         keep_alive(&stream);
         let serving = proxy.clone();
         let service = service_fn(move |request| {
@@ -470,6 +476,8 @@ async fn serve(
         });
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
+            // a request's headers, and an answer queued for a slow reader, at most this (limits.rs)
+            .max_buf_size(limits::BUFFER)
             .header_read_timeout(proxy.config.idle_timeout)
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades();

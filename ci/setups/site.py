@@ -49,6 +49,10 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             return
+        if url.path.startswith("/big"):
+            # a 1 MB page, for the memory measurement (measure.sh): read slowly, it's what a gate holds
+            self.reply(200, b"x" * 1_000_000)
+            return
         if url.path == "/count":
             path = parse_qs(url.query).get("path", [""])[0]
             with lock:

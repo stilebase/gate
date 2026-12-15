@@ -20,6 +20,9 @@ x-gate: &gate
       soft: ${GATE_NOFILE_SOFT:-1024}
       hard: ${GATE_NOFILE:-1048576}
   stop_grace_period: 60s
+  sysctls: # the kernel's defaults, unless measure.sh caps them
+    net.ipv4.tcp_wmem: ${GATE_TCP_WMEM:-4096 16384 4194304}
+    net.ipv4.tcp_rmem: ${GATE_TCP_RMEM:-4096 131072 6291456}
   restart: unless-stopped
   networks: [setups]
 
