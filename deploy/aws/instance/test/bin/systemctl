@@ -16,7 +16,7 @@ stop() {
 }
 case "$1" in
   daemon-reload) ;;
-  enable) [[ "$*" == *stilebase-gate.service* ]] && start ;;
+  enable) [[ "$*" == *stilebase-gate.service* ]] && { stop; start; } ;;
   stop) [[ "$*" == *stilebase-gate.service* ]] && stop ;;
 esac
 exit 0

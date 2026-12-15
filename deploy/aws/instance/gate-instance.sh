@@ -144,8 +144,12 @@ install_binary() {
     ;;
   esac
   url="$RELEASES_URL/v$GATE_VERSION/stilebase-gate-$GATE_VERSION-linux-$arch"
+  local time
+  time=$(left)
+  [ "$time" -gt 5 ] || { log "no time left in the boot to download the binary"; return 1; }
   tmp=$(mktemp "$BIN.XXXXXX")
-  if ! curl -sSfL --retry 5 --retry-all-errors -m "$(left)" -o "$tmp" "$url"; then
+  # -m is per attempt: --retry-max-time keeps the retries inside the boot's limit too
+  if ! curl -sSfL --retry 5 --retry-all-errors --retry-max-time "$time" -m "$time" -o "$tmp" "$url"; then
     rm -f "$tmp"
     log "couldn't download $url"
     return 1
@@ -201,7 +205,7 @@ write_settings() {
   )
 }
 
-write_units() { # memory
+write_service() { # memory
   install -d -m 755 "$UNITS"
   cat >"$UNITS/stilebase-gate.service" <<EOF
 [Unit]
@@ -239,6 +243,10 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 [Install]
 WantedBy=multi-user.target
 EOF
+}
+
+write_timers() {
+  install -d -m 755 "$UNITS"
   local name every
   for name in report-health on-terminate; do
     every=10
@@ -279,42 +287,51 @@ wait_ready() {
   done
 }
 
-# A boot that stops anywhere before the end abandons the launch (or, with no launch hook, reports the instance
-# unhealthy): the group replaces it at once.
+# A boot that stops anywhere after its settings are read, before the end, abandons the launch (or, with no launch
+# hook, reports the instance unhealthy): the group replaces it at once. Its termination is then handled by the timer
+# enabled first, so the address it took is given back within the drain, never held until the hook times out.
 boot_ended() {
   [ -z "${BEATING:-}" ] || kill "$BEATING" 2>/dev/null || true
-  [ ! -e "$KEEP/launched" ] || return 0
-  [ -n "${INSTANCE:-}" ] || return 0
+  [ "${BOOTED:-}" != yes ] || return 0
+  [ -n "${INSTANCE:-}" ] || { log "boot failed before the instance was known: nothing can be told"; return 0; }
   log "boot failed: the instance is given back"
-  if [ -n "$LAUNCH_HOOK" ]; then
-    lifecycle "$LAUNCH_HOOK" ABANDON || true
-  else
-    unhealthy || true
+  if [ -n "$LAUNCH_HOOK" ] && [ -n "$ASG_NAME" ] && lifecycle "$LAUNCH_HOOK" ABANDON; then
+    return 0
   fi
+  unhealthy || true
 }
 
 boot() {
   read_stack
-  require GATE_VERSION GATE_SHA256 AWS_REGION ASG_NAME POOL KEY_SECRET_ARN ORIGIN_SECRET_ARN UPSTREAM
-  dirs
   DEADLINE=$((SECONDS + BOOT_LIMIT))
-  INSTANCE=$(imds instance-id)
+  INSTANCE=$(retried imds instance-id) || INSTANCE=""
   trap boot_ended EXIT
-  # the launch hook's heartbeat renewed while the boot lasts (an address held by a draining instance, a slow download)
-  (while sleep 60; do heartbeat "$LAUNCH_HOOK"; done) &
+  require GATE_VERSION GATE_SHA256 AWS_REGION ASG_NAME POOL KEY_SECRET_ARN ORIGIN_SECRET_ARN UPSTREAM
+  [ -n "$INSTANCE" ] || { log "the instance metadata service didn't answer"; return 1; }
+  dirs
+  # the launch hook's heartbeat renewed while the boot lasts (an address held by a draining instance, a slow
+  # download), never past its limit or the boot itself
+  (while sleep 60 && kill -0 $$ 2>/dev/null && [ "$(left)" -gt 0 ]; do heartbeat "$LAUNCH_HOOK"; done) &
   BEATING=$!
+  # the timers first: a boot that fails from here on is terminated like any instance
+  install -m 755 "$0" "$SELF"
+  write_timers
+  systemctl daemon-reload
+  systemctl enable --now stilebase-gate-on-terminate.timer stilebase-gate-report-health.timer
   take_address
   install_binary
   ensure_user
   MEMORY=$(memory_max)
   write_settings
-  install -m 755 "$0" "$SELF"
-  write_units "$MEMORY"
+  write_service "$MEMORY"
   systemctl daemon-reload
-  systemctl enable --now stilebase-gate.service stilebase-gate-on-terminate.timer stilebase-gate-report-health.timer
+  systemctl enable --now stilebase-gate.service
   wait_ready || { log "the gate's own checks didn't answer within the boot's $BOOT_LIMIT s"; return 1; }
-  lifecycle "$LAUNCH_HOOK" CONTINUE
+  # the reporter watches from here, whatever the hook's answer says: a CONTINUE that went through with its answer
+  # lost reads as a failure, and the instance is in service all the same
   touch "$KEEP/launched"
+  lifecycle "$LAUNCH_HOOK" CONTINUE
+  BOOTED=yes
   log "the gate is up"
 }
 
@@ -349,7 +366,7 @@ on_terminate() {
   touch "$STATE/terminating"
   log "the group terminates this instance: the gate drains"
   # the hook's heartbeat (4 minutes) renewed while the gate drains
-  (while sleep 60; do heartbeat "$TERMINATE_HOOK"; done) &
+  (while sleep 60 && kill -0 $$ 2>/dev/null; do heartbeat "$TERMINATE_HOOK"; done) &
   local beating=$!
   systemctl stop stilebase-gate.service || true
   kill "$beating" 2>/dev/null || true

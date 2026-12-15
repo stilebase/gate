@@ -66,12 +66,28 @@ start=$SECONDS
 BOOT_LIMIT=8 $SCRIPT boot 2>/dev/null && fail "booted without an address" || pass "no address: no boot"
 expect "... within the limit" "$((SECONDS - start < 20))" "1"
 expect "... the launch abandoned" "$(calls 'gate-launch.*ABANDON')" "1"
+expect "... its termination handled: the timers enabled before the address was looked for" \
+  "$(grep -n -e 'enable --now stilebase-gate-on-terminate.timer' -e associate-address /work/calls.log | head -1 | grep -c timer)" "1"
+
+echo "== a setting missing"
+stack "$sha" "POOL="
+sed -i '/^POOL=/d' /etc/stilebase-gate/stack.env
+$SCRIPT boot 2>/dev/null && fail "booted without a pool" || pass "no pool: no boot"
+expect "... the launch abandoned" "$(calls 'gate-launch.*ABANDON')" "1"
 
 echo "== a failed boot without a launch hook"
 LAUNCH_HOOK="" stack "$(printf '0%.0s' {1..64})"
 $SCRIPT boot 2>/dev/null && fail "booted a binary that doesn't match" || pass "refused"
 expect "... the instance reported unhealthy, grace period or not" \
   "$(calls 'set-instance-health.*Unhealthy.*--no-should-respect-grace-period')" "1"
+
+echo "== the launch hook's answer lost"
+stack "$sha"
+echo 3 >/work/fail-complete
+$SCRIPT boot 2>/dev/null && fail "the hook's completion failed, unsaid" || pass "said"
+expect "... the reporter watches all the same" "$([ -e /var/lib/stilebase-gate/launched ] && echo yes)" "yes"
+rm -f /var/lib/stilebase-gate/launched /work/fail-complete
+systemctl stop stilebase-gate.service
 
 echo "== boot"
 stack "$sha" "DOMAIN=shop.example.com
