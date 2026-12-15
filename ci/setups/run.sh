@@ -24,6 +24,32 @@ cleanup() {
 }
 trap cleanup EXIT
 docker rm -f stilebase-setups-taker >/dev/null 2>&1 || true
+
+echo "== Caddy's example, as Caddy reads it"
+# the idle time set with the pool (the pool's size alone drops Caddy's 2 min: the gate would then close connections
+# first, as Caddy sends a form on one) and below the gate's STILEBASE_IDLE_TIMEOUT_S (150 s)
+caddy_image=$(compose config --images | grep '^caddy' | head -1)
+adapted=$(docker run --rm -v "$PWD/../../examples/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" "$caddy_image" \
+  caddy adapt --config /etc/caddy/Caddyfile 2>/dev/null)
+if python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+pools = []
+def walk(x):
+    if isinstance(x, dict):
+        if x.get("handler") == "reverse_proxy" and "transport" in x:
+            pools.append(x["transport"].get("keep_alive", {}))
+        for v in x.values(): walk(v)
+    elif isinstance(x, list):
+        for v in x: walk(v)
+walk(d)
+ok = pools and all(0 < p.get("idle_timeout", 0) < 150e9 for p in pools)
+sys.exit(0 if ok else 1)' "$adapted"; then
+  pass "Caddy closes idle connections to the gate before the gate does"
+else
+  fail "Caddy's example: $adapted"
+fi
+
 compose up -d --quiet-pull
 PROXIES=(8001 8002)
 NAMES=([8001]=nginx [8002]=caddy)

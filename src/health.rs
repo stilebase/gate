@@ -451,14 +451,17 @@ impl UpstreamTarget {
         }
     }
 
-    /// Connects to the upstream (TCP, and TLS when it's https) within the connect timeout.
-    async fn reachable(&self) -> bool {
+    /// Connects to the upstream (TCP, and TLS when it's https) within the connect timeout. None: the gate itself was
+    /// out of open files, which says nothing of the site.
+    async fn reachable(&self) -> Option<bool> {
         let attempt = async {
-            let stream = TcpStream::connect((self.host.as_str(), self.port))
-                .await
-                .ok()?;
+            let stream = match TcpStream::connect((self.host.as_str(), self.port)).await {
+                Ok(stream) => stream,
+                Err(error) if crate::limits::out_of_files(&error) => return Err(()),
+                Err(_) => return Ok(false),
+            };
             let Some(name) = &self.tls_name else {
-                return Some(());
+                return Ok(true);
             };
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -468,20 +471,21 @@ impl UpstreamTarget {
             let tls = rustls::ClientConfig::builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-            let name = rustls::pki_types::ServerName::try_from(name.clone()).ok()?;
-            tokio_rustls::TlsConnector::from(Arc::new(tls))
+            let Ok(name) = rustls::pki_types::ServerName::try_from(name.clone()) else {
+                return Ok(false);
+            };
+            Ok(tokio_rustls::TlsConnector::from(Arc::new(tls))
                 .connect(name, stream)
                 .await
-                .ok()?;
-            Some(())
+                .is_ok())
         };
         // within the check's own limit, so an answer is always given
         let limit = self.timeout.min(CHECK_LIMIT - Duration::from_millis(500));
-        tokio::time::timeout(limit, attempt)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
+        match tokio::time::timeout(limit, attempt).await {
+            Ok(Ok(reached)) => Some(reached),
+            Ok(Err(())) => None,
+            Err(_) => Some(false),
+        }
     }
 }
 
@@ -504,8 +508,14 @@ impl Checks {
             // counted before the attempt: one cut short (its caller gone, its connection closed) is a failure, never a
             // check skipped while the cache says the site is fine
             check.failures = check.failures.saturating_add(1);
-            if self.upstream.reachable().await {
-                check.failures = 0;
+            match self.upstream.reachable().await {
+                Some(true) => check.failures = 0,
+                // the gate's own lack of open files says nothing of the site: the last result stays
+                None => {
+                    self.health.out_of_files();
+                    check.failures -= 1;
+                }
+                Some(false) => {}
             }
         }
         check.failures < UPSTREAM_FAILURES

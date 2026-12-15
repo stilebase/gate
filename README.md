@@ -129,28 +129,31 @@ Stilebase, and as many kept idle in the pools: six counted). From 0.1.2 the gate
 to what its memory holds, about 1,200 requests at once for 512 MiB (an estimate of 192 KiB each, after 32 MiB for the
 gate and twice the hold budget), and logs it (`requests at once the memory holds`). That's its ceiling: past it, new
 connections and calls fail, and requests pass or go around the gate, as they did on 0.1.1 past a few hundred (its
-system limit, often 1,024 files). The gate never makes a request wait; the answer to more traffic is more gates
-(below), added well before the ceiling. Raise only the hard limit and let the gate size its own: `docker run
---ulimit nofile=1024:1048576`, Compose's `ulimits: { nofile: { soft: 1024, hard: 1048576 } }`, `LimitNOFILE=1024:1048576`
+system limit, often 1,024 files). The gate never makes a request wait, and one gate isn't meant to take any flood:
+run several and add one when any passes 80% of its memory or CPU (below, "Running more than one gate"). Raise only
+the hard limit and let the gate size its own: `docker run --ulimit nofile=1024:1048576`, Compose's `ulimits: { nofile: { soft: 1024, hard: 1048576 } }`, `LimitNOFILE=1024:1048576`
 under systemd, or your container runtime's configuration in Kubernetes. A soft limit set higher is kept, never
 lowered: set one for many WebSockets (two files each, little memory), knowing that past the memory a flood can then
 get the gate killed with every request in flight. If the log warns that the open-files limit holds fewer requests than
 the memory would, the hard limit is low: raise it. Give the gate a memory limit (a container's): without one it
 counts a quarter of the host's. A burst of new connections can also overflow its listen queue (1,024 waiting
 connections, as on 0.1.1): those retried past nginx's `proxy_connect_timeout` (Caddy's `dial_timeout`) go around it.
-The examples keep connections open to the gate (nginx's `keepalive 256` per worker, Caddy's
-`keepalive_idle_conns_per_host 1024`), so a spike mostly reuses them: measured, a burst of 1,000 at once behind nginx
-sent under 1% around, 1,500 behind Caddy none. Keep the gate's proxy port reachable only from your proxy.
+The examples keep connections open to the gate (nginx's `keepalive 128` per worker, Caddy's
+`keepalive_idle_conns_per_host 512` in each of its two handlers, with `keepalive 2m`, below the gate's
+`STILEBASE_IDLE_TIMEOUT_S`), so a spike mostly reuses them: measured, a burst of 1,000 at once behind nginx with 16
+workers sent under 1% around, 1,500 behind Caddy none. Keep the gate's proxy port reachable only from your proxy.
 
 ## Running more than one gate
 
 Gates keep no state between them (each asks Stilebase, and remembers answers for itself), so add gates for more
 traffic, behind your load balancer, and let your platform add and remove them:
 
-- **Scale on their load.** The health port's `/metrics` (Prometheus' text format) gives `stilebase_gate_requests`
-  (in flight), `stilebase_gate_connections` and `stilebase_gate_websockets`; `/healthz`'s body has the same under
-  `load`. Add a gate when requests in flight stay above a third of its ceiling (about 400 for 512 MiB, logged at
-  start), or when CPU stays above 60%.
+- **Scale on memory, CPU and requests in flight.** Run at least two gates, each with a memory limit, and add one when
+  any passes 80% of its memory or of its CPU, or when its requests in flight pass 60% of its ceiling (logged at
+  start as `requests at once`): a gate waiting on a slow site or Stilebase reaches its ceiling with memory and CPU
+  to spare. One gate isn't sized to take a flood alone. The health port's `/metrics` (Prometheus' text format) gives
+  `stilebase_gate_requests` (in flight), `stilebase_gate_connections` and `stilebase_gate_websockets`; `/healthz`'s
+  body has the same under `load`.
 - **Balance by least connections** (nginx's `least_conn`, Caddy's `lb_policy least_conn`, an ALB's "least outstanding
   requests"), not round robin, so a new gate takes its share at once.
 - **Removing a gate:** your platform sends `SIGTERM`, and the gate drains (above, "Stopping"): its readiness check
@@ -163,9 +166,17 @@ traffic, behind your load balancer, and let your platform add and remove them:
 - **Readiness:** `/healthz/ready` is what to route by. A busy gate stays ready: taking busy gates out would leave
   the rest busier.
 
-Kubernetes, with the Prometheus Adapter exposing the metric to the HorizontalPodAutoscaler:
+Kubernetes: each gate with its memory and CPU requested (what 80% is measured against) and a memory limit, and a
+HorizontalPodAutoscaler on all three (requests in flight through the Prometheus Adapter):
 
 ```yaml
+      containers:
+        - name: stilebase-gate
+          image: ghcr.io/stilebase/gate:0.1.3
+          resources:
+            requests: { cpu: "1", memory: 1Gi }
+            limits: { memory: 1Gi }
+---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -175,14 +186,18 @@ spec:
   minReplicas: 2
   maxReplicas: 20
   metrics:
+    - type: Resource
+      resource: { name: memory, target: { type: Utilization, averageUtilization: 80 } }
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 80 } }
     - type: Pods
       pods:
         metric: { name: stilebase_gate_requests }
-        target: { type: AverageValue, averageValue: "400" } # a third of a 512 MiB gate's ceiling
+        target: { type: AverageValue, averageValue: "1500" } # 60% of a 1 GiB gate's ceiling (2,560)
 ```
 
-ECS: target tracking on `ECSServiceAverageCPUUtilization` at 60, or on `stilebase_gate_requests` published as a
-CloudWatch metric (the CloudWatch agent's Prometheus scraping).
+ECS: target tracking on `ECSServiceAverageCPUUtilization` and `ECSServiceAverageMemoryUtilization`, each at 80, and on
+`stilebase_gate_requests` published as a CloudWatch metric (the CloudWatch agent's Prometheus scraping).
 
 ## When something fails
 

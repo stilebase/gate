@@ -33,6 +33,10 @@ perl -0pe 's/(upstream stilebase_gate \{\n)/$1    least_conn;\n/; s/(    server 
 perl -pe 's/reverse_proxy stilebase-gate:8080 \{/reverse_proxy stilebase-gate:8080 stilebase-gate-2:8080 {\n\t\t\tlb_policy least_conn/' \
   ../../examples/caddy/Caddyfile >out/load-Caddyfile
 grep -q stilebase-gate-2 out/load-nginx.conf && grep -q least_conn out/load-Caddyfile
+docker run --rm nginx:1.29.4-alpine cat /etc/nginx/nginx.conf |
+  sed 's/^worker_processes .*/worker_processes 16;\nworker_rlimit_nofile 65536;/; s/worker_connections .*/worker_connections 16384;/' \
+    >out/load-nginx-main.conf
+grep -q 'worker_processes 16' out/load-nginx-main.conf
 
 cleanup() {
   if [ "$failures" -gt 0 ]; then compose logs --tail 40 stilebase-gate stilebase-gate-2 nginx caddy || true; fi
@@ -124,6 +128,16 @@ many=$(load --target caddy:80 --concurrency 1500 --seconds 10 --tag mcaddy)
 echo "      (caddy, 1,500 at once: $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["totals"])' "$many"))"
 check "caddy, 1,500 at once: asked about, under 2% around (its listen queue on a burst)" "$many" \
   'set(d["totals"]) <= {"asked", "around"} and d["totals"].get("around", 0) < d["requests"] / 50'
+gate_survived stilebase-gate
+
+echo "== 1,000 WebSockets held open beside the traffic"
+control "delay_ms=50"
+load --target caddy:80 --hold 1000 --path /ws --read-rate 64 --seconds 20 >out/ws.json &
+sleep 6
+beside=$(load --target caddy:80 --concurrency 32 --seconds 10 --health stilebase-gate:8081 --tag ws)
+wait
+check "1,000 WebSockets switched and held" "$(cat out/ws.json)" 'd.get("answered") == 1000 and not d.get("ended") and not d.get("failed") and not d.get("not_switched")'
+check "every other request asked about at once, health always ok" "$beside" "$ONLY_ASKED and d['p99_s'] < 1"
 gate_survived stilebase-gate
 
 echo "== live-update streams and slow uploads beside the traffic"

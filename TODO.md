@@ -26,13 +26,6 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   and the liveness probe's own grace; readiness failing the pod out with its app (nothing goes around the gate); the
   visitor's address through an Ingress (an origin secret from the ingress, `STILEBASE_ORIGIN_SECRETS`, or a NetworkPolicy letting only the ingress reach the gate; never trusting the whole pod range, which lets any pod set the address; `externalTrafficPolicy: Local`); `[::]` on IPv6
   clusters. Waits: tested in a cluster before it's published.
-- **nginx's idle connections to the gate:** `upstream stilebase_gate` keeps `keepalive 16` a worker; under hundreds
-  of requests at once the rest are opened and closed each time, and at high steady rates the ephemeral ports to the
-  gate can run out (502, sent around the gate). Raise `keepalive` (e.g. 256) in examples/nginx, tested by `ci/setups`.
-  Waits: a change to the example's config, not its comment.
-- **A held paid answer's memory:** it grows in a `BytesMut` whose capacity doubles, while the hold budget counts the
-  bytes read, so real memory under many large paid answers could approach twice the budget (from reading the code;
-  paid holds weren't load tested). Count capacity, or reserve `max_bytes` up front. Waits: measured first.
 - **The watchdog on by default:** it now ends the process only when no answer finished for 10 s. Whether that's safe as the default is decided after a load test of the proxy.
 - **A crash handling Stilebase's answer is 503, not a pass** (decided in slice 4a's review): the gate's own code
   while deciding, Stilebase's answer included, answers `503` when it crashes, so a request crafted to crash it never
@@ -53,6 +46,9 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   front (README says to keep the port private). Closing them to make room needs care three reviews found hard: never
   close one whose request is on its way (peek the socket for waiting bytes; drop rather than wind down one with
   partial headers), and keep-alive ones only where the client retries. Waits: a gate that must face clients directly.
+- **nginx's pool to the gate on small hosts:** `keepalive 128` a worker was load tested with 16 workers only; with
+  2 to 4 a burst opens more new connections, which past the gate's listen queue can go around it. Waits: a load case
+  with `worker_processes 2`.
 - **Per-address limits on connections:** one client can take many places. A rate limit in front is the answer for
   now.
 - **The site client's buffers:** a fast site's answer to a slow reader is buffered up to hyper's own limit (about
@@ -65,7 +61,12 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   no longer waits behind visitors (a gate with every place busy passes), but a loop slowed by CPU still fails it.
   The proxy plan accepts this (never breaking the site wins; a rate limit in front is the answer). Worth revisiting
   with the load test.
-- **0.1.2's ceiling, review findings merged unfixed (the maintainer's decision, for 0.1.3):**
+- **One gate's memory under a flood: decided December 15, 2026, scaling is the answer.** Owners run several gates and
+  add one at 80% memory or CPU (README); the gate isn't made to survive any flood alone. 0.1.3 tried sizing a gate's
+  ceiling to its memory exactly (smaller buffers, the open-files limit lowered to fit) and its review showed open
+  files can't bound memory (a slow reader holds two files, not six) while the smaller buffers broke large headers.
+  The items below on memory and the ceiling wait on that decision, kept for a site that needs them.
+- **0.1.2's ceiling, review findings merged unfixed (the maintainer's decision; waiting, above):**
   - A gate that stays out of open files (long-lived streams or WebSockets filling the ceiling, a leak, a low hard
     limit) passes `/healthz` as "full" for as long as that lasts, so a proxy never takes it out and new requests
     wait in its listen queue instead of going around. Fix: count it full only while it still accepts now and then
@@ -74,8 +75,6 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
     always the floor of 256 requests: the default hold budget is a quarter of the host, the same share the ceiling
     counts, and twice it leaves nothing. Fix: count the budget within that share; a test with
     `default_hold_budget`'s own value.
-  - `/healthz/upstream` counts a check that failed for lack of open files as the site unreachable, and fails after
-    three: a balancer routing on it takes the whole gate out at the ceiling. Fix: as the self-check, not counted.
   - Below the memory the floor needs (about 128 MiB), the ceiling is still 256 requests, above the estimate, without
     a warning. Fix: warn at start when the memory holds fewer than the floor.
 - **The memory a request takes, measured over TLS and with large headers** (docs/plans/connections.md): the ceiling's

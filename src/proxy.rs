@@ -36,6 +36,26 @@ use crate::protocol::{
 
 type Body = BoxBody<Bytes, hyper::Error>;
 type Connector = hyper_rustls::HttpsConnector<HttpConnector>;
+
+/// The blocks a held paid answer is kept in.
+const HOLD_BLOCK: usize = 64 * 1024;
+
+/// Copies `data` into `held`'s blocks of [`HOLD_BLOCK`], `block` the one being filled.
+fn keep(held: &mut Vec<Bytes>, block: &mut Vec<u8>, mut data: &[u8]) {
+    while !data.is_empty() {
+        let take = data.len().min(HOLD_BLOCK - block.len());
+        if block.capacity() - block.len() < take {
+            // grown as it fills, never past a block: a small answer never takes a whole one
+            let wanted = (block.len() * 2).max(block.len() + take).min(HOLD_BLOCK);
+            block.reserve_exact(wanted - block.len());
+        }
+        block.extend_from_slice(&data[..take]);
+        data = &data[take..];
+        if block.len() == HOLD_BLOCK {
+            held.push(Bytes::from(std::mem::take(block)));
+        }
+    }
+}
 type Upstream = Client<Timed, Sent>;
 
 /// The header carrying the origin secret (`STILEBASE_ORIGIN_SECRETS`), added by the owner's CDN.
@@ -246,7 +266,9 @@ impl hyper::body::Body for Sent {
 
 /// A paid answer's body, keeping its room in the hold budget until it's sent or dropped.
 struct Held {
-    inner: Full<Bytes>,
+    /// The answer in blocks of [`HOLD_BLOCK`] (`keep`), the last one copied to its size: never one growing buffer, so
+    /// it takes the bytes the hold budget counts, not a buffer's doubled capacity.
+    pieces: std::collections::VecDeque<Bytes>,
     _room: Option<OwnedSemaphorePermit>,
 }
 
@@ -258,17 +280,16 @@ impl hyper::body::Body for Held {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        Pin::new(&mut self.inner)
-            .poll_frame(cx)
-            .map_err(|never| match never {})
+        let _ = cx;
+        Poll::Ready(self.pieces.pop_front().map(|piece| Ok(Frame::data(piece))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.pieces.is_empty()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        SizeHint::with_exact(self.pieces.iter().map(|piece| piece.len() as u64).sum())
     }
 }
 
@@ -992,7 +1013,11 @@ impl Proxy {
         // the bytes held are counted against the hold budget as they're read, and kept until the answer is sent
         let limit = usize::try_from(hold.max_bytes).unwrap_or(usize::MAX);
         let mut reading = Limited::new(body, limit);
-        let mut held = bytes::BytesMut::new();
+        // copied into blocks of HOLD_BLOCK: a frame is a slice of the connection's read buffer, which it would keep
+        // whole (a site flushing a few bytes at a time pins a buffer each), so held memory is what's counted plus
+        // the block being filled
+        let mut held: Vec<Bytes> = Vec::new();
+        let mut block: Vec<u8> = Vec::new();
         let mut room: Option<OwnedSemaphorePermit> = None;
         while let Some(frame) = reading.frame().await {
             let frame = match frame {
@@ -1018,9 +1043,13 @@ impl Proxy {
                     return own(unknown_payment(UNKNOWN_RETRY));
                 }
             }
-            held.extend_from_slice(&data);
+            keep(&mut held, &mut block, &data);
         }
-        let held = held.freeze();
+        // the last block copied to its size, and dropped before the settle's wait
+        if !block.is_empty() {
+            held.push(Bytes::copy_from_slice(&block));
+        }
+        drop(block);
         self.fail_at(Fault::Settling);
         let settled = match self.gate.settle(hold, parts.status.as_u16(), &held).await {
             Check::Respond(answer) => return answered(answer),
@@ -1036,18 +1065,19 @@ impl Proxy {
         );
         parts.headers.remove(header::CONTENT_LENGTH);
         parts.status = never_around(&mut parts.headers, parts.status);
-        let body = if body_allowed(parts.status.as_u16()) {
+        let pieces = if body_allowed(parts.status.as_u16()) {
+            let size: usize = held.iter().map(Bytes::len).sum();
             parts
                 .headers
-                .insert(header::CONTENT_LENGTH, HeaderValue::from(held.len()));
-            held
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+            held.into()
         } else {
-            Bytes::new()
+            std::collections::VecDeque::new()
         };
         Response::from_parts(
             parts,
             Held {
-                inner: Full::new(body),
+                pieces,
                 _room: room,
             }
             .boxed(),
@@ -1297,6 +1327,27 @@ fn base64_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_answer_is_copied_into_whole_blocks_never_kept_as_its_frames() {
+        let mut held = vec![];
+        let mut block = vec![];
+        let mut sent = vec![];
+        // a site flushing a few hundred bytes at a time, each frame a slice of a larger buffer
+        for i in 0..1000u32 {
+            let frame = Bytes::from(vec![(i % 251) as u8; 300 + (i as usize % 7)]);
+            sent.extend_from_slice(&frame);
+            keep(&mut held, &mut block, &frame);
+        }
+        held.push(Bytes::from(block));
+        assert!(held[..held.len() - 1].iter().all(|b| b.len() == HOLD_BLOCK));
+        assert_eq!(held.concat(), sent);
+        // a small answer takes about its own size, never a whole block
+        let (mut held, mut block) = (vec![], vec![]);
+        keep(&mut held, &mut block, &[7; 500]);
+        keep(&mut held, &mut block, &[8; 300]);
+        assert!(held.is_empty() && block.len() == 800 && block.capacity() <= 1000);
+    }
 
     #[test]
     fn a_websocket_switch_is_checked_as_rfc_6455_says() {

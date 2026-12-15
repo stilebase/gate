@@ -2736,7 +2736,8 @@ async fn a_held_payment_settles_with_its_own_site_after_the_gate_moved_to_anothe
     // meanwhile the gate moves to another site
     let other = format!("sbk_6f1c2b3a4d5e4f608a7b9c0d1e2f3a4b_{}", "f".repeat(64));
     gate.set_key(stilebase_gate::install::parse_key(&other));
-    gate.settle(hold, 200, b"the page").await;
+    gate.settle(hold, 200, &[bytes::Bytes::from_static(b"the page")])
+        .await;
     let settled = &api.calls("/settle")[0];
     assert!(
         settled.path.contains("8f14e45fceea467a95751e2a5e4c8a01") || settled.path.contains(GATEWAY),

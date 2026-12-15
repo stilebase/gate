@@ -7,8 +7,8 @@
 #                        STILEBASE_UPSTREAM_TLS_NAME), `header_up Host ...` (its STILEBASE_UPSTREAM_HOST) and a
 #                        `header_up` line for each of its STILEBASE_UPSTREAM_HEADERS
 #   :80                  your site's address (Caddy then gets its certificate)
-# From 0.1.2 the gate raises its own open-files limit (README, "In front of the gate"). With several gates,
-# balance by least connections (README, "Running more than one gate").
+# Run several gates and add one when any passes 80% of its memory or CPU (README, "Running more than one gate");
+# balance them by least connections.
 # Caddy needs the gate's health port (STILEBASE_HEALTH_PORT, 8081), reachable from Caddy: without it Caddy's checks
 # fail and it takes a working gate out for good (people and agents then reach your site without it). Never set the
 # port off, or bind it (STILEBASE_HEALTH_LISTEN) where Caddy can't reach it.
@@ -85,9 +85,12 @@
 	transport http {
 		dial_timeout 2s
 		# connections kept open to each gate (Caddy keeps 32 by default): a spike reuses them instead of opening new
-		# ones, which past Caddy's own ports fail at once and go around the gate; Caddy's idle time (2 min) stays below
-		# the gate's STILEBASE_IDLE_TIMEOUT_S (150 s)
-		keepalive_idle_conns_per_host 1024
+		# ones, which past Caddy's own ports fail at once and go around the gate. Each of the two handlers below has
+		# its own pool, so 512 each, 1,024 in all. The idle time must be set with it (the pool size alone drops
+		# Caddy's default), and stay below the gate's STILEBASE_IDLE_TIMEOUT_S (150 s): else the gate closes a
+		# connection as Caddy sends a form on it
+		keepalive 2m
+		keepalive_idle_conns_per_host 512
 		# longer than the gate's paid budget (STILEBASE_PAID_BUDGET_MS) and its upstream timeout
 		response_header_timeout 120s
 	}

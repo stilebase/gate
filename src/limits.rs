@@ -40,7 +40,7 @@ pub const MAX_REQUESTS: u64 = 65_536;
 pub const UNKNOWN_MEMORY_REQUESTS: u64 = 4096;
 
 /// Requests at once for this much memory: what's left after the gate's own ([`BASELINE`]) and twice the paid answers'
-/// budget (`hold_budget`: a held answer's buffer can grow to twice what it holds), at [`PER_REQUEST`] each. With no
+/// budget (`hold_budget`, counted twice: a margin), at [`PER_REQUEST`] each. With no
 /// memory limit the host is shared with the site, so only a quarter of it counts.
 pub fn requests_for(memory: Memory, hold_budget: u64) -> u64 {
     let available = match (memory.limit, memory.host) {
