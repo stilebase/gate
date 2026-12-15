@@ -2,7 +2,7 @@
 
 Every path starts with /pay, which the fake Stilebase answers 402. So an answer is:
 - asked: the gate asked Stilebase (402);
-- unasked: the site's page through the gate, never asked (the site saw the gate's relay: the breaker open, fail open);
+- unasked: the site's page through the gate, never asked (the site saw the gate: the breaker open, fail open);
 - around: the site's page straight from the proxy, around the gate (the site saw the proxy's address);
 - error: anything else (the proxy's own error, a reset, a timeout).
 

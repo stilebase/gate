@@ -6,7 +6,9 @@ x-gate: &gate
   environment:
     STILEBASE_KEY: sbk_8f14e45fceea467a95751e2a5e4c8a01_3eeb078b24345866e15397844ac08818b439ba8b9e71f66e18addd3555721c7b
     STILEBASE_API_URL: http://stilebase:9000
-    STILEBASE_UPSTREAM: http://relay:3000
+    # the site directly, never through the setups test's relay (one process a connection: under load it, not the
+    # gate, failed); a request around the gate is told apart by the site seeing a proxy's own address
+    STILEBASE_UPSTREAM: http://app:3000
     STILEBASE_TRUSTED_PROXIES: 10.77.0.10, 10.77.0.11
     STILEBASE_WATCHDOG_EXIT: "1"
     # longer than Caddy takes to see a draining gate (two failed checks 2 s apart)
@@ -14,7 +16,8 @@ x-gate: &gate
   mem_limit: ${GATE_MEM:-256m}
   ulimits:
     nofile:
-      soft: ${GATE_NOFILE:-1048576}
+      # most hosts' defaults: a soft limit of 1,024 under a high hard one; the gate raises its own
+      soft: ${GATE_NOFILE_SOFT:-1024}
       hard: ${GATE_NOFILE:-1048576}
   stop_grace_period: 60s
   restart: unless-stopped

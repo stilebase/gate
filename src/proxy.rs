@@ -28,6 +28,7 @@ use crate::config::{Config, Fault};
 use crate::gate::{Check, Gate};
 use crate::health::{self, Counted, Gauge, Health, SELF_CHECK_HEADER};
 use crate::keys;
+use crate::limits;
 use crate::protocol::{
     body_allowed, gate_failed, not_payable, unknown_payment, unreachable, GateRequest, Headers,
     Respond, UNKNOWN_RETRY,
@@ -490,6 +491,9 @@ async fn serve(
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => accept(stream, peer),
                 Err(error) => {
+                    if limits::out_of_files(&error) {
+                        proxy.health.out_of_files();
+                    }
                     proxy.gate.report(&format!("accepting a connection failed: {error}"));
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
@@ -514,6 +518,9 @@ async fn serve(
                 accepted = listener.accept() => match accepted {
                     Ok((stream, peer)) => accept(stream, peer),
                     Err(error) => {
+                        if limits::out_of_files(&error) {
+                            proxy.health.out_of_files();
+                        }
                         proxy.gate.report(&format!("accepting a connection failed: {error}"));
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }

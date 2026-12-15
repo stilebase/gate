@@ -27,7 +27,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    // before any connection: the open files the memory holds, the gate's ceiling
+    // before any connection: the open files raised to what the memory holds (never lowered), the gate's ceiling
     let ceiling = limits::set(limits::requests_for(
         config::own_memory(),
         config.hold_budget_bytes,
@@ -68,12 +68,12 @@ fn main() {
                 open_files = ceiling.files,
                 requests = ceiling.requests,
                 wanted = ceiling.wanted,
-                "the open-files limit holds fewer requests at once than the memory would: past them, requests go around the gate; raise the hard limit (docker run --ulimit nofile=1048576, LimitNOFILE=1048576)"
+                "the open-files limit holds fewer requests at once than the memory would: past them, requests go around the gate; raise the hard limit (docker run --ulimit nofile=1024:1048576, LimitNOFILE=1024:1048576)"
             );
         } else {
             tracing::info!(
                 open_files = ceiling.files,
-                requests = ceiling.requests,
+                requests = ceiling.requests.min(ceiling.wanted),
                 "requests at once the memory holds (past them, requests pass or go around)"
             );
         }

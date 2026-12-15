@@ -3,12 +3,14 @@
 **Status:** built on `feature/raise-nofile`, December 15, 2026. Release 0.1.2. It replaces the first plan (approved
 December 14), built through five review cycles that didn't converge.
 
-**As built, where it differs:** 0.1.2 is 0.1.1 with its open-files limit set at start to what its memory holds
-(`limits.rs`: 192 KiB and six files a request (three alone ran out at 1,000 at once, measured), about 1,900 at once for 512 MiB; lowered from a system's higher
-default too), the load on `/metrics` and in `/healthz`'s body, the README's "Running more than one gate", and the
-load cases (`ci/setups/load.sh`). **The gate never makes a request wait and is never killed for its memory**: past
-its ceiling it fails as 0.1.1 did (requests pass or go around), only five times later; scaling out (the user's
-decision: "as the proxy we have no choice, that's why we will have scaling") keeps traffic below it.
+**As built, where it differs:** 0.1.2 is 0.1.1 with its open-files limit raised at start to what its memory holds
+(`limits.rs`: an estimate of 192 KiB and six files a request, after twice the hold budget: about 1,200 at once for
+512 MiB; a soft limit set higher is kept, never lowered), the gate's own needs kept working at the ceiling (the key
+file, the heartbeat file and systemd's socket kept open, a self-check failing while out of files counted as full,
+not broken), the load on `/metrics` and in `/healthz`'s body, the examples keeping connections open to the gate (nginx 256 per worker, Caddy 1,024; Caddy's default 32 used up its own ports on a burst),
+the README's "Running more than one gate", and the load cases (`ci/setups/load.sh`). The gate never makes a request
+wait: past its ceiling it fails as 0.1.1 did (requests pass or go around), later; scaling out (the user's decision:
+"as the proxy we have no choice, that's why we will have scaling") keeps traffic below it.
 
 How it got there, each step measured or reviewed:
 - A cap on connections (section 1 below) deadlocked behind nginx and Caddy: the connections back in their idle pools
@@ -22,6 +24,10 @@ How it got there, each step measured or reviewed:
 - Without a ceiling at all, its next review found nothing bounds a gate's memory (ALB, CloudFront and Kubernetes have
   no setting, nginx's is large; a Caddy `max_conns_per_host` made requests wait in Caddy instead): a flood would get
   the gate killed with paid requests in flight. The ceiling sized to memory answers that without any waiting.
+- Its last review found that lowering a soft limit set higher broke sites that had followed 0.1.1's README (many
+  WebSockets), that the gate's own files (key, heartbeat, systemd, self-check) failed at the ceiling, and that the
+  hold budget was under-counted: raise-only, those kept working, twice the budget counted. The memory a request
+  takes over TLS and with large headers isn't measured yet (TODO.md).
 - A cap that makes requests wait stays on TODO.md, for a design that answers those ten.
 
 ## What went wrong with the first plan

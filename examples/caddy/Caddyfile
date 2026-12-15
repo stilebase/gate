@@ -84,6 +84,10 @@
 	health_fails 2
 	transport http {
 		dial_timeout 2s
+		# connections kept open to each gate (Caddy keeps 32 by default): a spike reuses them instead of opening new
+		# ones, which past Caddy's own ports fail at once and go around the gate; Caddy's idle time (2 min) stays below
+		# the gate's STILEBASE_IDLE_TIMEOUT_S (150 s)
+		keepalive_idle_conns_per_host 1024
 		# longer than the gate's paid budget (STILEBASE_PAID_BUDGET_MS) and its upstream timeout
 		response_header_timeout 120s
 	}

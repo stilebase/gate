@@ -65,9 +65,14 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   no longer waits behind visitors (a gate with every place busy passes), but a loop slowed by CPU still fails it.
   The proxy plan accepts this (never breaking the site wins; a rate limit in front is the answer). Worth revisiting
   with the load test.
+- **The memory a request takes, measured over TLS and with large headers** (docs/plans/connections.md): the ceiling's
+  192 KiB a request was measured on plain HTTP with small headers. The call to Stilebase is TLS, many sites' are
+  too, and headers may reach hyper's ~400 KiB (copied into the decide call and the site's request); a flood of
+  those could still exceed the memory under the ceiling. Waits: the measurement, then the estimate or a header limit
+  that never sends a request around.
 - **A cap on joined WebSocket connections:** each holds two sockets until it closes or goes idle
   (`STILEBASE_IDLE_TIMEOUT_S`); none at once yet. From 0.1.2 they count against the open-files ceiling sized to the
-  memory, so many at once take the room of requests (which then pass or go around). A share of the ceiling
+  memory (unless the owner set a higher soft limit, which is kept), so many at once take the room of requests. A share of the ceiling
   (a switch past it refused `503`, before the site sees it) waits for a site that needs it.
 - **What the health checks say to anyone:** their body (the key's state, Stilebase's, from 0.1.2 the load) and
   `/metrics` (the traffic in flight) answer whoever reaches the

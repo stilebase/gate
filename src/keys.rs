@@ -62,6 +62,12 @@ impl Reader {
                     std::io::ErrorKind::NotFound => {
                         ("STILEBASE_KEY_FILE doesn't exist yet".to_string(), true)
                     }
+                    // out of open files (a flood past the gate's ceiling): says nothing of the key, which stays
+                    _ if crate::limits::out_of_files(&error) => (
+                        "STILEBASE_KEY_FILE can't be read now: the gate is out of open files"
+                            .to_string(),
+                        false,
+                    ),
                     _ => ("STILEBASE_KEY_FILE can't be read".to_string(), true),
                 })?
             }

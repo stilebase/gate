@@ -44,7 +44,7 @@ jobs:
       - run: docker build -t stilebase-gate .
       - run: ci/setups/run.sh
 
-  # the same proxies under load (docs/plans/connections.md, "Proof"): bursts past the cap, a hung Stilebase, a gate
+  # the same proxies under load (docs/plans/connections.md, "Proof"): bursts, a flood past the ceiling, a hung Stilebase, a gate
   # added and removed, a low open-files limit; every agent request asked about, none around the gate
   load:
     runs-on: ubuntu-24.04

@@ -68,6 +68,8 @@ pub struct Health {
     upstream: tokio::sync::Mutex<UpstreamCheck>,
     /// Requests in flight, connections open, WebSockets open: `/metrics`, for an autoscaler.
     load: [AtomicUsize; 3],
+    /// When the process last ran out of open files (its ceiling, `limits.rs`), as `moved_at`.
+    out_of_files_at: AtomicU64,
 }
 
 /// What `/metrics` counts.
@@ -100,6 +102,23 @@ impl Health {
         }
     }
 
+    /// The process ran out of open files: the gate is at its ceiling (full, not broken).
+    pub fn out_of_files(&self) {
+        self.out_of_files_at
+            .store(self.millis() + 1, Ordering::Relaxed);
+    }
+
+    /// At its ceiling within the last 3 s: a self-check that failed then says the gate is full, which more gates
+    /// answer, not that it's broken (failing it would send every request around, not only those past the ceiling).
+    pub fn full(&self) -> bool {
+        let at = self.out_of_files_at.load(Ordering::Relaxed);
+        at != 0 && self.millis() + 1 - at < 3000
+    }
+
+    fn millis(&self) -> u64 {
+        u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX - 1)
+    }
+
     /// The count in `gauge` now.
     pub fn now(&self, gauge: Gauge) -> usize {
         self.load[gauge as usize].load(Ordering::Relaxed)
@@ -119,6 +138,7 @@ impl Health {
             moved_at: AtomicU64::new(0),
             upstream: tokio::sync::Mutex::default(),
             load: Default::default(),
+            out_of_files_at: AtomicU64::new(0),
         };
         Arc::new(health)
     }
@@ -138,6 +158,7 @@ impl Health {
             moved_at: AtomicU64::new(0),
             upstream: tokio::sync::Mutex::default(),
             load: Default::default(),
+            out_of_files_at: AtomicU64::new(0),
         })
     }
 
@@ -194,7 +215,12 @@ pub fn sd_notify(message: &str) {
     let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
         return;
     };
-    let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() else {
+    // one socket for the process, opened at the first message: none needed later, when the gate may be out of
+    // open files (systemd's watchdog would restart it)
+    static SOCKET: std::sync::OnceLock<Option<std::os::unix::net::UnixDatagram>> =
+        std::sync::OnceLock::new();
+    let Some(socket) = SOCKET.get_or_init(|| std::os::unix::net::UnixDatagram::unbound().ok())
+    else {
         return;
     };
     let path = path.to_string_lossy().into_owned();
@@ -213,11 +239,47 @@ pub fn sd_notify(message: &str) {
     let _ = socket.send_to(message.as_bytes(), path);
 }
 
+/// Rewrites the heartbeat file through the handle kept open, opening it when there's none (dropped after a failure).
+fn write_heartbeat(
+    open: &mut Option<std::fs::File>,
+    path: &std::path::Path,
+    text: &[u8],
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    // the path now another file, or none (deleted, replaced): opened again, never written to a file no one reads
+    let same = |file: &std::fs::File| match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
+        _ => false,
+    };
+    if open.as_ref().is_some_and(|file| !same(file)) {
+        *open = None;
+    }
+    if open.is_none() {
+        *open = Some(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?,
+        );
+    }
+    let file = open.as_ref().expect("opened above");
+    let written = file
+        .write_all_at(text, 0)
+        .and_then(|()| file.set_len(text.len() as u64));
+    if written.is_err() {
+        *open = None;
+    }
+    written
+}
+
 /// The event loop's heartbeat, every second while the runtime runs: the health checks' and the watchdog's, systemd's
 /// `WATCHDOG=1`, and the heartbeat file's time.
 pub async fn heartbeat(health: Arc<Health>, file: Option<PathBuf>) {
     let mut every = tokio::time::interval(Duration::from_secs(1));
     let mut written = true;
+    // kept open and rewritten in place: no new file each second, which a gate out of open files couldn't open
+    let mut open: Option<std::fs::File> = None;
     loop {
         every.tick().await;
         health.beat();
@@ -228,7 +290,7 @@ pub async fn heartbeat(health: Arc<Health>, file: Option<PathBuf>) {
                 .map_or(0, |d| d.as_secs());
             // said once when writing starts failing and once when it works again: a timer reading a stale file
             // restarts the gate, and the log says why
-            match std::fs::write(file, format!("{now}\n")) {
+            match write_heartbeat(&mut open, file, format!("{now}\n").as_bytes()) {
                 Ok(()) if !written => {
                     tracing::info!("STILEBASE_HEARTBEAT_FILE is written again");
                     written = true;
@@ -326,10 +388,20 @@ fn local(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, address.port())
 }
 
-/// The proxy's own listener answers a self-check within 1 s: it can accept and its loop answers.
-async fn self_check(proxy: SocketAddr, token: &str) -> bool {
+/// The proxy's own listener answers a self-check within 1 s: it can accept and its loop answers. Failing while the
+/// process is out of open files, the gate is full, not broken: it passes ([`Health::full`]).
+async fn self_check(proxy: SocketAddr, health: &Health) -> bool {
+    let token = &health.token;
     let attempt = async {
-        let mut stream = TcpStream::connect(local(proxy)).await.ok()?;
+        let mut stream = match TcpStream::connect(local(proxy)).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                if crate::limits::out_of_files(&error) {
+                    health.out_of_files();
+                }
+                return None;
+            }
+        };
         let request = format!(
             "GET / HTTP/1.1\r\nhost: localhost\r\n{SELF_CHECK_HEADER}: {token}\r\nconnection: close\r\n\r\n"
         );
@@ -343,6 +415,7 @@ async fn self_check(proxy: SocketAddr, token: &str) -> bool {
         .ok()
         .flatten()
         .unwrap_or(false)
+        || health.full()
 }
 
 /// What the health checks need of the upstream: where it is, and the name its TLS is checked against.
@@ -445,11 +518,11 @@ impl Checks {
         let ok = match path {
             "/healthz/live" => self.health.fresh(BUSY_LIVE),
             "/healthz/ready" => fresh && !draining,
-            "/healthz" => fresh && !draining && self_check(self.proxy, &self.health.token).await,
+            "/healthz" => fresh && !draining && self_check(self.proxy, &self.health).await,
             "/healthz/upstream" => {
                 fresh
                     && !draining
-                    && self_check(self.proxy, &self.health.token).await
+                    && self_check(self.proxy, &self.health).await
                     && self.upstream_ok().await
             }
             _ => return None,
@@ -1097,6 +1170,34 @@ mod tests {
         });
         told.recv().unwrap();
         assert!(started.elapsed() >= Duration::from_millis(600));
+    }
+
+    #[test]
+    fn the_heartbeat_file_is_rewritten_in_place_and_opened_again_when_replaced() {
+        let path = std::env::temp_dir().join(format!("stilebase-gate-beat-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut open = None;
+        write_heartbeat(&mut open, &path, b"1000000\n").unwrap();
+        write_heartbeat(&mut open, &path, b"7\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"7\n");
+        // deleted (a cleanup, a new tmpfs): written to the path again, not to the file no one reads
+        std::fs::remove_file(&path).unwrap();
+        write_heartbeat(&mut open, &path, b"8\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"8\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_self_check_failing_while_out_of_files_says_full_not_broken() {
+        // nothing listens here: the self-check fails
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        let health = Health::new();
+        assert!(!self_check(address, &health).await);
+        health.out_of_files();
+        assert!(health.full());
+        assert!(self_check(address, &health).await);
     }
 
     #[test]
