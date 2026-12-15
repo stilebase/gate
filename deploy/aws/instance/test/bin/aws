@@ -1,0 +1,12 @@
+#!/bin/bash
+# The AWS CLI, for the instance script's test: each call written to calls.log.
+echo "$*" >>/work/calls.log
+case "$1 $2" in
+  "ec2 associate-address")
+    [[ "$*" == *eipalloc-busy* ]] && { echo "AddressInUse" >&2; exit 254; }
+    echo '{"AssociationId": "eipassoc-1"}' ;;
+  "secretsmanager get-secret-value")
+    [[ "$*" == *origin* ]] && echo "$(printf 'a%.0s' {1..40}),$(printf 'b%.0s' {1..40})" ;;
+  autoscaling\ *) ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac

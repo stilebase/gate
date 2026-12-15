@@ -1,0 +1,22 @@
+#!/bin/bash
+# systemd, for the instance script's test: the gate's service starts and stops the binary; timers do nothing (the
+# test runs their commands itself).
+echo "systemctl $*" >>/work/calls.log
+start() {
+  local -a env=()
+  while IFS= read -r line; do env+=("$line"); done </etc/stilebase-gate/gate.env
+  env -i PATH=/usr/bin:/bin "${env[@]}" /usr/local/bin/stilebase-gate >>/work/gate.log 2>&1 &
+  echo $! >/work/gate.pid
+}
+stop() {
+  local pid
+  pid=$(cat /work/gate.pid 2>/dev/null) || return 0
+  kill -TERM "$pid" 2>/dev/null || return 0
+  while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+}
+case "$1" in
+  daemon-reload) ;;
+  enable) [[ "$*" == *stilebase-gate.service* ]] && start ;;
+  stop) [[ "$*" == *stilebase-gate.service* ]] && stop ;;
+esac
+exit 0
