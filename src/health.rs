@@ -70,6 +70,8 @@ pub struct Health {
     load: [AtomicUsize; 3],
     /// When the process last ran out of open files (its ceiling, `limits.rs`), as `moved_at`.
     out_of_files_at: AtomicU64,
+    /// When the proxy's listener last accepted a connection, as `moved_at`.
+    accepted_at: AtomicU64,
 }
 
 /// What `/metrics` counts.
@@ -108,11 +110,20 @@ impl Health {
             .store(self.millis() + 1, Ordering::Relaxed);
     }
 
-    /// At its ceiling within the last 3 s: a self-check that failed then says the gate is full, which more gates
-    /// answer, not that it's broken (failing it would send every request around, not only those past the ceiling).
+    /// The proxy's listener accepted a connection.
+    pub fn accepted(&self) {
+        self.accepted_at.store(self.millis() + 1, Ordering::Relaxed);
+    }
+
+    /// At its ceiling within the last 3 s, and still accepting connections (one within 2 s): a self-check that failed
+    /// then says the gate is full, which more gates answer, not that it's broken (failing it would send every request
+    /// around, not only those past the ceiling). A gate that stays out of files, accepting nothing, isn't full but
+    /// stuck: its checks fail, and its proxy takes it out.
     pub fn full(&self) -> bool {
-        let at = self.out_of_files_at.load(Ordering::Relaxed);
-        at != 0 && self.millis() + 1 - at < 3000
+        let now = self.millis() + 1;
+        let within = |at: u64, ms: u64| at != 0 && now - at < ms;
+        within(self.out_of_files_at.load(Ordering::Relaxed), 3000)
+            && within(self.accepted_at.load(Ordering::Relaxed), 2000)
     }
 
     fn millis(&self) -> u64 {
@@ -139,6 +150,7 @@ impl Health {
             upstream: tokio::sync::Mutex::default(),
             load: Default::default(),
             out_of_files_at: AtomicU64::new(0),
+            accepted_at: AtomicU64::new(0),
         };
         Arc::new(health)
     }
@@ -159,6 +171,7 @@ impl Health {
             upstream: tokio::sync::Mutex::default(),
             load: Default::default(),
             out_of_files_at: AtomicU64::new(0),
+            accepted_at: AtomicU64::new(0),
         })
     }
 
@@ -451,12 +464,19 @@ impl UpstreamTarget {
         }
     }
 
-    /// Connects to the upstream (TCP, and TLS when it's https) within the connect timeout.
-    async fn reachable(&self) -> bool {
+    /// Connects to the upstream (TCP, and TLS when it's https) within the connect timeout. `health` is told when the
+    /// gate itself was out of open files.
+    async fn reachable(&self, health: &Health) -> bool {
         let attempt = async {
-            let stream = TcpStream::connect((self.host.as_str(), self.port))
-                .await
-                .ok()?;
+            let stream = match TcpStream::connect((self.host.as_str(), self.port)).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    if crate::limits::out_of_files(&error) {
+                        health.out_of_files();
+                    }
+                    return None;
+                }
+            };
             let Some(name) = &self.tls_name else {
                 return Some(());
             };
@@ -504,8 +524,12 @@ impl Checks {
             // counted before the attempt: one cut short (its caller gone, its connection closed) is a failure, never a
             // check skipped while the cache says the site is fine
             check.failures = check.failures.saturating_add(1);
-            if self.upstream.reachable().await {
+            if self.upstream.reachable(&self.health).await {
                 check.failures = 0;
+            } else if self.health.full() {
+                // failed for the gate's own lack of open files (its ceiling), which says nothing of the site: the
+                // last result stays
+                check.failures -= 1;
             }
         }
         check.failures < UPSTREAM_FAILURES
@@ -1196,8 +1220,22 @@ mod tests {
         let health = Health::new();
         assert!(!self_check(address, &health).await);
         health.out_of_files();
+        health.accepted();
         assert!(health.full());
         assert!(self_check(address, &health).await);
+    }
+
+    #[tokio::test]
+    async fn a_gate_out_of_files_and_accepting_nothing_is_stuck_not_full() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        let health = Health::aged(Duration::from_secs(10));
+        // an accept long ago, none since
+        health.accepted_at.store(1, Ordering::Relaxed);
+        health.out_of_files();
+        assert!(!health.full());
+        assert!(!self_check(address, &health).await);
     }
 
     #[test]

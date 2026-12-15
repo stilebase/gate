@@ -26,13 +26,6 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   and the liveness probe's own grace; readiness failing the pod out with its app (nothing goes around the gate); the
   visitor's address through an Ingress (an origin secret from the ingress, `STILEBASE_ORIGIN_SECRETS`, or a NetworkPolicy letting only the ingress reach the gate; never trusting the whole pod range, which lets any pod set the address; `externalTrafficPolicy: Local`); `[::]` on IPv6
   clusters. Waits: tested in a cluster before it's published.
-- **nginx's idle connections to the gate:** `upstream stilebase_gate` keeps `keepalive 16` a worker; under hundreds
-  of requests at once the rest are opened and closed each time, and at high steady rates the ephemeral ports to the
-  gate can run out (502, sent around the gate). Raise `keepalive` (e.g. 256) in examples/nginx, tested by `ci/setups`.
-  Waits: a change to the example's config, not its comment.
-- **A held paid answer's memory:** it grows in a `BytesMut` whose capacity doubles, while the hold budget counts the
-  bytes read, so real memory under many large paid answers could approach twice the budget (from reading the code;
-  paid holds weren't load tested). Count capacity, or reserve `max_bytes` up front. Waits: measured first.
 - **The watchdog on by default:** it now ends the process only when no answer finished for 10 s. Whether that's safe as the default is decided after a load test of the proxy.
 - **A crash handling Stilebase's answer is 503, not a pass** (decided in slice 4a's review): the gate's own code
   while deciding, Stilebase's answer included, answers `503` when it crashes, so a request crafted to crash it never
@@ -55,38 +48,17 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   partial headers), and keep-alive ones only where the client retries. Waits: a gate that must face clients directly.
 - **Per-address limits on connections:** one client can take many places. A rate limit in front is the answer for
   now.
-- **The site client's buffers:** a fast site's answer to a slow reader is buffered up to hyper's own limit (about
-  400 KiB) on the site side, past the 192 KiB a connection is sized for; capping it broke answers with large
-  headers. Waits: a separate limit for the body's buffering.
-- **Kernel socket buffers aren't capped:** the 192 KiB a connection is sized for covers what's usual; a slow reader
-  of a large page can grow a socket's buffers past it (the kernel's autotuning). Waits: a slow-reader test watching
-  memory.stat's `sock`.
 - **Caddy takes out a gate whose loop is too slow to answer its check** (`/healthz`, 1 s): from 0.1.2 the self-check
   no longer waits behind visitors (a gate with every place busy passes), but a loop slowed by CPU still fails it.
   The proxy plan accepts this (never breaking the site wins; a rate limit in front is the answer). Worth revisiting
   with the load test.
-- **0.1.2's ceiling, review findings merged unfixed (the maintainer's decision, for 0.1.3):**
-  - A gate that stays out of open files (long-lived streams or WebSockets filling the ceiling, a leak, a low hard
-    limit) passes `/healthz` as "full" for as long as that lasts, so a proxy never takes it out and new requests
-    wait in its listen queue instead of going around. Fix: count it full only while it still accepts now and then
-    (an accept within about 1 s), else fail as 0.1.1 did.
-  - Without a memory limit (plain `docker run`, systemd without `MemoryMax`, a pod without limits) the ceiling is
-    always the floor of 256 requests: the default hold budget is a quarter of the host, the same share the ceiling
-    counts, and twice it leaves nothing. Fix: count the budget within that share; a test with
-    `default_hold_budget`'s own value.
-  - `/healthz/upstream` counts a check that failed for lack of open files as the site unreachable, and fails after
-    three: a balancer routing on it takes the whole gate out at the ceiling. Fix: as the self-check, not counted.
-  - Below the memory the floor needs (about 128 MiB), the ceiling is still 256 requests, above the estimate, without
-    a warning. Fix: warn at start when the memory holds fewer than the floor.
-- **The memory a request takes, measured over TLS and with large headers** (docs/plans/connections.md): the ceiling's
-  192 KiB a request was measured on plain HTTP with small headers. The call to Stilebase is TLS, many sites' are
-  too, and headers may reach hyper's ~400 KiB (copied into the decide call and the site's request); a flood of
-  those could still exceed the memory under the ceiling. Waits: the measurement, then the estimate or a header limit
-  that never sends a request around.
-- **A cap on joined WebSocket connections:** each holds two sockets until it closes or goes idle
-  (`STILEBASE_IDLE_TIMEOUT_S`); none at once yet. From 0.1.2 they count against the open-files ceiling sized to the
-  memory (unless the owner set a higher soft limit, which is kept), so many at once take the room of requests. A share of the ceiling
-  (a switch past it refused `503`, before the site sees it) waits for a site that needs it.
+- **The memory a request takes over TLS:** 0.1.3's 640 KiB a request was measured on plain HTTP (ci/setups/measure.sh:
+  a page never read, a slow reader, large headers, WebSockets), with the gate's buffers and its sockets' capped. TLS to
+  the site adds rustls' buffers per connection. Waits: an https site in the measurement rig.
+- **A cap on joined WebSocket connections:** each holds two sockets and about 70 KiB until it closes or goes idle
+  (`STILEBASE_IDLE_TIMEOUT_S`). From 0.1.3 they count within the ceiling sized to the memory (three in a request's
+  room), so many at once take the room of requests. A share of the ceiling (a switch past it refused `503`, before the
+  site sees it) waits for a site that needs it.
 - **What the health checks say to anyone:** their body (the key's state, Stilebase's, from 0.1.2 the load) and
   `/metrics` (the traffic in flight) answer whoever reaches the
   port. Load balancers and orchestrators check from other hosts, and the install check reads the body, so the port

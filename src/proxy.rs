@@ -498,7 +498,10 @@ async fn serve(
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, peer)) => accept(stream, peer),
+                Ok((stream, peer)) => {
+                    proxy.health.accepted();
+                    accept(stream, peer)
+                }
                 Err(error) => {
                     if limits::out_of_files(&error) {
                         proxy.health.out_of_files();
@@ -525,7 +528,10 @@ async fn serve(
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, peer)) => accept(stream, peer),
+                    Ok((stream, peer)) => {
+                    proxy.health.accepted();
+                    accept(stream, peer)
+                }
                     Err(error) => {
                         if limits::out_of_files(&error) {
                             proxy.health.out_of_files();

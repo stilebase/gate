@@ -7,7 +7,7 @@
 #                        STILEBASE_UPSTREAM_TLS_NAME), `header_up Host ...` (its STILEBASE_UPSTREAM_HOST) and a
 #                        `header_up` line for each of its STILEBASE_UPSTREAM_HEADERS
 #   :80                  your site's address (Caddy then gets its certificate)
-# From 0.1.2 the gate raises its own open-files limit (README, "In front of the gate"). With several gates,
+# The gate sizes how many requests it takes at once to its memory (README, "Requests at once"). With several gates,
 # balance by least connections (README, "Running more than one gate").
 # Caddy needs the gate's health port (STILEBASE_HEALTH_PORT, 8081), reachable from Caddy: without it Caddy's checks
 # fail and it takes a working gate out for good (people and agents then reach your site without it). Never set the
@@ -38,6 +38,14 @@
 #   gate never hears of them.
 
 # Address headers set or cleared, to the gate and around it alike.
+{
+	servers {
+		# a visitor's headers past this are refused here (431), below the gate's own limit (64 KiB): a 431 of the
+		# gate's could reach Caddy as a reset, which it would send around the gate
+		max_header_size 48KiB
+	}
+}
+
 (stilebase_headers) {
 	header_up X-Real-IP {client_ip}
 	header_up X-Forwarded-For {client_ip}
@@ -85,9 +93,12 @@
 	transport http {
 		dial_timeout 2s
 		# connections kept open to each gate (Caddy keeps 32 by default): a spike reuses them instead of opening new
-		# ones, which past Caddy's own ports fail at once and go around the gate; Caddy's idle time (2 min) stays below
-		# the gate's STILEBASE_IDLE_TIMEOUT_S (150 s)
-		keepalive_idle_conns_per_host 1024
+		# ones, which past Caddy's own ports fail at once and go around the gate. Each of the two handlers below has
+		# its own pool, so 512 each, 1,024 in all. The idle time must be set with it (the pool size alone drops
+		# Caddy's default), and stay below the gate's STILEBASE_IDLE_TIMEOUT_S (150 s): else the gate closes a
+		# connection as Caddy sends a form on it
+		keepalive 2m
+		keepalive_idle_conns_per_host 512
 		# longer than the gate's paid budget (STILEBASE_PAID_BUDGET_MS) and its upstream timeout
 		response_header_timeout 120s
 	}
