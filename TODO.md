@@ -65,6 +65,19 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   no longer waits behind visitors (a gate with every place busy passes), but a loop slowed by CPU still fails it.
   The proxy plan accepts this (never breaking the site wins; a rate limit in front is the answer). Worth revisiting
   with the load test.
+- **0.1.2's ceiling, review findings merged unfixed (the maintainer's decision, for 0.1.3):**
+  - A gate that stays out of open files (long-lived streams or WebSockets filling the ceiling, a leak, a low hard
+    limit) passes `/healthz` as "full" for as long as that lasts, so a proxy never takes it out and new requests
+    wait in its listen queue instead of going around. Fix: count it full only while it still accepts now and then
+    (an accept within about 1 s), else fail as 0.1.1 did.
+  - Without a memory limit (plain `docker run`, systemd without `MemoryMax`, a pod without limits) the ceiling is
+    always the floor of 256 requests: the default hold budget is a quarter of the host, the same share the ceiling
+    counts, and twice it leaves nothing. Fix: count the budget within that share; a test with
+    `default_hold_budget`'s own value.
+  - `/healthz/upstream` counts a check that failed for lack of open files as the site unreachable, and fails after
+    three: a balancer routing on it takes the whole gate out at the ceiling. Fix: as the self-check, not counted.
+  - Below the memory the floor needs (about 128 MiB), the ceiling is still 256 requests, above the estimate, without
+    a warning. Fix: warn at start when the memory holds fewer than the floor.
 - **The memory a request takes, measured over TLS and with large headers** (docs/plans/connections.md): the ceiling's
   192 KiB a request was measured on plain HTTP with small headers. The call to Stilebase is TLS, many sites' are
   too, and headers may reach hyper's ~400 KiB (copied into the decide call and the site's request); a flood of
