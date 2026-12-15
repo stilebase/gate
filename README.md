@@ -105,6 +105,22 @@ Stilebase. Until it has a site, every request passes. A site key rotated or a si
 - `503` for every other failure, and always for a request carrying a payment.
 - Your site's own `502` and `504` go out as `503`, with your status in `X-Stilebase-Upstream-Status`.
 
+## Checking an install
+
+Where the gate runs (`docker exec stilebase-gate /stilebase-gate check …`, `kubectl exec`, or on its server), with the
+public address of a page that costs something:
+
+```bash
+stilebase-gate check https://shop.example.com/listings/42
+```
+
+It reads the gate's own health checks (its key accepted, Stilebase reached, connected, your site reachable from it),
+then asks the page as a visitor would: a person must get it; Stilebase's test agent (`StilebaseCheck`, asked to pay in
+watch mode too) must get the `402`, also right after the person (no cache in front of the gate); a forged payment must
+not get the page; and two spellings a cache or a path rule could take for another page (`;x.css` added, the path's
+case changed) must get the `402` too, or no page. Each line is `ok` or `fail` with what to do; it exits `0` when every
+check passes. Without an address it checks only the gate itself.
+
 ## In front of the gate
 
 Your nginx or Caddy (or load balancer) sends traffic to the gate, and your site directly only when the gate can't be

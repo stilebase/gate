@@ -1,7 +1,7 @@
 //! stilebase-gate: Stilebase's gate as a reverse proxy in front of a whole site (spec/SPEC.md, section 12).
 
 use stilebase_gate::config::{self, Config};
-use stilebase_gate::{health, limits, proxy, VERSION};
+use stilebase_gate::{check, health, limits, proxy, VERSION};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -12,6 +12,8 @@ fn main() {
         }
         // the container's own check (the image has no shell or curl)
         Some("health") => std::process::exit(health::cli(&args[1..])),
+        // the install check: the gate's own state here, and what a person and an agent get at a URL
+        Some("check") => std::process::exit(check::cli(&args[1..])),
         _ => {}
     }
     tracing_subscriber::fmt()

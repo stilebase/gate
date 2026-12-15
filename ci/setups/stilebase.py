@@ -8,6 +8,7 @@ requests pass unasked because of the test, not the gate.
 """
 
 import asyncio
+import base64
 import json
 from collections import Counter
 from urllib.parse import parse_qs, urlsplit
@@ -19,8 +20,33 @@ control = {"delay_ms": 0, "hang": False}
 decides: Counter = Counter()
 
 
+# what Stilebase asks on a priced page (the install check reads it to forge a payment)
+REQUIRED = base64.b64encode(
+    json.dumps(
+        {
+            "x402Version": 2,
+            "accepts": [
+                {
+                    "scheme": "exact",
+                    "network": "eip155:84532",
+                    "amount": "10000",
+                    "asset": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+                    "payTo": "0x000000000000000000000000000000000000dEaD",
+                    "maxTimeoutSeconds": 60,
+                }
+            ],
+        }
+    ).encode()
+).decode()
+
+
 def answer(path: str, headers: list) -> dict:
     paid = any(name.lower() in ("payment-signature", "x-payment") for name, _ in headers)
+    agent = any(name.lower() == "user-agent" and value.startswith("StilebaseCheck") for name, value in headers)
+    # /priced: the install check's page; Stilebase's check is asked to pay there (and on any spelling of it), a
+    # forged payment refused, people served
+    if path.lower().startswith("/priced") and agent:
+        return {"action": "respond", "status": 402, "headers": {"payment-required": REQUIRED}, "body": "pay"}
     if path.startswith("/pay"):
         return {"action": "respond", "status": 402, "headers": {"content-type": "text/plain"}, "body": "pay"}
     if path.startswith("/blocked"):

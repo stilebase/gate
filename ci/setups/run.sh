@@ -109,6 +109,18 @@ for p in "${PROXIES[@]}"; do
   expect "$n: ... never sent around" "$(($(count /502) - before))" "1"
 done
 
+echo "== the install check (stilebase-gate check)"
+gate_check() { compose exec -T stilebase-gate /stilebase-gate check "$@" 2>&1; }
+for front in nginx caddy; do
+  out=$(gate_check "http://$front/priced") && pass "$front: every install check passes" ||
+    fail "$front: the install check: $out"
+done
+out=$(gate_check) && pass "on its own: the key, Stilebase, connected, the site reached" || fail "the install check alone: $out"
+# straight to the site, never through the gate: the agent gets the page, and the check says so
+out=$(gate_check "http://app:3000/priced") && fail "the site without the gate passed the install check: $out" ||
+  { echo "$out" | grep -q "an AI agent gets the page" && pass "the site without the gate: the check says an agent gets the page" ||
+    fail "the site without the gate: $out"; }
+
 echo "== the gate can't reach the site (its own 502)"
 compose stop relay >/dev/null
 for p in "${PROXIES[@]}"; do
