@@ -540,13 +540,35 @@ pub fn read_answer(status: u16, body: &Value) -> Answer {
 }
 
 /// What the site answered a paid request (section 7, step 3).
-pub fn delivery(status: u16, body: &[u8]) -> Value {
-    json!({"status": status, "size": body.len(), "sha256": hex::encode(Sha256::digest(body))})
+/// The receipt of what was delivered: the answer's status, its body's size and SHA-256, over the pieces it was held in.
+pub fn delivery(status: u16, body: &[bytes::Bytes]) -> Value {
+    let mut digest = Sha256::new();
+    for piece in body {
+        digest.update(piece);
+    }
+    let size: usize = body.iter().map(bytes::Bytes::len).sum();
+    json!({"status": status, "size": size, "sha256": hex::encode(digest.finalize())})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_receipt_over_pieces_is_the_whole_bodys() {
+        let whole = delivery(200, &[bytes::Bytes::from_static(b"the whole page")]);
+        let pieces = delivery(
+            200,
+            &[
+                bytes::Bytes::from_static(b"the "),
+                bytes::Bytes::from_static(b"whole "),
+                bytes::Bytes::new(),
+                bytes::Bytes::from_static(b"page"),
+            ],
+        );
+        assert_eq!(whole, pieces);
+        assert_eq!(whole["size"], 14);
+    }
     use crate::conformance::vectors;
 
     fn texts(value: &Value) -> Vec<String> {

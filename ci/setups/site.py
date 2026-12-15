@@ -1,5 +1,7 @@
 """The site behind the gate for the setups test: counts every request it gets, by path."""
 
+import base64
+import hashlib
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import time
@@ -48,6 +50,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"0\r\n\r\n")
             except OSError:
                 pass
+            return
+        if url.path.startswith("/ws") and self.headers.get("upgrade", "").lower() == "websocket":
+            # a WebSocket, switched and then held open (the memory measurement, measure.sh)
+            accept = base64.b64encode(
+                hashlib.sha1((self.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC11B85").encode()).digest()
+            ).decode()
+            self.send_response(101)
+            self.send_header("upgrade", "websocket")
+            self.send_header("connection", "Upgrade")
+            self.send_header("sec-websocket-accept", accept)
+            self.end_headers()
+            self.wfile.flush()
+            try:
+                while self.rfile.read(1):
+                    pass
+            except OSError:
+                pass
+            self.close_connection = True
             return
         if url.path.startswith("/big"):
             # a 1 MB page, for the memory measurement (measure.sh): read slowly, it's what a gate holds

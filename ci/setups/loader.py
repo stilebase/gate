@@ -105,10 +105,16 @@ async def hold_read(host: str, port: int, path: str, pad_kb: int, rate: int, sto
     """One request held in flight for the memory measurement (measure.sh): `pad_kb` KiB of headers, the answer read
     at `rate` bytes a second (0: never read)."""
     # in lines of 8 KiB at most: the gate takes 100 header lines
+    upgrade = (
+        "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        if path.startswith("/ws")
+        else ""
+    )
     pad = "".join(f"X-Pad-{i}: {'p' * min(8192, (pad_kb - i * 8) * 1024)}\r\n" for i in range((pad_kb + 7) // 8))
     try:
         reader, writer = await asyncio.open_connection(host, port)
-        writer.write(f"GET {path} HTTP/1.1\r\nHost: shop.example.com\r\nUser-Agent: Mozilla/5.0\r\n{pad}\r\n".encode())
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: shop.example.com\r\nUser-Agent: Mozilla/5.0\r\n{upgrade}{pad}\r\n".encode())
         await writer.drain()
         out["sent"] += 1
         got_head = False

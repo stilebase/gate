@@ -50,6 +50,8 @@ pub struct Config {
     pub paid_budget: Duration,
     /// The most bytes of paid answers held at once.
     pub hold_budget_bytes: u64,
+    /// `STILEBASE_OPEN_FILES`: the open-files limit the owner chose; None: sized to the memory (`limits.rs`).
+    pub open_files: Option<u64>,
     /// `STILEBASE_ORIGIN_SECRETS`: a connection carrying one in `X-Stilebase-Origin` is a trusted peer.
     pub origin_secrets: OriginSecrets,
     /// Where the health checks are served.
@@ -510,6 +512,18 @@ impl Config {
                     .filter(|b| *b > 0)
                     .ok_or("STILEBASE_HOLD_BUDGET_BYTES must be a positive number of bytes")?,
             };
+        let open_files = match get("STILEBASE_OPEN_FILES").filter(|v| !v.trim().is_empty()) {
+            None => None,
+            Some(v) => Some(
+                v.trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| (1024..=16_777_216).contains(n))
+                    .ok_or(
+                        "STILEBASE_OPEN_FILES must be a number of open files from 1024 to 16777216",
+                    )?,
+            ),
+        };
         let listen: SocketAddr = get("STILEBASE_LISTEN")
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "0.0.0.0:8080".into())
@@ -577,6 +591,7 @@ impl Config {
             ip_header,
             paid_budget: millis(&get, "STILEBASE_PAID_BUDGET_MS", 25_000)?,
             hold_budget_bytes,
+            open_files,
             key_source,
             origin_secrets: OriginSecrets(origin_secrets),
             health_listen,
@@ -614,6 +629,30 @@ mod tests {
         assert_eq!(ok.upstream.authority().unwrap().as_str(), "app:3000");
         assert_eq!(ok.api_url, DEFAULT_API_URL);
         assert!(ok.key.is_none() && ok.key_problem.is_some() && ok.assume_https && !ok.disabled);
+    }
+
+    #[test]
+    fn the_open_files_setting_is_a_number_in_range_or_automatic() {
+        let up = ("STILEBASE_UPSTREAM", "http://app:3000");
+        assert_eq!(config(&[up]).unwrap().open_files, None);
+        assert_eq!(
+            config(&[up, ("STILEBASE_OPEN_FILES", " ")])
+                .unwrap()
+                .open_files,
+            None
+        );
+        assert_eq!(
+            config(&[up, ("STILEBASE_OPEN_FILES", "65536")])
+                .unwrap()
+                .open_files,
+            Some(65_536)
+        );
+        for bad in ["100", "lots", "-1", "99999999"] {
+            assert!(
+                config(&[up, ("STILEBASE_OPEN_FILES", bad)]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

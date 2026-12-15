@@ -246,7 +246,9 @@ impl hyper::body::Body for Sent {
 
 /// A paid answer's body, keeping its room in the hold budget until it's sent or dropped.
 struct Held {
-    inner: Full<Bytes>,
+    /// The answer in the pieces it was read in: never joined, so it takes the bytes the hold budget counts, not a
+    /// growing buffer's capacity (which doubled).
+    pieces: std::collections::VecDeque<Bytes>,
     _room: Option<OwnedSemaphorePermit>,
 }
 
@@ -258,17 +260,16 @@ impl hyper::body::Body for Held {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        Pin::new(&mut self.inner)
-            .poll_frame(cx)
-            .map_err(|never| match never {})
+        let _ = cx;
+        Poll::Ready(self.pieces.pop_front().map(|piece| Ok(Frame::data(piece))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.pieces.is_empty()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        SizeHint::with_exact(self.pieces.iter().map(|piece| piece.len() as u64).sum())
     }
 }
 
@@ -1000,7 +1001,7 @@ impl Proxy {
         // the bytes held are counted against the hold budget as they're read, and kept until the answer is sent
         let limit = usize::try_from(hold.max_bytes).unwrap_or(usize::MAX);
         let mut reading = Limited::new(body, limit);
-        let mut held = bytes::BytesMut::new();
+        let mut held: Vec<Bytes> = Vec::new();
         let mut room: Option<OwnedSemaphorePermit> = None;
         while let Some(frame) = reading.frame().await {
             let frame = match frame {
@@ -1026,9 +1027,8 @@ impl Proxy {
                     return own(unknown_payment(UNKNOWN_RETRY));
                 }
             }
-            held.extend_from_slice(&data);
+            held.push(data);
         }
-        let held = held.freeze();
         self.fail_at(Fault::Settling);
         let settled = match self.gate.settle(hold, parts.status.as_u16(), &held).await {
             Check::Respond(answer) => return answered(answer),
@@ -1044,18 +1044,19 @@ impl Proxy {
         );
         parts.headers.remove(header::CONTENT_LENGTH);
         parts.status = never_around(&mut parts.headers, parts.status);
-        let body = if body_allowed(parts.status.as_u16()) {
+        let pieces = if body_allowed(parts.status.as_u16()) {
+            let size: usize = held.iter().map(Bytes::len).sum();
             parts
                 .headers
-                .insert(header::CONTENT_LENGTH, HeaderValue::from(held.len()));
-            held
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+            held.into()
         } else {
-            Bytes::new()
+            std::collections::VecDeque::new()
         };
         Response::from_parts(
             parts,
             Held {
-                inner: Full::new(body),
+                pieces,
                 _room: room,
             }
             .boxed(),

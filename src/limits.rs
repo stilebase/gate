@@ -1,13 +1,14 @@
-//! The gate's open-files limit, raised at start to what its memory holds.
+//! The gate's ceiling: its open-files limit, set at start to what its memory holds (docs/plans/0.1.3.md).
 //!
 //! Each request in flight holds files (the proxy's connection, the site's, the call to Stilebase's, and idle ones in
-//! the pools) and some memory. The open-files limit is the gate's ceiling: past it, new connections and calls fail, and requests pass
-//! or go around the gate (SPEC.md section 12), as they did on 0.1.1. Under the usual 1,024 that came after a few
-//! hundred requests; without a limit, a flood would use up the memory and the gate would be killed with every request
-//! in flight, paid ones included. So the gate raises its soft limit to what its memory holds (never lowering one set
-//! higher: an owner's choice, and WebSockets hold files but little memory). It never makes a request wait; more gates
-//! are the answer to more traffic (README, "Running more than one gate"). The memory per request is an estimate
-//! (TODO.md).
+//! the pools) and memory, bounded by the buffers below. The open-files limit is the ceiling: past it, new connections
+//! and calls fail, and requests pass or go around the gate (SPEC.md section 12), as they did on 0.1.1 past a few
+//! hundred. It never makes a request wait; more gates are the answer to more traffic (README, "Running more than one
+//! gate").
+//!
+//! The rule: **with a memory limit, the ceiling is the memory's**, the soft limit set to it (lowered too: a runtime's
+//! own high default, containerd's 1,048,576, would let a flood past the memory and get the gate killed with every
+//! request in flight). **Without one, the gate only raises.** `STILEBASE_OPEN_FILES` overrides both.
 
 use std::io;
 
@@ -48,13 +49,13 @@ pub fn cap_socket_buffers(socket: &impl std::os::fd::AsRawFd) {
     }
 }
 
-/// The memory a request in flight is given: its buffers (about 57 KB measured), its sockets' kernel buffers, and its
-/// call to Stilebase.
-pub const PER_REQUEST: u64 = 192 * 1024;
+/// The memory a request in flight may take, at worst: a 1 MB page never read with 60 KiB of headers measured 589 KiB
+/// (ci/setups/measure.sh, the buffers above capped), a page alone 340 KiB, a WebSocket 67 KiB; with a margin.
+pub const PER_REQUEST: u64 = 640 * 1024;
 
 /// Files a request in flight takes: its connection, the site's, the call to Stilebase's, and as many again kept idle
-/// in the pools (the site's, Stilebase's, the proxy's kept-alive connections; 3 alone ran out at 1,000 at once of
-/// 1,877, measured). Idle sockets take little memory.
+/// in the pools (the site's, Stilebase's, the proxy's kept-alive connections). A WebSocket takes two and a tenth of
+/// the memory, so WebSockets fit within the same files (three a request) at well under its memory.
 pub const FILES_PER_REQUEST: u64 = 6;
 
 /// The health checks' connections at once (`health.rs` admits 256), each with its self-check's two ends.
@@ -67,26 +68,31 @@ pub const RESERVE_FILES: u64 = 128 + HEALTH_FILES;
 /// The memory kept for the gate itself: its runtime, code, remembered answers.
 pub const BASELINE: u64 = 32 * 1024 * 1024;
 
-/// The ceiling's bounds, in requests at once.
-pub const MIN_REQUESTS: u64 = 256;
+/// The ceiling's bounds, in requests at once; below [`SMALL_REQUESTS`] the gate warns that its memory is small.
+pub const MIN_REQUESTS: u64 = 64;
+pub const SMALL_REQUESTS: u64 = 256;
 pub const MAX_REQUESTS: u64 = 65_536;
 
 /// Where the memory can't be read.
-pub const UNKNOWN_MEMORY_REQUESTS: u64 = 4096;
+pub const UNKNOWN_MEMORY_REQUESTS: u64 = 1024;
 
-/// Requests at once for this much memory: what's left after the gate's own ([`BASELINE`]) and twice the paid answers'
-/// budget (`hold_budget`: a held answer's buffer can grow to twice what it holds), at [`PER_REQUEST`] each. With no
-/// memory limit the host is shared with the site, so only a quarter of it counts.
+/// Requests at once for this much memory: what's left after the gate's own ([`BASELINE`]) and the paid answers' hold
+/// budget, at [`PER_REQUEST`] each (at least [`MIN_REQUESTS`]). With a limit the whole budget is counted (held answers
+/// take exactly what it counts); without one only a quarter of the host counts (it's shared with the site), and the
+/// budget within it at most half (its default is a quarter of the host, the share itself).
 pub fn requests_for(memory: Memory, hold_budget: u64) -> u64 {
-    let available = match (memory.limit, memory.host) {
-        (Some(_), _) => memory.usable(),
-        (None, host) => host.map(|bytes| bytes / 4),
+    let (available, budget) = match memory.limit {
+        Some(_) => match memory.usable() {
+            Some(bytes) => (bytes, hold_budget),
+            None => return UNKNOWN_MEMORY_REQUESTS,
+        },
+        None => match memory.host {
+            Some(host) => (host / 4, hold_budget.min(host / 8)),
+            None => return UNKNOWN_MEMORY_REQUESTS,
+        },
     };
-    available.map_or(UNKNOWN_MEMORY_REQUESTS, |bytes| {
-        let bytes = bytes.saturating_sub(BASELINE);
-        let left = bytes.saturating_sub(hold_budget.saturating_mul(2));
-        (left / PER_REQUEST).clamp(MIN_REQUESTS, MAX_REQUESTS)
-    })
+    let left = available.saturating_sub(BASELINE).saturating_sub(budget);
+    (left / PER_REQUEST).clamp(MIN_REQUESTS, MAX_REQUESTS)
 }
 
 /// The open files `requests` at once need.
@@ -99,9 +105,14 @@ pub fn requests_in(files: u64) -> u64 {
     files.saturating_sub(RESERVE_FILES) / FILES_PER_REQUEST
 }
 
-/// The soft limit for `wanted` files: raised to it within `hard`, never lowered from `soft`.
-pub fn target(soft: u64, hard: u64, wanted: u64) -> u64 {
-    soft.max(wanted.min(hard))
+/// The soft limit, within `hard`: `chosen` (`STILEBASE_OPEN_FILES`) as it is; with a memory limit (`limited`) exactly
+/// what's `wanted`; without one raised to it, never lowered.
+pub fn target(soft: u64, hard: u64, wanted: u64, limited: bool, chosen: Option<u64>) -> u64 {
+    match chosen {
+        Some(files) => files.min(hard),
+        None if limited => wanted.min(hard),
+        None => soft.max(wanted.min(hard)),
+    }
 }
 
 /// The process (or the system) is out of open files: the gate's ceiling, never a fault of what was asked.
@@ -136,9 +147,9 @@ pub struct Ceiling {
     pub error: Option<io::Error>,
 }
 
-/// Raises the soft open-files limit to what `wanted` requests at once need, within the hard limit.
+/// Sets the soft open-files limit for `wanted` requests at once by the rule above ([`target`]).
 #[allow(clippy::unnecessary_cast)]
-pub fn set(wanted: u64) -> Ceiling {
+pub fn set(wanted: u64, limited: bool, chosen: Option<u64>) -> Ceiling {
     let (soft, hard) = match current() {
         Ok(limits) => limits,
         Err(error) => {
@@ -150,7 +161,7 @@ pub fn set(wanted: u64) -> Ceiling {
             }
         }
     };
-    let files = target(soft, hard, files_for(wanted));
+    let files = target(soft, hard, files_for(wanted), limited, chosen);
     if files == soft {
         return Ceiling {
             files,
@@ -196,10 +207,10 @@ mod tests {
     }
 
     #[test]
-    fn requests_are_sized_to_the_memory_left_after_the_gate_and_twice_the_paid_answers() {
-        // 512 MiB: 480 MiB after the gate's own, twice 128 MiB for paid answers, 224 MiB at 192 KiB
-        assert_eq!(requests_for(limited(512 * MIB, 64 * GIB), 128 * MIB), 1194);
-        assert_eq!(requests_for(limited(4 * GIB, 64 * GIB), GIB), 10_752);
+    fn requests_are_sized_to_the_memory_left_after_the_gate_and_the_hold_budget() {
+        // 512 MiB: 480 MiB after the gate's own, 128 MiB for paid answers, 352 MiB at 640 KiB
+        assert_eq!(requests_for(limited(512 * MIB, 64 * GIB), 128 * MIB), 563);
+        assert_eq!(requests_for(limited(GIB, 64 * GIB), 256 * MIB), 1177);
         // a limit above the host counts as the host
         assert_eq!(
             requests_for(limited(16 * GIB, 8 * GIB), 2 * GIB),
@@ -208,12 +219,18 @@ mod tests {
     }
 
     #[test]
-    fn without_a_limit_only_a_quarter_of_the_host_counts() {
+    fn without_a_limit_a_quarter_of_the_host_counts_with_the_default_budget_within_it() {
+        // the default budget without a limit is a quarter of the host (config::default_hold_budget)
+        let host = Memory {
+            limit: None,
+            host: Some(64 * GIB),
+        };
+        assert_eq!(requests_for(host, 16 * GIB), 13_056); // 16 GiB counted, half of it for the budget
         let small = Memory {
             limit: None,
             host: Some(2 * GIB),
         };
-        assert_eq!(requests_for(small, 128 * MIB), 1194);
+        assert_eq!(requests_for(small, 512 * MIB), 358);
         assert_eq!(
             requests_for(Memory::default(), GIB),
             UNKNOWN_MEMORY_REQUESTS
@@ -223,32 +240,42 @@ mod tests {
     #[test]
     fn the_ceiling_stays_within_its_bounds() {
         assert_eq!(requests_for(limited(64 * MIB, GIB), 16 * MIB), MIN_REQUESTS);
+        assert_eq!(
+            requests_for(limited(512 * MIB, 64 * GIB), 480 * MIB),
+            MIN_REQUESTS
+        );
         assert_eq!(requests_for(limited(1 << 40, 1 << 40), GIB), MAX_REQUESTS);
     }
 
     #[test]
     fn files_and_requests_agree() {
         assert_eq!(RESERVE_FILES, 896);
-        assert_eq!(files_for(1194), 8060);
-        assert_eq!(requests_in(files_for(1194)), 1194);
+        assert_eq!(files_for(563), 4274);
+        assert_eq!(requests_in(files_for(563)), 563);
         assert_eq!(requests_in(1024), 21); // the usual 1,024: warned about at start
         assert_eq!(requests_in(10), 0);
     }
 
     #[test]
-    fn the_soft_limit_is_raised_to_what_the_memory_holds_within_the_hard_limit_never_lowered() {
-        assert_eq!(target(1024, 1_048_576, 8060), 8060);
-        assert_eq!(target(1024, 4096, 8060), 4096);
-        // a limit set higher (an owner's, for WebSockets) stays
-        assert_eq!(target(1_048_576, 1_048_576, 8060), 1_048_576);
+    fn with_a_memory_limit_the_soft_limit_is_the_memorys_lowered_too() {
+        // containerd's own 1,048,576 lowered: above it a flood would get the gate killed
+        assert_eq!(target(1_048_576, 1_048_576, 4274, true, None), 4274);
+        assert_eq!(target(1024, 1_048_576, 4274, true, None), 4274);
+        assert_eq!(target(1024, 2048, 4274, true, None), 2048);
     }
 
     #[test]
-    fn a_hold_budget_past_the_memory_leaves_the_least_requests() {
-        assert_eq!(
-            requests_for(limited(512 * MIB, 64 * GIB), 400 * MIB),
-            MIN_REQUESTS
-        );
+    fn without_a_memory_limit_the_soft_limit_is_only_raised() {
+        assert_eq!(target(1024, 1_048_576, 4274, false, None), 4274);
+        assert_eq!(target(1_048_576, 1_048_576, 4274, false, None), 1_048_576);
+        assert_eq!(target(1024, 2048, 4274, false, None), 2048);
+    }
+
+    #[test]
+    fn an_owners_open_files_setting_wins_within_the_hard_limit() {
+        assert_eq!(target(1024, 1_048_576, 4274, true, Some(65_536)), 65_536);
+        assert_eq!(target(1_048_576, 1_048_576, 4274, true, Some(2000)), 2000);
+        assert_eq!(target(1024, 4096, 4274, false, Some(65_536)), 4096);
     }
 
     #[test]
@@ -260,7 +287,7 @@ mod tests {
 
     #[test]
     fn setting_leaves_the_soft_limit_where_it_says() {
-        let ceiling = set(1194);
+        let ceiling = set(563, false, None);
         let (soft, _) = current().expect("the limits");
         assert_eq!(ceiling.files, soft);
         assert_eq!(ceiling.requests, requests_in(soft));

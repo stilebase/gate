@@ -1395,7 +1395,7 @@ impl Gate {
 
     /// Settles a held payment now that the site answered (section 7), with the site that decided it: `Pass` with the
     /// headers to add, or what to send instead.
-    pub async fn settle(self: &Arc<Self>, hold: Hold, status: u16, body: &[u8]) -> Check {
+    pub async fn settle(self: &Arc<Self>, hold: Hold, status: u16, body: &[Bytes]) -> Check {
         let site = hold.site;
         let mut sent = hold.body;
         if let Some(object) = sent.as_object_mut() {

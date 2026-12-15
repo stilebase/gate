@@ -59,6 +59,7 @@ case_ "a 1 MB page, read 1 KB a second" /big 0 1024 0
 case_ "64 KiB of headers, 900 ms decide, page read slowly" /big 64 1024 900
 case_ "300 KiB of headers, 900 ms decide, page read slowly" /big 300 1024 900
 case_ "60 KiB of headers (the most taken), 900 ms decide, page never read" /big 60 0 900
+case_ "a WebSocket, switched and held open" /ws 0 64 0
 if [ -z "${GATE_TCP_WMEM:-}" ]; then
   echo "== the same, the gate's TCP buffers capped at 64 KiB (net.ipv4.tcp_wmem/rmem)"
   export GATE_TCP_WMEM="4096 16384 65536" GATE_TCP_RMEM="4096 65536 65536"
