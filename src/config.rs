@@ -250,17 +250,51 @@ fn memory_limit(root: &Path, self_cgroup: &Path) -> Option<u64> {
     limits.into_iter().min()
 }
 
-/// A quarter of the memory: the process's cgroup limit (its own or any above it) when there is one, else the host's
-/// (`meminfo`); 64 MiB where neither can be read.
-pub fn default_hold_budget(root: &Path, self_cgroup: &Path, meminfo: &Path) -> u64 {
+/// The process's memory as the system says it: its cgroup limit (its own or any above it) and the host's
+/// (`meminfo`), each None where it can't be read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Memory {
+    pub limit: Option<u64>,
+    pub host: Option<u64>,
+}
+
+impl Memory {
+    /// What the process may use: its limit, never more than the host has; the host's where there's no limit.
+    pub fn usable(self) -> Option<u64> {
+        match (self.limit, self.host) {
+            (Some(limit), Some(host)) => Some(limit.min(host)),
+            (limit, host) => limit.or(host),
+        }
+    }
+}
+
+/// The process's memory ([`Memory`]) from the cgroup mount (`root`), `/proc/self/cgroup` and `/proc/meminfo`.
+pub fn memory(root: &Path, self_cgroup: &Path, meminfo: &Path) -> Memory {
     let host = || {
         let text = std::fs::read_to_string(meminfo).ok()?;
         let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
         let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
         Some(kib * 1024)
     };
-    memory_limit(root, self_cgroup)
-        .or_else(host)
+    Memory {
+        limit: memory_limit(root, self_cgroup),
+        host: host(),
+    }
+}
+
+/// The memory of the process running here ([`memory`] on the system's own paths).
+pub fn own_memory() -> Memory {
+    memory(
+        Path::new("/sys/fs/cgroup"),
+        Path::new("/proc/self/cgroup"),
+        Path::new("/proc/meminfo"),
+    )
+}
+
+/// A quarter of the memory ([`Memory::usable`]); 64 MiB where it can't be read.
+pub fn default_hold_budget(root: &Path, self_cgroup: &Path, meminfo: &Path) -> u64 {
+    memory(root, self_cgroup, meminfo)
+        .usable()
         .map_or(64 * 1024 * 1024, |bytes| (bytes / 4).max(1024 * 1024))
 }
 

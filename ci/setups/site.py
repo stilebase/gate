@@ -2,6 +2,7 @@
 
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import time
 from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 
@@ -17,6 +18,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-type", "text/plain")
         self.send_header("content-length", str(len(body)))
         self.send_header("x-site", "yes")
+        # who connected: the gate's relay, or a proxy around the gate (the load cases tell them apart by it)
+        self.send_header("x-peer", self.client_address[0])
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -29,6 +32,22 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/headers":
             names = ["x-real-ip", "x-forwarded-host", "forwarded", "true-client-ip", "x-forwarded-for"]
             self.reply(200, "|".join(f"{n}={self.headers.get(n, '')}" for n in names).encode())
+            return
+        if url.path.startswith("/stream"):
+            # a live-updates stream (SSE): a line a second for 30 s
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("transfer-encoding", "chunked")
+            self.end_headers()
+            try:
+                for n in range(30):
+                    line = f"data: {n}\n\n".encode()
+                    self.wfile.write(f"{len(line):x}\r\n".encode() + line + b"\r\n")
+                    self.wfile.flush()
+                    time.sleep(1)
+                self.wfile.write(b"0\r\n\r\n")
+            except OSError:
+                pass
             return
         if url.path == "/count":
             path = parse_qs(url.query).get("path", [""])[0]
@@ -50,4 +69,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 3000), Handler).serve_forever()
+class Server(ThreadingHTTPServer):
+    request_queue_size = 4096
+    daemon_threads = True
+
+
+Server(("0.0.0.0", 3000), Handler).serve_forever()

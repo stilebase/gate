@@ -26,8 +26,9 @@ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use crate::address::header_address;
 use crate::config::{Config, Fault};
 use crate::gate::{Check, Gate};
-use crate::health::{self, Health, SELF_CHECK_HEADER};
+use crate::health::{self, Counted, Gauge, Health, SELF_CHECK_HEADER};
 use crate::keys;
+use crate::limits;
 use crate::protocol::{
     body_allowed, gate_failed, not_payable, unknown_payment, unreachable, GateRequest, Headers,
     Respond, UNKNOWN_RETRY,
@@ -454,14 +455,25 @@ async fn serve(
         let serving = proxy.clone();
         let service = service_fn(move |request| {
             let proxy = serving.clone();
-            async move { Ok::<_, Infallible>(proxy.handle(request, peer).await) }
+            async move {
+                // counted until the answer has been sent (its body dropped)
+                let counted = proxy.health.count(Gauge::Requests);
+                let response = proxy.handle(request, peer).await;
+                Ok::<_, Infallible>(response.map(|body| {
+                    Counting {
+                        body,
+                        _counted: counted,
+                    }
+                    .boxed()
+                }))
+            }
         });
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(proxy.config.idle_timeout)
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades();
-        let held = Open(open.clone());
+        let held = (Open(open.clone()), proxy.health.count(Gauge::Connections));
         let mut stop = stop.clone();
         tokio::spawn(async move {
             let _held = held;
@@ -479,6 +491,9 @@ async fn serve(
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => accept(stream, peer),
                 Err(error) => {
+                    if limits::out_of_files(&error) {
+                        proxy.health.out_of_files();
+                    }
                     proxy.gate.report(&format!("accepting a connection failed: {error}"));
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
@@ -503,6 +518,9 @@ async fn serve(
                 accepted = listener.accept() => match accepted {
                     Ok((stream, peer)) => accept(stream, peer),
                     Err(error) => {
+                        if limits::out_of_files(&error) {
+                            proxy.health.out_of_files();
+                        }
                         proxy.gate.report(&format!("accepting a connection failed: {error}"));
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
@@ -524,6 +542,32 @@ async fn serve(
         let _ = closing.send(true);
         // they close at once on being told; a moment for them to go
         let _ = tokio::time::timeout(Duration::from_secs(1), all_closed.recv()).await;
+    }
+}
+
+/// An answer's body, counted among the requests in flight until it's sent (dropped).
+struct Counting {
+    body: Body,
+    _counted: Counted,
+}
+
+impl hyper::body::Body for Counting {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, hyper::Error>>> {
+        std::pin::Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -1158,8 +1202,9 @@ impl Proxy {
         }
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         let switched = self.switched.clone();
+        let counted = self.health.count(Gauge::WebSockets);
         tokio::spawn(async move {
-            let _open = switched.open;
+            let _open = (switched.open, counted);
             let (Ok(visitor), Ok(site)) = (visitor_side.await, site_side.await) else {
                 return;
             };

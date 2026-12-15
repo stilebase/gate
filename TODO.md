@@ -26,9 +26,6 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   and the liveness probe's own grace; readiness failing the pod out with its app (nothing goes around the gate); the
   visitor's address through an Ingress (an origin secret from the ingress, `STILEBASE_ORIGIN_SECRETS`, or a NetworkPolicy letting only the ingress reach the gate; never trusting the whole pod range, which lets any pod set the address; `externalTrafficPolicy: Local`); `[::]` on IPv6
   clusters. Waits: tested in a cluster before it's published.
-- **The gate raises its own open-files limit:** at start, set the soft `RLIMIT_NOFILE` to the hard limit (as nginx's
-  `worker_rlimit_nofile` does), so owners don't have to (README, "In front of the gate"; Kubernetes runtimes may give 1,024 with no per-pod setting). Waits: a code change and a
-  release.
 - **nginx's idle connections to the gate:** `upstream stilebase_gate` keeps `keepalive 16` a worker; under hundreds
   of requests at once the rest are opened and closed each time, and at high steady rates the ephemeral ports to the
   gate can run out (502, sent around the gate). Raise `keepalive` (e.g. 256) in examples/nginx, tested by `ci/setups`.
@@ -42,13 +39,56 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   gets a page free. The cost: a gate bug triggered by an answer Stilebase sends would answer `503` until fixed.
   Telling the two apart needs the crash caught inside the decision, around the reading of Stilebase's answer alone;
   worth it only if such a crash is ever seen.
+- **A cap that makes requests wait** (docs/plans/connections.md): 0.1.2's ceiling (open files sized to the memory)
+  never makes a request wait; past it, requests pass or go around, as on 0.1.1. A cap that queues them instead
+  would keep agents asked about past it; the review of one (requests in flight, connections at four times) found
+  what waiting breaks: streams (SSE, long polls) and slow clients holding turns for good; a request with a body still queued
+  after the proxy gave up, sent anyway; a site fetching its own URLs deadlocking; a paid request's wait outside its
+  budget; requests waiting when the gate stops, never answered; `/healthz` not proving the proxy's listener accepts.
+  A design: a turn only for the gate's own work (until the site's answer begins), a bounded wait answered `503`
+  and never forwarded, nested requests let through. Waits: agents reading free past the ceiling, seen on a site
+  that scales.
+- **Reclaiming connections under pressure** (docs/plans/connections.md, left out of 0.1.2): connections that do
+  nothing hold their places until `STILEBASE_IDLE_TIMEOUT_S`. Matters only for a gate reachable without a proxy in
+  front (README says to keep the port private). Closing them to make room needs care three reviews found hard: never
+  close one whose request is on its way (peek the socket for waiting bytes; drop rather than wind down one with
+  partial headers), and keep-alive ones only where the client retries. Waits: a gate that must face clients directly.
+- **Per-address limits on connections:** one client can take many places. A rate limit in front is the answer for
+  now.
+- **The site client's buffers:** a fast site's answer to a slow reader is buffered up to hyper's own limit (about
+  400 KiB) on the site side, past the 192 KiB a connection is sized for; capping it broke answers with large
+  headers. Waits: a separate limit for the body's buffering.
+- **Kernel socket buffers aren't capped:** the 192 KiB a connection is sized for covers what's usual; a slow reader
+  of a large page can grow a socket's buffers past it (the kernel's autotuning). Waits: a slow-reader test watching
+  memory.stat's `sock`.
+- **Caddy takes out a gate whose loop is too slow to answer its check** (`/healthz`, 1 s): from 0.1.2 the self-check
+  no longer waits behind visitors (a gate with every place busy passes), but a loop slowed by CPU still fails it.
+  The proxy plan accepts this (never breaking the site wins; a rate limit in front is the answer). Worth revisiting
+  with the load test.
+- **0.1.2's ceiling, review findings merged unfixed (the maintainer's decision, for 0.1.3):**
+  - A gate that stays out of open files (long-lived streams or WebSockets filling the ceiling, a leak, a low hard
+    limit) passes `/healthz` as "full" for as long as that lasts, so a proxy never takes it out and new requests
+    wait in its listen queue instead of going around. Fix: count it full only while it still accepts now and then
+    (an accept within about 1 s), else fail as 0.1.1 did.
+  - Without a memory limit (plain `docker run`, systemd without `MemoryMax`, a pod without limits) the ceiling is
+    always the floor of 256 requests: the default hold budget is a quarter of the host, the same share the ceiling
+    counts, and twice it leaves nothing. Fix: count the budget within that share; a test with
+    `default_hold_budget`'s own value.
+  - `/healthz/upstream` counts a check that failed for lack of open files as the site unreachable, and fails after
+    three: a balancer routing on it takes the whole gate out at the ceiling. Fix: as the self-check, not counted.
+  - Below the memory the floor needs (about 128 MiB), the ceiling is still 256 requests, above the estimate, without
+    a warning. Fix: warn at start when the memory holds fewer than the floor.
+- **The memory a request takes, measured over TLS and with large headers** (docs/plans/connections.md): the ceiling's
+  192 KiB a request was measured on plain HTTP with small headers. The call to Stilebase is TLS, many sites' are
+  too, and headers may reach hyper's ~400 KiB (copied into the decide call and the site's request); a flood of
+  those could still exceed the memory under the ceiling. Waits: the measurement, then the estimate or a header limit
+  that never sends a request around.
 - **A cap on joined WebSocket connections:** each holds two sockets until it closes or goes idle
-  (`STILEBASE_IDLE_TIMEOUT_S`); no limit on how many at once yet.
-- **Caddy takes out a gate too busy to answer its check** (`/healthz`, whose self-check allows 1 s): during
-  a flood, requests then reach the site without the gate. The proxy plan accepts this (its "Overload": never breaking
-  the site wins; a rate limit in front is the answer, and `examples/caddy/Caddyfile` says so). Worth revisiting with
-  the load test: a check that a busy gate still passes, and only a stalled one fails.
-- **What the health checks say to anyone:** their body (the key's state, Stilebase's) answers whoever reaches the
+  (`STILEBASE_IDLE_TIMEOUT_S`); none at once yet. From 0.1.2 they count against the open-files ceiling sized to the
+  memory (unless the owner set a higher soft limit, which is kept), so many at once take the room of requests. A share of the ceiling
+  (a switch past it refused `503`, before the site sees it) waits for a site that needs it.
+- **What the health checks say to anyone:** their body (the key's state, Stilebase's, from 0.1.2 the load) and
+  `/metrics` (the traffic in flight) answer whoever reaches the
   port. Load balancers and orchestrators check from other hosts, and the install check reads the body, so the port
   stays open by default; `STILEBASE_HEALTH_LISTEN` binds it to a private address. Later: the details only to local
   or listed callers.

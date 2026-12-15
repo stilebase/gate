@@ -2804,3 +2804,84 @@ async fn a_101_to_a_paid_request_that_didnt_ask_is_the_payments_503() {
         "{answer}"
     );
 }
+
+#[tokio::test]
+async fn a_sites_answer_with_large_headers_still_goes_through() {
+    let site = Fake::start(|_| {
+        (
+            200,
+            vec![("x-large", "a".repeat(70 * 1024))],
+            b"the page".to_vec(),
+        )
+    })
+    .await;
+    let gate = gate("", &closed_port().await, &site.url()).await;
+    let got = get(gate, "/", &[]).await;
+    assert_eq!((got.status, &got.body[..]), (200, &b"the page"[..]));
+    assert_eq!(header(&got, "x-large").map(str::len), Some(70 * 1024));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn many_requests_at_once_are_all_asked_about_none_passes_unasked() {
+    let site = site().await;
+    // a slow Stilebase, within the budget: every request waits for its own answer
+    let api = Fake::start(|call| {
+        if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else {
+            std::thread::sleep(Duration::from_millis(300));
+            json_answer(json!({"action": "respond", "status": 402, "body": "pay"}))
+        }
+    })
+    .await;
+    let gate = gate_with(KEY, &api.url(), &site.url(), &[], std::future::pending()).await;
+    get(gate, "/warm-up", &[]).await;
+    // 120 at once from one client (macOS queues 128 connections here; load.sh sends 1,000 at the image): all asked
+    let mut asking = Vec::new();
+    for n in 0..120 {
+        asking.push(tokio::spawn(async move {
+            get(gate, &format!("/page-{n}"), &[]).await.status
+        }));
+    }
+    for one in asking {
+        assert_eq!(one.await.unwrap(), 402);
+    }
+    // the breaker still closed: Stilebase answered every one
+    assert_eq!(get(gate, "/after", &[]).await.status, 402);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_health_port_counts_the_requests_in_flight_for_an_autoscaler() {
+    use tokio::io::AsyncWriteExt;
+    let site = Fake::start(|call| {
+        if call.path == "/slow" {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        (200, vec![], b"the page".to_vec())
+    })
+    .await;
+    let (gate, health) = gate_and_health(
+        "",
+        &closed_port().await,
+        &site.url(),
+        &[("STILEBASE_UPSTREAM_TIMEOUT_MS", "5000")],
+        std::future::pending(),
+    )
+    .await;
+    let mut busy = tokio::net::TcpStream::connect(gate).await.unwrap();
+    busy.write_all(b"GET /slow HTTP/1.1\r\nhost: shop.example.com\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let got = get(health, "/healthz", &[]).await;
+    assert_eq!(got.status, 200, "{:?}", got.body);
+    let body: Value = serde_json::from_slice(&got.body).unwrap();
+    assert_eq!(body["load"]["requests"], 1, "{body}");
+    assert!(body["load"]["connections"].as_u64().unwrap() >= 1, "{body}");
+    let metrics = get(health, "/metrics", &[]).await;
+    assert_eq!(metrics.status, 200);
+    let text = String::from_utf8(metrics.body.to_vec()).unwrap();
+    assert!(text.contains("\nstilebase_gate_requests 1\n"), "{text}");
+    assert!(text.contains("\nstilebase_gate_websockets 0\n"), "{text}");
+    drop(busy);
+}

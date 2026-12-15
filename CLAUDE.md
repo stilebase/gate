@@ -28,7 +28,8 @@ docker build -t stilebase-gate . && docker run --rm stilebase-gate --version
 ```
 
 CI (`.github/workflows/ci.yml`) runs the checks, builds the image natively on amd64 and arm64, and runs
-`ci/setups/run.sh` (Docker needed; about a minute).
+`ci/setups/run.sh` (Docker needed; about a minute) and `ci/setups/load.sh` (the same proxies under load: bursts, a
+flood past the ceiling (open files sized to the memory), a hung Stilebase, gates added and removed; a few minutes; `STEADY_SECONDS=300` by hand before a release).
 
 ## Rules the gate keeps
 

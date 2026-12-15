@@ -43,3 +43,14 @@ jobs:
           persist-credentials: false
       - run: docker build -t stilebase-gate .
       - run: ci/setups/run.sh
+
+  # the same proxies under load (docs/plans/connections.md, "Proof"): bursts, a flood past the ceiling, a hung Stilebase, a gate
+  # added and removed, a low open-files limit; every agent request asked about, none around the gate
+  load:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: docker build -t stilebase-gate .
+      - run: ci/setups/load.sh

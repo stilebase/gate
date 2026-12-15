@@ -6,6 +6,7 @@ pub mod gate;
 pub mod health;
 pub mod install;
 pub mod keys;
+pub mod limits;
 pub mod protocol;
 pub mod proxy;
 pub mod secrets;
