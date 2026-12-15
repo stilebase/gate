@@ -117,16 +117,24 @@ async def hold_read(host: str, port: int, path: str, pad_kb: int, rate: int, sto
         writer.write(f"GET {path} HTTP/1.1\r\nHost: shop.example.com\r\nUser-Agent: Mozilla/5.0\r\n{upgrade}{pad}\r\n".encode())
         await writer.drain()
         out["sent"] += 1
+        head = b""
         got_head = False
         while not stop.is_set():
             if rate:
-                chunk = await reader.read(rate)
+                try:
+                    chunk = await asyncio.wait_for(reader.read(rate), 1)
+                except asyncio.TimeoutError:
+                    continue  # still open, nothing sent
                 if not chunk:
                     out["ended"] += 1
                     break
-                if not got_head and b"\r\n\r\n" in chunk:
-                    got_head = True
-                    out["answered"] += 1
+                if not got_head:
+                    head += chunk
+                    if b"\r\n\r\n" in head:
+                        got_head = True
+                        # a WebSocket counts only when switched (101); any other answer apart
+                        switched = head.startswith(b"HTTP/1.1 101 ")
+                        out["answered" if switched or not path.startswith("/ws") else "not_switched"] += 1
             await asyncio.sleep(1)
         writer.close()
     except OSError:

@@ -54,7 +54,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith("/ws") and self.headers.get("upgrade", "").lower() == "websocket":
             # a WebSocket, switched and then held open (load.sh)
             accept = base64.b64encode(
-                hashlib.sha1((self.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC11B85").encode()).digest()
+                hashlib.sha1((self.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
             ).decode()
             self.send_response(101)
             self.send_header("upgrade", "websocket")

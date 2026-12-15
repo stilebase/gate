@@ -136,7 +136,7 @@ load --target caddy:80 --hold 1000 --path /ws --read-rate 64 --seconds 20 >out/w
 sleep 6
 beside=$(load --target caddy:80 --concurrency 32 --seconds 10 --health stilebase-gate:8081 --tag ws)
 wait
-check "1,000 WebSockets switched and held" "$(cat out/ws.json)" 'd.get("answered") == 1000 and not d.get("ended") and not d.get("failed")'
+check "1,000 WebSockets switched and held" "$(cat out/ws.json)" 'd.get("answered") == 1000 and not d.get("ended") and not d.get("failed") and not d.get("not_switched")'
 check "every other request asked about at once, health always ok" "$beside" "$ONLY_ASKED and d['p99_s'] < 1"
 gate_survived stilebase-gate
 

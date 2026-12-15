@@ -43,10 +43,12 @@ const HOLD_BLOCK: usize = 64 * 1024;
 /// Copies `data` into `held`'s blocks of [`HOLD_BLOCK`], `block` the one being filled.
 fn keep(held: &mut Vec<Bytes>, block: &mut Vec<u8>, mut data: &[u8]) {
     while !data.is_empty() {
-        if block.capacity() == 0 {
-            block.reserve_exact(HOLD_BLOCK);
-        }
         let take = data.len().min(HOLD_BLOCK - block.len());
+        if block.capacity() - block.len() < take {
+            // grown as it fills, never past a block: a small answer never takes a whole one
+            let wanted = (block.len() * 2).max(block.len() + take).min(HOLD_BLOCK);
+            block.reserve_exact(wanted - block.len());
+        }
         block.extend_from_slice(&data[..take]);
         data = &data[take..];
         if block.len() == HOLD_BLOCK {
@@ -1043,10 +1045,11 @@ impl Proxy {
             }
             keep(&mut held, &mut block, &data);
         }
-        // the last block copied to its size: a small answer never holds a whole block
+        // the last block copied to its size, and dropped before the settle's wait
         if !block.is_empty() {
             held.push(Bytes::copy_from_slice(&block));
         }
+        drop(block);
         self.fail_at(Fault::Settling);
         let settled = match self.gate.settle(hold, parts.status.as_u16(), &held).await {
             Check::Respond(answer) => return answered(answer),
@@ -1339,6 +1342,11 @@ mod tests {
         held.push(Bytes::from(block));
         assert!(held[..held.len() - 1].iter().all(|b| b.len() == HOLD_BLOCK));
         assert_eq!(held.concat(), sent);
+        // a small answer takes about its own size, never a whole block
+        let (mut held, mut block) = (vec![], vec![]);
+        keep(&mut held, &mut block, &[7; 500]);
+        keep(&mut held, &mut block, &[8; 300]);
+        assert!(held.is_empty() && block.len() == 800 && block.capacity() <= 1000);
     }
 
     #[test]
