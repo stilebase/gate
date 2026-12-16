@@ -72,6 +72,31 @@ pub struct Health {
     out_of_files_at: AtomicU64,
 }
 
+/// Requests Stilebase gave no usable decision for (unreachable, late, an error, the breaker open), since the gate
+/// started: passed, or a payment's `503`. `/metrics`, for an alarm.
+static UNDECIDED: AtomicU64 = AtomicU64::new(0);
+/// Failures inside the gate's own code, never the site's or Stilebase's (each answered, section 12), since it
+/// started: what a bad release would raise. `/metrics`, for an alarm.
+static INTERNAL_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// One request Stilebase gave no usable decision for.
+pub fn undecided() {
+    UNDECIDED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// What's been counted: (undecided, internal failures).
+pub fn counted() -> (u64, u64) {
+    (
+        UNDECIDED.load(Ordering::Relaxed),
+        INTERNAL_FAILURES.load(Ordering::Relaxed),
+    )
+}
+
+/// One failure inside the gate's own code.
+pub fn internal_failure() {
+    INTERNAL_FAILURES.fetch_add(1, Ordering::Relaxed);
+}
+
 /// What `/metrics` counts.
 #[derive(Clone, Copy)]
 pub enum Gauge {
@@ -593,6 +618,23 @@ fn metrics(health: &Health) -> String {
         out.push_str(&format!(
             "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {}\n",
             health.now(gauge)
+        ));
+    }
+    for (name, help, counter) in [
+        (
+            "stilebase_gate_undecided_total",
+            "Requests Stilebase gave no usable decision for (passed, or a payment's 503).",
+            &UNDECIDED,
+        ),
+        (
+            "stilebase_gate_internal_failures_total",
+            "Failures inside the gate's own code (never the site's or Stilebase's).",
+            &INTERNAL_FAILURES,
+        ),
+    ] {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}\n",
+            counter.load(Ordering::Relaxed)
         ));
     }
     out

@@ -749,6 +749,7 @@ impl Proxy {
             (trusted, asked)
         }));
         let Ok((trusted, asked)) = read else {
+            health::internal_failure();
             self.gate
                 .report("reading a request failed inside the gate: answered 503");
             let paid = request.headers().keys().any(|n| payment_header(n.as_str()));
@@ -790,6 +791,7 @@ impl Proxy {
     /// The answer to a failure inside a request's flow, by how far it got: passed and not yet sent, a `502` that sends
     /// it around the gate (nothing reached the site); before pass or after sending, `503`. A paid one: `503` always.
     fn after_failure(&self, phase: &AtomicU8, paying: bool) -> Response<Body> {
+        health::internal_failure();
         match phase.load(Ordering::SeqCst) {
             // passed, never sent: nothing reached the site, so going around repeats nothing
             PASSED => {
@@ -927,6 +929,7 @@ impl Proxy {
                 hold,
             }) => (response_headers, hold),
             Err(_) => {
+                health::internal_failure();
                 self.gate
                     .report("deciding a request failed inside the gate: answered 503");
                 return failed(paying);

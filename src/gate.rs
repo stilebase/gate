@@ -1209,6 +1209,7 @@ impl Gate {
         };
         let deadline = deadline.unwrap_or(site.started + SETTINGS_WAIT);
         let Some(settings) = Gate::settings_of(&site, deadline).await else {
+            crate::health::undecided();
             return PASS;
         };
         if !settings.enabled {
@@ -1249,6 +1250,7 @@ impl Gate {
             }
             let probe = match state.breaker.admit(now, budget) {
                 Admit::No => {
+                    crate::health::undecided();
                     // open: everyone passes; a payment gets 503 rather than a page whose payment can't be told
                     return if paying {
                         Check::Respond(unknown_payment(UNKNOWN_RETRY))
@@ -1367,6 +1369,7 @@ impl Gate {
         paying: bool,
     ) -> Check {
         if !answer.usable {
+            crate::health::undecided();
             return if paying {
                 Check::Respond(unknown_payment(UNKNOWN_RETRY))
             } else {
@@ -1425,6 +1428,7 @@ impl Gate {
             };
         match answer.decision {
             _ if !answer.usable => {
+                crate::health::undecided();
                 self.report("Stilebase's settle answer was unusable or late: 503, the payment's outcome unknown");
                 Check::Respond(unknown_payment(UNKNOWN_RETRY))
             }

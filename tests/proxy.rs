@@ -2291,7 +2291,13 @@ async fn every_failure_is_answered_by_how_far_the_request_got() {
         let site = site().await;
         let api = stilebase(hold.clone(), json!({"action": "pass"})).await;
         let gate = gate_failing(fault, &api.url(), &site.url()).await;
+        let before = stilebase_gate::health::counted().1;
         let got = get(gate, "/listings/2", &[("user-agent", "Mozilla/5.0")]).await;
+        // counted for an alarm on a bad release (other tests count too: at least this one)
+        assert!(
+            stilebase_gate::health::counted().1 > before,
+            "{fault:?}: counted"
+        );
         match unpaid {
             Some(answer) => is_answer(&got, answer),
             None => assert_eq!(
@@ -2884,5 +2890,25 @@ async fn the_health_port_counts_the_requests_in_flight_for_an_autoscaler() {
     let text = String::from_utf8(metrics.body.to_vec()).unwrap();
     assert!(text.contains("\nstilebase_gate_requests 1\n"), "{text}");
     assert!(text.contains("\nstilebase_gate_websockets 0\n"), "{text}");
+    for counter in [
+        "stilebase_gate_undecided_total",
+        "stilebase_gate_internal_failures_total",
+    ] {
+        assert!(
+            text.contains(&format!("# TYPE {counter} counter\n{counter} ")),
+            "{text}"
+        );
+    }
     drop(busy);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_stilebase_gave_no_decision_for_is_counted() {
+    let site = site().await;
+    let gate = gate(KEY, &closed_port().await, &site.url()).await;
+    let before = stilebase_gate::health::counted();
+    let got = get(gate, "/listings/1", &[("user-agent", GPTBOT)]).await;
+    assert_eq!(got.status, 200, "Stilebase unreachable: the request passes");
+    let after = stilebase_gate::health::counted();
+    assert!(after.0 > before.0, "undecided counted");
 }
