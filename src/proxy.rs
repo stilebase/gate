@@ -214,6 +214,8 @@ async fn join(
 const DECIDING: u8 = 0;
 const PASSED: u8 = 1;
 const SENT: u8 = 2;
+/// A paid answer held, Stilebase asked to settle it.
+const SETTLING: u8 = 3;
 
 /// When the request last made progress towards the site: sent, or a piece of its body sent.
 #[derive(Clone)]
@@ -749,7 +751,6 @@ impl Proxy {
             (trusted, asked)
         }));
         let Ok((trusted, asked)) = read else {
-            health::internal_failure();
             self.gate
                 .report("reading a request failed inside the gate: answered 503");
             let paid = request.headers().keys().any(|n| payment_header(n.as_str()));
@@ -775,6 +776,10 @@ impl Proxy {
                 Ok(Ok(response)) => response,
                 Ok(Err(_)) => self.after_failure(&phase, true),
                 Err(_) => {
+                    // still waiting on Stilebase (its decision, or the settle): undecided, as an answer too late
+                    if matches!(phase.load(Ordering::SeqCst), DECIDING | SETTLING) {
+                        health::undecided();
+                    }
                     self.gate.report(
                         "a paid request passed its time limit: 503, the payment's outcome unknown",
                     );
@@ -791,7 +796,6 @@ impl Proxy {
     /// The answer to a failure inside a request's flow, by how far it got: passed and not yet sent, a `502` that sends
     /// it around the gate (nothing reached the site); before pass or after sending, `503`. A paid one: `503` always.
     fn after_failure(&self, phase: &AtomicU8, paying: bool) -> Response<Body> {
-        health::internal_failure();
         match phase.load(Ordering::SeqCst) {
             // passed, never sent: nothing reached the site, so going around repeats nothing
             PASSED => {
@@ -929,7 +933,6 @@ impl Proxy {
                 hold,
             }) => (response_headers, hold),
             Err(_) => {
-                health::internal_failure();
                 self.gate
                     .report("deciding a request failed inside the gate: answered 503");
                 return failed(paying);
@@ -1054,6 +1057,7 @@ impl Proxy {
         }
         drop(block);
         self.fail_at(Fault::Settling);
+        phase.store(SETTLING, Ordering::SeqCst);
         let settled = match self.gate.settle(hold, parts.status.as_u16(), &held).await {
             Check::Respond(answer) => return answered(answer),
             Check::Pass {

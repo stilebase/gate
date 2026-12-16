@@ -75,9 +75,18 @@ pub struct Health {
 /// Requests Stilebase gave no usable decision for (unreachable, late, an error, the breaker open), since the gate
 /// started: passed, or a payment's `503`. `/metrics`, for an alarm.
 static UNDECIDED: AtomicU64 = AtomicU64::new(0);
-/// Failures inside the gate's own code, never the site's or Stilebase's (each answered, section 12), since it
-/// started: what a bad release would raise. `/metrics`, for an alarm.
+/// Failures inside the gate's own code (panics, wherever they happen: `count_panics`), never the site's or
+/// Stilebase's, since it started: what a bad release would raise. `/metrics`, for an alarm.
 static INTERNAL_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// The most requests at once the gate holds (its memory and open files, logged at start; 0: not known). `/metrics`,
+/// for an autoscaler that scales on a share of it.
+static CEILING: AtomicU64 = AtomicU64::new(0);
+
+/// The gate's ceiling, once set at start.
+pub fn set_ceiling(requests: u64) {
+    CEILING.store(requests, Ordering::Relaxed);
+}
 
 /// One request Stilebase gave no usable decision for.
 pub fn undecided() {
@@ -92,9 +101,17 @@ pub fn counted() -> (u64, u64) {
     )
 }
 
-/// One failure inside the gate's own code.
-pub fn internal_failure() {
-    INTERNAL_FAILURES.fetch_add(1, Ordering::Relaxed);
+/// Counts every panic in the gate's own code (a request's task, a connection's, a background one) as an internal
+/// failure, then reports it as before. Once per process; the gate's binary calls it at start.
+pub fn count_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            INTERNAL_FAILURES.fetch_add(1, Ordering::Relaxed);
+            report(info);
+        }));
+    });
 }
 
 /// What `/metrics` counts.
@@ -620,6 +637,11 @@ fn metrics(health: &Health) -> String {
             health.now(gauge)
         ));
     }
+    out.push_str(&format!(
+        "# HELP stilebase_gate_ceiling The most requests at once the gate holds (0: not known).\n\
+         # TYPE stilebase_gate_ceiling gauge\nstilebase_gate_ceiling {}\n",
+        CEILING.load(Ordering::Relaxed)
+    ));
     for (name, help, counter) in [
         (
             "stilebase_gate_undecided_total",

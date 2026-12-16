@@ -1205,6 +1205,11 @@ impl Gate {
             h.lane_of(holder)
         };
         let Some(site) = site else {
+            // no site because Stilebase hasn't been reached (an install key's enroll unanswered): undecided; one it
+            // answered (a host waiting for the owner's yes) isn't
+            if *self.reach.lock().unwrap_or_else(|e| e.into_inner()) != Reach::Ok {
+                crate::health::undecided();
+            }
             return PASS;
         };
         let deadline = deadline.unwrap_or(site.started + SETTINGS_WAIT);
@@ -1290,13 +1295,21 @@ impl Gate {
             // Another request like this one is being asked about: its answer is ours (never remembered here).
             let answer =
                 tokio::time::timeout(budget, shared.answer.wait_for(Option::is_some)).await;
-            let answer = match answer {
-                Ok(Ok(a)) => a.clone().unwrap_or(UNUSABLE),
-                _ => UNUSABLE,
-            };
-            return self.obey(answer, &site, &settings, body, paying);
+            match answer {
+                Ok(Ok(a)) => {
+                    let answer = a.clone().unwrap_or(UNUSABLE);
+                    return self.obey(answer, &site, &settings, body, paying);
+                }
+                Err(_) => return self.obey(UNUSABLE, &site, &settings, body, paying),
+                // the request asking was dropped (its own failure, or its visitor gone) before an answer: never a
+                // pass for those waiting on it (SPEC section 6), each asks for itself, below
+                Ok(Err(_)) => {}
+            }
         }
 
+        if publish.is_some() && self.config.fault == Some(crate::config::Fault::Asking) {
+            panic!("a failure made for a test: Asking");
+        }
         let mut probing = Probing { site: &site, probe };
         let signing_key = site.key();
         let path = format!("/v1/gate/sites/{}/decide", signing_key.gateway_id);

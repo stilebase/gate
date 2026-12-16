@@ -572,8 +572,13 @@ async fn a_paid_request_past_its_time_limit_is_503() {
         std::future::pending(),
     )
     .await;
+    let before = stilebase_gate::health::counted().0;
     let got = get(gate, "/listings/2", &[("payment-signature", PAYMENT)]).await;
     assert_eq!((got.status, header(&got, "retry-after")), (503, Some("5")));
+    assert!(
+        stilebase_gate::health::counted().0 > before,
+        "Stilebase too late: undecided"
+    );
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(site.calls("/listings").is_empty(), "its handling stopped");
     assert!(
@@ -2218,6 +2223,7 @@ async fn gate_failing(
     ]);
     let mut config = Config::from(|name| env.get(name).cloned()).unwrap();
     config.fault = Some(fault);
+    stilebase_gate::health::count_panics();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(proxy::run(listener, None, config, std::future::pending()));
@@ -2318,6 +2324,29 @@ async fn every_failure_is_answered_by_how_far_the_request_got() {
         );
         assert!(api.calls("/settle").is_empty(), "{fault:?}: never settled");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_waiting_on_one_that_failed_ask_for_themselves() {
+    use stilebase_gate::config::Fault;
+    let site = site().await;
+    let api = stilebase(
+        json!({"action": "respond", "status": 402, "body": "pay"}),
+        json!({}),
+    )
+    .await;
+    let gate = gate_failing(Fault::Asking, &api.url(), &site.url()).await;
+    let agent = [("user-agent", GPTBOT)];
+    // the first asks for those like it, and fails inside the gate (its 503)
+    let first = get(gate, "/listings/7", &agent).await;
+    is_answer(&first, "gate_failed");
+    // one like it, while the first's turn would still stand: never its pass, its own decision
+    let second = get(gate, "/listings/7", &agent).await;
+    assert_eq!((second.status, &second.body[..]), (402, &b"pay"[..]));
+    assert!(
+        site.calls("/listings/7").is_empty(),
+        "the page never reached"
+    );
 }
 
 /// A site that switches to an echo protocol: its first request's head, then everything echoed back.
@@ -2890,6 +2919,10 @@ async fn the_health_port_counts_the_requests_in_flight_for_an_autoscaler() {
     let text = String::from_utf8(metrics.body.to_vec()).unwrap();
     assert!(text.contains("\nstilebase_gate_requests 1\n"), "{text}");
     assert!(text.contains("\nstilebase_gate_websockets 0\n"), "{text}");
+    assert!(
+        text.contains("# TYPE stilebase_gate_ceiling gauge\n"),
+        "{text}"
+    );
     for counter in [
         "stilebase_gate_undecided_total",
         "stilebase_gate_internal_failures_total",
@@ -2905,10 +2938,41 @@ async fn the_health_port_counts_the_requests_in_flight_for_an_autoscaler() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_stilebase_gave_no_decision_for_is_counted() {
     let site = site().await;
-    let gate = gate(KEY, &closed_port().await, &site.url()).await;
-    let before = stilebase_gate::health::counted();
-    let got = get(gate, "/listings/1", &[("user-agent", GPTBOT)]).await;
-    assert_eq!(got.status, 200, "Stilebase unreachable: the request passes");
-    let after = stilebase_gate::health::counted();
-    assert!(after.0 > before.0, "undecided counted");
+    // a site key, and an install key whose enroll never got an answer
+    for key in [KEY, INSTALL] {
+        let gate = gate(key, &closed_port().await, &site.url()).await;
+        let before = stilebase_gate::health::counted();
+        let got = get(gate, "/listings/1", &[("user-agent", GPTBOT)]).await;
+        assert_eq!(got.status, 200, "Stilebase unreachable: the request passes");
+        let after = stilebase_gate::health::counted();
+        assert!(after.0 > before.0, "{key}: undecided counted");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paid_request_whose_settle_is_too_late_is_counted() {
+    let site = site().await;
+    let api = Fake::start(|call| {
+        if call.path.ends_with("/settings") {
+            json_answer(settings())
+        } else if call.path.ends_with("/decide") {
+            json_answer(json!({"action": "pass", "settle_after": {"max_bytes": 1000}}))
+        } else {
+            std::thread::sleep(Duration::from_millis(1500));
+            json_answer(json!({"action": "pass"}))
+        }
+    })
+    .await;
+    let gate = gate_with(
+        KEY,
+        &api.url(),
+        &site.url(),
+        &[("STILEBASE_PAID_BUDGET_MS", "800")],
+        std::future::pending(),
+    )
+    .await;
+    let before = stilebase_gate::health::counted().0;
+    let got = get(gate, "/listings/2", &[("payment-signature", PAYMENT)]).await;
+    assert_eq!(got.status, 503);
+    assert!(stilebase_gate::health::counted().0 > before, "undecided");
 }

@@ -173,10 +173,11 @@ traffic, behind your load balancer, and let your platform add and remove them:
   start as `requests at once`): a gate waiting on a slow site or Stilebase reaches its ceiling with memory and CPU
   to spare. One gate isn't sized to take a flood alone. The health port's `/metrics` (Prometheus' text format) gives
   `stilebase_gate_requests` (in flight), `stilebase_gate_connections` and `stilebase_gate_websockets`; `/healthz`'s
-  body has the same under `load`. Two counters, since the gate started, for alarms (on a new release especially):
-  `stilebase_gate_undecided_total`, requests Stilebase gave no usable decision for (passed, or a payment's `503`),
-  and `stilebase_gate_internal_failures_total`, failures inside the gate's own code, never your site's or
-  Stilebase's.
+  body has the same under `load`. `stilebase_gate_ceiling` is the most requests at once it holds (logged at start),
+  for scaling on a share of it. Two counters, since the gate started, for alarms (on a new release especially):
+  `stilebase_gate_undecided_total`, requests Stilebase gave no usable decision for (unreachable, too late, an
+  error, the breaker open; passed, or a payment's `503`), and `stilebase_gate_internal_failures_total`, failures
+  inside the gate's own code (every panic, wherever it happens), never your site's or Stilebase's.
 - **Balance by least connections** (nginx's `least_conn`, Caddy's `lb_policy least_conn`, an ALB's "least outstanding
   requests"), not round robin, so a new gate takes its share at once.
 - **Removing a gate:** your platform sends `SIGTERM`, and the gate drains (above, "Stopping"): its readiness check
