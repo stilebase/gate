@@ -3,20 +3,23 @@
 # runs the install check on a gate. Needs bash, the AWS CLI v2 and jq, with credentials for the distribution's account.
 #
 #   attach.sh --distribution <id> --origin <origin id> (--stack <name> | --terraform-outputs <file>)
-#             [--region <the stack's region>] [--site-host] [--check-url <https://your-site/a-priced-page>] [--yes]
+#             [--region <the stack's region>] [--site-host] [--skip <path pattern>]... [--check-url <https://your-site/a-priced-page>]
+#             [--yes]
 #   attach.sh --detach --distribution <id> --origin <origin id> [--yes]
 #
 # --origin names the distribution's origin the gates stand in front of (the stack's Upstream). Only behaviors sent to
-# it change:
+# it change, except those named with --skip (static files, say: they keep their cache, and agents read them free):
 #   - those that take only GET, HEAD (and OPTIONS) go to an origin group: the gates first, your origin when the
 #     gates can't be reached (CloudFront's 502 or 504);
 #   - those that take writes go to the gates alone (a write has no way around the gate);
 #   - each gets the managed CachingDisabled policy and an origin request policy carrying the visitor's address.
 # The gates' origin (stilebase-gate-<origin>): the stack's VPC origin, X-Stilebase-Origin set to the origin secret, one
 # connection attempt, a 2-second connection timeout, a 60-second response timeout (above the gate's 25-second budgets)
-# and a 60-second keep-alive (below the gate's 65 idle). The distribution's 403 and 503 answers are never cached (the
-# gates' block and a payment's retry are per request). A behavior's methods are never changed, and nothing already there
-# is replaced: where the distribution has something the gates can't work with, it stops and says what.
+# and a 60-second keep-alive (below the gate's 65 idle). The distribution's error answers (400, 403, 404, 500, 502, 503,
+# 504) are never cached: the gates answer each request on its own. A behavior's methods are never changed, and nothing
+# already there is replaced: where the distribution has something the gates can't work with, it stops and says what.
+# Before changing anything, it runs the gates' own check on one of them (Systems Manager): no change while they can't
+# reach Stilebase or your origin.
 #
 # The Host your origin gets: with the stack's UpstreamHost, its own name, as CloudFront sent it; without, the
 # visitor's. A behavior that sent your origin its own name before needs UpstreamHost on the stack, or --site-host
@@ -34,8 +37,29 @@ READ_TIMEOUT=60
 KEEPALIVE=60
 CHECK_MINUTES=10
 GATE_UPSTREAM_SECONDS=25 # the gate's own wait for the site (STILEBASE_UPSTREAM_TIMEOUT_MS)
-# an older CLI drops the distribution's settings it doesn't know when it reads them, and the update would reset them
-CLI_MINIMUM=2.27.0
+UNCACHED_ERRORS="400 403 404 500 502 503 504"
+# Every field of a distribution's config (the AWS CLI 2.34's). A CLI that doesn't know one drops it when it reads the
+# distribution, and the update would reset it: such a CLI is refused. A field newer than this list can't be told
+# apart: keep the CLI up to date.
+CLOUDFRONT_FIELDS="ACMCertificateArn AdvertiseTrustStoreCaNames Aliases AllowedMethods AnycastIpListId Bucket
+CacheBehaviors CachePolicyId CachedMethods CallerReference Certificate CertificateSource ClientCertificateArn
+CloudFrontDefaultCertificate Comment Compress ConnectionAttempts ConnectionFunctionAssociation ConnectionMode
+ConnectionTimeout ContinuousDeploymentPolicyId Cookies CustomErrorResponses CustomHeaders CustomOriginConfig
+DefaultCacheBehavior DefaultRootObject DefaultTTL DefaultValue Definition DomainName Enabled ErrorCachingMinTTL
+ErrorCode EventType FailoverCriteria FieldLevelEncryptionId Forward ForwardedValues FunctionARN FunctionAssociations
+GeoRestriction GrpcConfig HTTPPort HTTPSPort HeaderName HeaderValue Headers HttpVersion IAMCertificateId Id
+IgnoreCertificateExpiry IncludeBody IncludeCookies IpAddressType IsIPV6Enabled Items LambdaFunctionARN
+LambdaFunctionAssociations Logging MaxTTL Members MinTTL MinimumProtocolVersion Mode Name OriginAccessControlId
+OriginAccessIdentity OriginGroups OriginId OriginKeepaliveTimeout OriginMtlsConfig OriginPath OriginProtocolPolicy
+OriginReadTimeout OriginRequestPolicyId OriginShield OriginShieldRegion OriginSslProtocols Origins OwnerAccountId
+ParameterDefinitions PathPattern Prefix PriceClass Quantity QueryString QueryStringCacheKeys RealtimeLogConfigArn
+Required ResponseCode ResponseCompletionTimeout ResponseHeadersPolicyId ResponsePagePath RestrictionType Restrictions
+S3OriginConfig SSLSupportMethod SelectionCriteria SmoothStreaming Staging StatusCodes StringSchema TargetOriginId
+TenantConfig TrustStoreConfig TrustStoreId TrustedKeyGroups TrustedSigners ViewerCertificate ViewerMtlsConfig
+ViewerProtocolPolicy VpcOriginConfig VpcOriginId WebACLId WhitelistedNames"
+# headers the gates set themselves or never send on (the gate's STILEBASE_UPSTREAM_HEADERS refuses them)
+RESERVED_HEADERS="host connection keep-alive proxy-connection proxy-authenticate proxy-authorization te trailer
+transfer-encoding upgrade content-length payment-signature x-payment x-stilebase-origin"
 
 say() { printf '%s\n' "$*" >&2; }
 die() {
@@ -44,6 +68,7 @@ die() {
 }
 
 DISTRIBUTION="" ORIGIN="" STACK="" TF_OUTPUTS="" REGION="" CHECK_URL="" YES=0 DETACH=0 SITE_HOST=0
+SKIP=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --distribution) DISTRIBUTION=${2:-}; shift ;;
@@ -53,6 +78,7 @@ while [ $# -gt 0 ]; do
     --region) REGION=${2:-}; shift ;;
     --check-url) CHECK_URL=${2:-}; shift ;;
     --site-host) SITE_HOST=1 ;;
+    --skip) SKIP+=("${2:-}"); shift ;;
     --yes) YES=1 ;;
     --detach) DETACH=1 ;;
     -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
@@ -63,9 +89,6 @@ done
 
 command -v aws >/dev/null || die "needs the AWS CLI"
 command -v jq >/dev/null || die "needs jq"
-cli=$(aws --version 2>&1 | sed -n 's#^aws-cli/\([0-9][0-9.]*\).*#\1#p')
-[ -n "$cli" ] && [ "$(printf '%s\n%s\n' "$CLI_MINIMUM" "$cli" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" = "$CLI_MINIMUM" ] ||
-  die "needs the AWS CLI $CLI_MINIMUM or later (this is ${cli:-unknown}): an older one would drop distribution settings it doesn't know"
 [[ "$DISTRIBUTION" =~ ^[A-Z0-9]{8,20}$ ]] || die "--distribution: the distribution's id (E2ABC…)"
 [[ "$ORIGIN" =~ ^[A-Za-z0-9._:-]{1,100}$ ]] || die "--origin: the id of the distribution's origin the gates go in front of"
 [[ "$ORIGIN" != stilebase-gate-* ]] || die "--origin: your site's origin, not the gates'"
@@ -84,6 +107,16 @@ umask 077
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
+# the fields this CLI knows, from its own skeleton of the update
+aws cloudfront update-distribution --generate-cli-skeleton input >"$WORK/skeleton.json" 2>/dev/null &&
+  [ -s "$WORK/skeleton.json" ] &&
+  unknown=$(jq -r --arg fields "$CLOUDFRONT_FIELDS" '[.DistributionConfig | .. | objects | keys[]] as $known
+    | if ($known | length) == 0 then "(all: it lists none)"
+      else [$fields | splits("\\s+") | select(. != "") | select(. as $f | $known | index($f) | not)] | join(", ") end' \
+    "$WORK/skeleton.json" 2>/dev/null) || unknown="(it couldn't say which it knows)"
+[ -z "$unknown" ] ||
+  die "update the AWS CLI: this one ($(aws --version 2>&1 | cut -d' ' -f1)) doesn't know the distribution settings $unknown, and would drop them"
+
 # --- the distribution as it is
 
 aws cloudfront get-distribution-config --id "$DISTRIBUTION" --output json >"$WORK/current.json" ||
@@ -95,6 +128,51 @@ ARN=$(aws cloudfront get-distribution --id "$DISTRIBUTION" --query Distribution.
 
 jq -e --arg o "$ORIGIN" '[.Origins.Items[]? | select(.Id == $o)] | length == 1' "$WORK/config.json" >/dev/null ||
   die "distribution $DISTRIBUTION has no origin \"$ORIGIN\" (its origins: $(jq -r '[.Origins.Items[]?.Id] | join(", ")' "$WORK/config.json"))"
+
+for skipped in ${SKIP[@]+"${SKIP[@]}"}; do
+  [ "$skipped" != "(default)" ] || die "--skip: the default behavior can't be left out"
+  jq -e --arg p "$skipped" --arg o "$ORIGIN" --arg g "$GATE_ORIGIN" --arg gid "$GROUP_ID" \
+    'any(.CacheBehaviors.Items[]?; .PathPattern == $p and (.TargetOriginId as $t | [$o, $g, $gid] | index($t)))' \
+    "$WORK/config.json" >/dev/null || die "--skip $skipped: no behavior with that path sends requests to $ORIGIN"
+done
+skipped() {
+  local s
+  for s in ${SKIP[@]+"${SKIP[@]}"}; do [ "$s" != "$1" ] || return 0; done
+  return 1
+}
+jq -n '$ARGS.positional' --args ${SKIP[@]+"${SKIP[@]}"} >"$WORK/skip.json"
+
+# --- the gates' own check, on one of them (Systems Manager): gate_check <name> [url]
+
+gate_check() {
+  local what=$1 url=${2:-} instance command status
+  instance=$(regional autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$GROUP" \
+    --query 'AutoScalingGroups[0].Instances[?LifecycleState==`InService`] | [0].InstanceId' --output text) || instance=""
+  [[ "$instance" =~ ^i-[0-9a-f]+$ ]] || { say "no gate in service in $GROUP to run the check on"; return 1; }
+  jq -n --arg url "$url" '{commands: ["systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/stilebase-gate/gate.env /usr/local/bin/stilebase-gate check"
+    + (if $url == "" then "" else " " + ($url | @sh) end)]}' >"$WORK/command.json"
+  command=$(regional ssm send-command --instance-ids "$instance" --document-name AWS-RunShellScript \
+    --comment "stilebase-gate check" --parameters "file://$WORK/command.json" --query Command.CommandId --output text) ||
+    { say "couldn't run the check on $instance (Systems Manager)"; return 1; }
+  say "$what, on $instance:"
+  status=Pending
+  for _ in $(seq 1 $((CHECK_MINUTES * 12))); do
+    if ! regional ssm get-command-invocation --command-id "$command" --instance-id "$instance" --output json \
+      >"$WORK/check.json" 2>/dev/null; then
+      sleep "${CHECK_POLL_SECONDS:-5}" # not registered yet
+      continue
+    fi
+    status=$(jq -r .Status "$WORK/check.json")
+    case "$status" in Pending | InProgress | Delayed) sleep "${CHECK_POLL_SECONDS:-5}" ;; *) break ;; esac
+  done
+  case "$status" in
+    Pending | InProgress | Delayed)
+      say "the check still runs after $CHECK_MINUTES minutes: see Systems Manager, command $command"
+      return 1 ;;
+  esac
+  jq -r '.StandardOutputContent, .StandardErrorContent | select(. != "")' "$WORK/check.json" >&2
+  [ "$status" = Success ] || { say "it found problems (above; its status: $status)"; return 1; }
+}
 
 # every behavior: path ("(default)" for the default one), methods, target
 behaviors() {
@@ -155,13 +233,15 @@ fi
 
 # --- the stack
 
-KEYS="vpc_origin_id origin_secret_arn group_name load_balancer_dns_name upstream upstream_host domain upstream_headers_secret_arn"
+KEYS="vpc_origin_id origin_secret_arn key_secret_arn group_name load_balancer_dns_name upstream upstream_host domain
+  upstream_headers_secret_arn"
 if [ -n "$STACK" ]; then
   [ -z "$TF_OUTPUTS" ] || die "--stack or --terraform-outputs, not both"
   regional cloudformation describe-stacks --stack-name "$STACK" --output json >"$WORK/stack.json" ||
     die "couldn't read stack $STACK"
   jq '.Stacks[0] | ([.Outputs[]? | {(.OutputKey): .OutputValue}] + [.Parameters[]? | {(.ParameterKey): .ParameterValue}])
-    | add // {} | {vpc_origin_id: .VpcOriginId, origin_secret_arn: .OriginSecretArn, group_name: .GroupName,
+    | add // {} | {vpc_origin_id: .VpcOriginId, origin_secret_arn: .OriginSecretArn, key_secret_arn: .KeySecretArn,
+      group_name: .GroupName,
       load_balancer_dns_name: .LoadBalancerDnsName, upstream: .Upstream, upstream_host: .UpstreamHost, domain: .Domain,
       upstream_headers_secret_arn: .UpstreamHeadersSecretArn}' \
     "$WORK/stack.json" >"$WORK/settings.json"
@@ -174,12 +254,13 @@ elif [ -n "$TF_OUTPUTS" ]; then
 else
   die "--stack <name> (CloudFormation) or --terraform-outputs <file> (Terraform: deploy/aws/README.md)"
 fi
-missing=$(jq -r --arg keys "$KEYS" '. as $s | [$keys | split(" ")[] | select($s[.] == null)] | join(", ")' "$WORK/settings.json")
+missing=$(jq -r --arg keys "$KEYS" '. as $s | [$keys | splits("\\s+") | select(. != "" and $s[.] == null)] | join(", ")' \
+  "$WORK/settings.json")
 [ -z "$missing" ] || die "the stack's outputs lack $missing (a stack from an older release? update it; Terraform: deploy/aws/README.md)"
 setting() { jq -r --arg k "$1" '.[$k]' "$WORK/settings.json"; }
 VPC_ORIGIN=$(setting vpc_origin_id) ORIGIN_SECRET_ARN=$(setting origin_secret_arn) GROUP=$(setting group_name)
 LB_DNS=$(setting load_balancer_dns_name) UPSTREAM=$(setting upstream) UPSTREAM_HOST=$(setting upstream_host)
-DOMAIN=$(setting domain) UPSTREAM_HEADERS=$(setting upstream_headers_secret_arn)
+DOMAIN=$(setting domain) UPSTREAM_HEADERS=$(setting upstream_headers_secret_arn) KEY_SECRET_ARN=$(setting key_secret_arn)
 for value in VPC_ORIGIN ORIGIN_SECRET_ARN GROUP LB_DNS; do
   [ -n "${!value}" ] || die "the stack's $value is empty"
 done
@@ -244,16 +325,32 @@ fi
 path_prefix=$(jq -r '.OriginPath // ""' "$WORK/site-origin.json")
 [ -z "$path_prefix" ] ||
   problems+=("$ORIGIN has an origin path ($path_prefix), which the gates wouldn't add: serve the site at the origin's root, or remove the path")
-if jq -e '(.CustomHeaders.Quantity // 0) > 0' "$WORK/site-origin.json" >/dev/null && [ -z "$UPSTREAM_HEADERS" ]; then
+reserved=$(jq -r --arg names "$RESERVED_HEADERS" '($names | [splits("\\s+") | select(. != "")]) as $r
+  | [.CustomHeaders.Items[]?.HeaderName | select(ascii_downcase | gsub("_"; "-") as $n
+      | ($r | index($n)) or ($n | startswith("x-forwarded-")) or ($n | startswith("stilebase-")))] | join(", ")' \
+  "$WORK/site-origin.json")
+if [ -n "$reserved" ]; then
+  problems+=("CloudFront adds $reserved to requests to $ORIGIN, which the gates set themselves or never send on: remove them from the origin (your origin must do without them)")
+elif jq -e '(.CustomHeaders.Quantity // 0) > 0' "$WORK/site-origin.json" >/dev/null && [ -z "$UPSTREAM_HEADERS" ]; then
   headers=$(jq -r '[.CustomHeaders.Items[].HeaderName] | join(", ")' "$WORK/site-origin.json")
-  problems+=("CloudFront adds $headers to requests to $ORIGIN, and the gates would add nothing: put them in a secret ({\"$headers\": \"…\"}, deploy/aws/README.md) and in the stack's UpstreamHeadersSecretArn, then run this again")
+  problems+=("CloudFront adds $headers to requests to $ORIGIN, and the gates would add nothing: put them in a secret, one \"Name: value\" line each (deploy/aws/README.md), set it as the stack's UpstreamHeadersSecretArn, then run this again")
 fi
 read_timeout=$(jq -r '.CustomOriginConfig.OriginReadTimeout // .VpcOriginConfig.OriginReadTimeout // 30' "$WORK/site-origin.json")
 if [ "$read_timeout" -gt "$GATE_UPSTREAM_SECONDS" ]; then
   notes+=("CloudFront waits ${read_timeout} s for $ORIGIN, the gates ${GATE_UPSTREAM_SECONDS} s: a page your site takes longer to start answering will get a 503")
 fi
+# with UpstreamHost, the gates get your origin's name as Host: an install key then needs the stack's Domain to know the
+# site (only the key's first four characters are read)
 if [ -n "$UPSTREAM_HOST" ] && [ -z "$DOMAIN" ]; then
-  notes+=("with an install key (sbi_…), set the stack's Domain to your site's: the gates get your origin's name as Host")
+  regional secretsmanager get-secret-value --secret-id "$KEY_SECRET_ARN" --query SecretString --output text \
+    >"$WORK/key" 2>/dev/null || : >"$WORK/key"
+  kind=$(head -c 4 "$WORK/key")
+  rm -f "$WORK/key"
+  case "$kind" in
+    sbi_) problems+=("the stack's key is an install key (sbi_…) and the gates get $UPSTREAM_HOST as Host: set the stack's Domain to your site's (the gates would enroll the wrong site)") ;;
+    sbk_) ;;
+    *) notes+=("couldn't tell the stack's key (not put in yet, or not readable): if it's an install key (sbi_…), set the stack's Domain to your site's") ;;
+  esac
 fi
 if [ -n "$(jq -r '.ContinuousDeploymentPolicyId // ""' "$WORK/config.json")" ]; then
   notes+=("it has a staging distribution (continuous deployment): the share of traffic sent there skips the gates until you attach it too")
@@ -269,6 +366,14 @@ fi
 
 changes=() ungated=() count=0
 while IFS=$'\t' read -r path methods target; do
+  if skipped "$path"; then
+    if [ "$target" = "$ORIGIN" ]; then
+      ungated+=("  $path: left out (--skip): agents read it free")
+    else
+      ungated+=("  $path: left out (--skip), back to $ORIGIN (caching stays off: set your cache policy back if you had one): agents read it free")
+    fi
+    continue
+  fi
   if [ "$target" != "$ORIGIN" ] && [ "$target" != "$GATE_ORIGIN" ] && [ "$target" != "$GROUP_ID" ]; then
     # a way to the same site that isn't through the gates: an origin of its name, or an origin group with one
     if jq -e --arg t "$target" --arg o "$ORIGIN" --arg d "$ORIGIN_DOMAIN" '
@@ -283,6 +388,9 @@ while IFS=$'\t' read -r path methods target; do
     continue
   fi
   count=$((count + 1))
+  if [ "$path" != "(default)" ] && jq -e -n --arg p "$path" '$p | test("\\.(css|m?js|map|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|wasm)$|(^|/)(static|assets|_next|images|img|fonts|media|dist|build)(/|$)"; "i")' >/dev/null; then
+    notes+=("behavior $path looks like static files: through the gates it loses CloudFront's cache, and every request reaches them; run with --skip '$path' to leave it out (agents read it free)")
+  fi
   jq --arg p "$path" 'if $p == "(default)" then .DefaultCacheBehavior
     else .CacheBehaviors.Items[] | select(.PathPattern == $p) end' "$WORK/config.json" >"$WORK/behavior.json"
   if ! jq -e '.CachePolicyId' "$WORK/behavior.json" >/dev/null; then
@@ -335,12 +443,15 @@ fi
 # --- the new config
 
 jq --slurpfile origin "$WORK/origin.json" --slurpfile group "$WORK/group.json" --arg o "$ORIGIN" \
-  --arg g "$GATE_ORIGIN" --arg gid "$GROUP_ID" --arg cache "$CACHING_DISABLED" --arg policy "$POLICY" '
+  --arg g "$GATE_ORIGIN" --arg gid "$GROUP_ID" --arg cache "$CACHING_DISABLED" --arg policy "$POLICY" \
+  --slurpfile skip "$WORK/skip.json" --arg errors "$UNCACHED_ERRORS" '
   def readonly: (.AllowedMethods.Items | sort) as $m | ($m == ["GET","HEAD"] or $m == ["GET","HEAD","OPTIONS"]);
-  def gate: if .TargetOriginId == $o or .TargetOriginId == $g or .TargetOriginId == $gid then
+  def ours: .TargetOriginId == $o or .TargetOriginId == $g or .TargetOriginId == $gid;
+  def gate: if ours and (.PathPattern as $p | $skip[0] | index($p)) then .TargetOriginId = $o
+    elif ours then
       .TargetOriginId = (if readonly then $gid else $g end) | .CachePolicyId = $cache | .OriginRequestPolicyId = $policy
     else . end;
-  # the gates answer 403 (a block) and 503 (retry) per request: never cached at the edge
+  # the gates answer each request on its own (a block, a retry, a failure reaching your origin): no error cached
   def uncached($code): if any(.CustomErrorResponses.Items[]?; .ErrorCode == $code)
       then .CustomErrorResponses.Items |= map(if .ErrorCode == $code then .ErrorCachingMinTTL = 0 else . end)
       else .CustomErrorResponses.Items = ((.CustomErrorResponses.Items // []) + [{ErrorCode: $code, ErrorCachingMinTTL: 0}]) end;
@@ -352,14 +463,14 @@ jq --slurpfile origin "$WORK/origin.json" --slurpfile group "$WORK/group.json" -
       + (if ($targets | index($gid)) then $group else [] end))
   | .OriginGroups.Quantity = (.OriginGroups.Items | length)
   | if .OriginGroups.Quantity == 0 then del(.OriginGroups.Items) else . end
-  | uncached(403) | uncached(503)
+  | reduce ($errors | splits(" ") | tonumber) as $code (.; uncached($code))
   | .CustomErrorResponses.Quantity = (.CustomErrorResponses.Items | length)' "$WORK/config.json" >"$WORK/new.json"
 
 say "Distribution $DISTRIBUTION, behaviors sent to $ORIGIN:"
 for change in "${changes[@]}"; do say "$change"; done
 say "  the gates' origin ($GATE_ORIGIN): VPC origin $VPC_ORIGIN, X-Stilebase-Origin (the stack's origin secret),"
 say "  one connection attempt, 2 s to connect, ${READ_TIMEOUT} s for an answer, ${KEEPALIVE} s keep-alive"
-say "  403 and 503 never cached at the edge"
+say "  no error answer cached ($UNCACHED_ERRORS), for every behavior of the distribution"
 if [ ${#ungated[@]} -gt 0 ]; then
   say "Not through the gates:"
   for line in "${ungated[@]}"; do say "$line"; done
@@ -371,8 +482,11 @@ fi
 if same "$WORK/config.json" "$WORK/new.json"; then
   say "already attached: nothing to change"
 else
+  gate_check "the gates' check, before anything changes" ||
+    die "the gates aren't ready (above): nothing changed"
   apply "Attach the gates to"
 fi
+UNDO="to undo it: $0 --detach --distribution $DISTRIBUTION --origin $ORIGIN"
 
 # --- the install check, on a gate
 
@@ -381,29 +495,7 @@ fi
   exit 0
 }
 say "waiting for CloudFront to deploy the distribution…"
-aws cloudfront wait distribution-deployed --id "$DISTRIBUTION" || die "CloudFront didn't finish deploying: check again later"
-instance=$(regional autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$GROUP" \
-  --query 'AutoScalingGroups[0].Instances[?LifecycleState==`InService`] | [0].InstanceId' --output text) || instance=""
-[[ "$instance" =~ ^i-[0-9a-f]+$ ]] || die "no gate in service in $GROUP to run the check on"
-jq -n --arg url "$CHECK_URL" '{commands: ["systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/stilebase-gate/gate.env /usr/local/bin/stilebase-gate check " + ($url | @sh)]}' \
-  >"$WORK/command.json"
-command=$(regional ssm send-command --instance-ids "$instance" --document-name AWS-RunShellScript \
-  --comment "stilebase-gate check" --parameters "file://$WORK/command.json" --query Command.CommandId --output text) ||
-  die "couldn't run the check on $instance (Systems Manager)"
-say "the install check, on $instance:"
-status=Pending
-for _ in $(seq 1 $((CHECK_MINUTES * 12))); do
-  if ! regional ssm get-command-invocation --command-id "$command" --instance-id "$instance" --output json \
-    >"$WORK/check.json" 2>/dev/null; then
-    sleep "${CHECK_POLL_SECONDS:-5}" # not registered yet
-    continue
-  fi
-  status=$(jq -r .Status "$WORK/check.json")
-  case "$status" in Pending | InProgress | Delayed) sleep "${CHECK_POLL_SECONDS:-5}" ;; *) break ;; esac
-done
-case "$status" in
-  Pending | InProgress | Delayed) die "the check still runs after $CHECK_MINUTES minutes: see Systems Manager, command $command" ;;
-esac
-jq -r '.StandardOutputContent, .StandardErrorContent | select(. != "")' "$WORK/check.json" >&2
-[ "$status" = Success ] || die "the install check found problems (above; its status: $status)"
+aws cloudfront wait distribution-deployed --id "$DISTRIBUTION" ||
+  die "CloudFront didn't finish deploying: run this again later to check ($UNDO)"
+gate_check "the install check" "$CHECK_URL" || die "the install check failed (above): fix it, or $UNDO"
 say "the install check passed"

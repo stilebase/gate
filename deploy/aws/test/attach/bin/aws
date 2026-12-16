@@ -12,7 +12,14 @@ arg() { # the value after a flag
   done
 }
 
-[ "$1" != --version ] || { echo "aws-cli/${CLI_VERSION:-2.31.4} Python/3.13.7 Linux/6 exe/x86_64"; exit 0; }
+[ "$1" != --version ] || { echo "aws-cli/2.34.0 Python/3.13.7 Linux/6 exe/x86_64"; exit 0; }
+if [ "$1 $2 ${3:-}" = "cloudfront update-distribution --generate-cli-skeleton" ]; then
+  # the fields attach.sh knows, less those in $CLI_LACKS (an older CLI)
+  awk '/^CLOUDFRONT_FIELDS="/ {on = 1; sub(/^CLOUDFRONT_FIELDS="/, "")} on {line = $0; sub(/".*/, "", line); print line} /"$/ && on {on = 0}' \
+    "$(dirname "$0")/../../../attach.sh" | tr ' ' '\n' | grep -v -x -F -e "${CLI_LACKS:-}" -e '' |
+    jq -R -n '{DistributionConfig: ([inputs | {(.): ""}] | add)}'
+  exit 0
+fi
 
 case "$1 $2" in
   "cloudfront get-distribution") echo "arn:aws:cloudfront::111122223333:distribution/E2ABCDEF123" ;;
@@ -30,12 +37,19 @@ case "$1 $2" in
   "cloudformation describe-stacks")
     [ -e "$T/stack.json" ] || { echo "Stack does not exist" >&2; exit 254; }
     cat "$T/stack.json" ;;
-  "secretsmanager get-secret-value") cat "$T/origin-secret" ;;
+  "secretsmanager get-secret-value")
+    case "$(arg --secret-id "$@")" in
+      *key*) cat "$T/key-secret" 2>/dev/null || { echo "AccessDenied" >&2; exit 254; } ;;
+      *) cat "$T/origin-secret" ;;
+    esac ;;
   "autoscaling describe-auto-scaling-groups") cat "$T/instance" 2>/dev/null || echo i-0123456789abcdef0 ;;
   "ssm send-command")
     file=$(arg --parameters "$@")
     cp "${file#file://}" "$T/command.json"
-    echo cmd-1 ;;
+    n=$(($(cat "$T/check-count" 2>/dev/null || echo 0) + 1))
+    echo "$n" >"$T/check-count"
+    cp "$T/command.json" "$T/command-$n.json"
+    echo "cmd-$n" ;;
   "ssm wait") ;;
   "ssm get-command-invocation")
     # /work/check-pending: how many times it's still running
@@ -43,8 +57,9 @@ case "$1 $2" in
     if [ "$left" -gt 0 ]; then
       echo $((left - 1)) >"$T/check-pending"
       echo '{"Status": "InProgress", "StandardOutputContent": "", "StandardErrorContent": ""}'
-    else
-      cat "$T/check-result"
+    else # the nth check's result, or every check's
+      n=$(cat "$T/check-count")
+      cat "$T/check-result-$n" 2>/dev/null || cat "$T/check-result"
     fi ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
