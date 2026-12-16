@@ -37,7 +37,7 @@ ALL_VIEWER=216adef6-5c7f-47e4-b989-5492eafa07d3
 ALL_VIEWER_AND_CLOUDFRONT=33f36d7e-f396-46d9-90e0-52428a34d9dc
 EXCEPT_HOST=b689b0a8-53d0-40ab-baf2-68738e2966ac
 G=stilebase-gate-site
-GROUP=stilebase-gate-site-failover
+GROUP=stilebase-failover-site
 
 behavior() { # path target methods...
   local path=$1 target=$2
@@ -54,6 +54,7 @@ fresh() {
   : >"$T/calls.log"
   printf '%s,next-secret-value-0123456789abcdefABCDEF\n' "$SECRET" >"$T/origin-secret"
   printf 'sbk_0123456789abcdef_secret\n' >"$T/key-secret"
+  printf 'X-Own-Secret: owners-own-origin-secret\n' >"$T/headers-secret"
   echo '{"Status": "Success", "StandardOutputContent": "ok: the key\nok: Stilebase reached\n", "StandardErrorContent": ""}' >"$T/check-result"
   local default blog assets
   default=$(behavior "" site GET HEAD OPTIONS PUT POST PATCH DELETE | jq 'del(.PathPattern)')
@@ -154,6 +155,13 @@ redeploy E5
 run_attach --detach --distribution E2ABCDEF123 --origin assets --yes && pass "another origin's detach" || fail "$(cat "$T/out.txt")"
 expect "... never moves the site's behaviors" "$(calls 'update-distribution --id')" "0"
 
+fresh
+change '.Origins.Items += [{Id: "site-failover", DomainName: "dr.shop.example", CustomHeaders: {Quantity: 0}}]'
+attach --stack shop --site-host --yes || fail "$(cat "$T/out.txt")"
+redeploy E6
+run_attach --detach --distribution E2ABCDEF123 --origin site-failover --yes && pass "an origin named like a group, detached" || fail "$(cat "$T/out.txt")"
+expect "... never touches another origin's gates" "$(calls 'update-distribution --id')" "0"
+
 echo "== what the gates can't work with"
 fresh
 change '.CustomErrorResponses.Items += [{ErrorCode: 403, ResponsePagePath: "/denied.html", ResponseCode: "403"}]'
@@ -192,7 +200,17 @@ expect "... said, with the origins there" "$(grep -c 'no origin "nope" (its orig
 fresh
 stack "" "" ""
 attach --stack shop --site-host --yes && fail "the origin's own header left out" || pass "an origin header the gates wouldn't add: refused"
-expect "... said which, and the secret's format" "$(grep -c 'CloudFront adds X-Own-Secret to requests to site, and the gates would add nothing: put them in a secret, one "Name: value" line each' "$T/out.txt")" "1"
+expect "... said which, and the secret's format" "$(grep -c 'CloudFront adds X-Own-Secret to requests to site, and the gates would not: put them in a secret, set as the stack.s UpstreamHeadersSecretArn, one "Name: value" line each' "$T/out.txt")" "1"
+
+fresh
+printf 'X-Other: v\n' >"$T/headers-secret"
+attach --stack shop --site-host --yes && fail "a header the secret lacks" || pass "the upstream headers secret without the origin's header: refused"
+expect "... named, never its value" "$(grep -c "CloudFront adds X-Own-Secret to requests to site, and the gates would not" "$T/out.txt") $(grep -c "owners-own" "$T/out.txt")" "1 0"
+printf ' x-own-secret :  owners-own-origin-secret\n' >"$T/headers-secret"
+attach --stack shop --site-host --yes && pass "... the same name in another case: taken" || fail "$(cat "$T/out.txt")"
+rm "$T/headers-secret"
+attach --stack shop --site-host --yes && pass "an unreadable headers secret: taken" || fail "$(cat "$T/out.txt")"
+expect "... with a note" "$(grep -c "couldn't read the stack's upstream headers secret: make sure it holds X-Own-Secret" "$T/out.txt")" "1"
 
 fresh
 change '.Origins.Items[0].CustomHeaders = {Quantity: 2, Items: [{HeaderName: "X-Own-Secret", HeaderValue: "v"}, {HeaderName: "X-Forwarded-Host", HeaderValue: "shop.example"}]}'
@@ -206,6 +224,16 @@ attach --stack shop --site-host --yes && fail "an origin path dropped" || pass "
 fresh
 change '.Origins.Items[0].OriginAccessControlId = "E2OAC"'
 attach --stack shop --site-host --yes && fail "a private bucket" || pass "an origin access control: refused"
+
+fresh
+change '.CacheBehaviors.Items[0].LambdaFunctionAssociations = {Quantity: 1, Items: [{EventType: "origin-response", LambdaFunctionARN: "arn:l:1"}]}'
+attach --stack shop --site-host --yes && fail "an origin-response Lambda@Edge" || pass "an origin-response Lambda@Edge: refused"
+expect "... said" "$(grep -c "behavior /blog/\* has an origin-request or origin-response Lambda@Edge" "$T/out.txt")" "1"
+attach --stack shop --site-host --skip '/blog/*' --yes && pass "... left out with --skip: taken" || fail "$(cat "$T/out.txt")"
+
+fresh
+change '.DefaultCacheBehavior.GrpcConfig = {Enabled: true}'
+attach --stack shop --site-host --yes && fail "gRPC" || pass "a gRPC behavior: refused"
 
 echo "== notes"
 fresh
@@ -240,6 +268,32 @@ expect "... with a note" "$(grep -c "couldn't tell the stack's key" "$T/out.txt"
 stack origin.shop.example shop.example
 attach --stack shop --yes && pass "with UpstreamHost and Domain" || fail "$(cat "$T/out.txt")"
 expect "... AllViewerExceptHostHeader" "$(new '.DefaultCacheBehavior.OriginRequestPolicyId')" "$EXCEPT_HOST"
+
+fresh
+change ".DefaultCacheBehavior.OriginRequestPolicyId = \"$EXCEPT_HOST\""
+attach --stack shop --yes && fail "AllViewerExceptHostHeader without UpstreamHost" || pass "AllViewerExceptHostHeader (the origin's own name): refused without UpstreamHost"
+expect "... said how" "$(grep -c "behavior (default) sends site its own name" "$T/out.txt")" "1"
+fresh
+change '.DefaultCacheBehavior.OriginRequestPolicyId = "acba4595-bd28-49b8-b9fe-13317c0390fa"'
+attach --stack shop --site-host --yes || true
+expect "another policy: both ways said" "$(grep -c "set the stack's UpstreamHost to it (and Domain) instead" "$T/out.txt")" "1"
+
+echo "== the stack's Host changed after attaching"
+fresh
+attach --stack shop --site-host --yes || fail "$(cat "$T/out.txt")"
+redeploy E2
+stack origin.shop.example shop.example
+attach --stack shop --yes && pass "to UpstreamHost: taken" || fail "$(cat "$T/out.txt")"
+expect "... AllViewerExceptHostHeader" "$(new '.DefaultCacheBehavior.OriginRequestPolicyId')" "$EXCEPT_HOST"
+redeploy E3
+stack "" ""
+attach --stack shop --yes && fail "back to the visitor's Host unasked" || pass "UpstreamHost removed: refused without --site-host"
+attach --stack shop --site-host --yes && pass "... with --site-host: taken" || fail "$(cat "$T/out.txt")"
+expect "... AllViewerAndCloudFrontHeaders" "$(new '.DefaultCacheBehavior.OriginRequestPolicyId')" "$ALL_VIEWER_AND_CLOUDFRONT"
+redeploy E4
+run_attach --detach --distribution E2ABCDEF123 --origin site --yes || fail "$(cat "$T/out.txt")"
+redeploy E5
+attach --stack shop --site-host --yes && pass "detached, then attached again: taken" || fail "$(cat "$T/out.txt")"
 
 fresh
 change '.Origins.Items[0] |= (del(.CustomOriginConfig) + {S3OriginConfig: {OriginAccessIdentity: ""}})'
@@ -288,12 +342,16 @@ jq -n '{vpc_origin_id: {value: "vo_tf"}, origin_secret_arn: {value: "arn:aws:sec
   key_secret_arn: {value: "arn:aws:secretsmanager:eu-west-1:1:secret:key"},
   group_name: {value: "tf-gates"}, load_balancer_dns_name: {value: "tf-nlb.elb.amazonaws.com"},
   upstream: {value: "https://origin.shop.example"}, upstream_host: {value: ""}, domain: {value: ""},
-  upstream_headers_secret_arn: {value: "arn:aws:secretsmanager:eu-west-1:1:secret:h"}}' >"$T/outputs.json"
+  upstream_headers_secret_arn: {value: "arn:aws:secretsmanager:eu-west-1:1:secret:headers"}}' >"$T/outputs.json"
 attach --terraform-outputs "$T/outputs.json" --site-host --yes && pass "a root module's outputs" || fail "$(cat "$T/out.txt")"
 expect "... its VPC origin" "$(new '.Origins.Items[] | select(.Id == "stilebase-gate-site") | .VpcOriginConfig.VpcOriginId')" "vo_tf"
 jq '{stilebase_gate: {value: map_values(.value), type: "object"}}' "$T/outputs.json" >"$T/module.json"
 rm -f "$T/updated.json"
 attach --terraform-outputs "$T/module.json" --site-host --yes && pass "an output holding the module" || fail "$(cat "$T/out.txt")"
+expect "... its VPC origin" "$(new '.Origins.Items[] | select(.Id == "stilebase-gate-site") | .VpcOriginConfig.VpcOriginId')" "vo_tf"
+jq 'map_values(.value)' "$T/outputs.json" >"$T/bare.json"
+rm -f "$T/updated.json"
+attach --terraform-outputs "$T/bare.json" --site-host --yes && pass "the module's output alone (terraform output -json stilebase_gate)" || fail "$(cat "$T/out.txt")"
 expect "... its VPC origin" "$(new '.Origins.Items[] | select(.Id == "stilebase-gate-site") | .VpcOriginConfig.VpcOriginId')" "vo_tf"
 jq 'del(.domain)' "$T/outputs.json" >"$T/partial.json"
 attach --terraform-outputs "$T/partial.json" --site-host --yes && fail "outputs missing one" || pass "an output missing: refused"
@@ -336,6 +394,20 @@ fresh
 echo 1000 >"$T/check-pending"
 attach --stack shop --site-host --yes --check-url "https://shop.example/p" && fail "a check never done, passed" || pass "a check still running: said"
 expect "... as still running" "$(grep -c "still runs after 10 minutes" "$T/out.txt")" "1"
+
+WAITING='{"Status": "Failed", "StandardOutputContent": "fail: the install key is waiting for its site: check STILEBASE_DOMAIN\nok:   Stilebase reached\nfail: not connected yet: the gate has not loaded\nok:   your site is reachable\n", "StandardErrorContent": ""}'
+fresh
+echo "$WAITING" >"$T/check-result"
+attach --stack shop --site-host --yes && pass "an install key waiting for its site: attached" || fail "$(cat "$T/out.txt")"
+expect "... said" "$(grep -c "the install key waits for its site" "$T/out.txt")" "1"
+fresh
+echo "$WAITING" >"$T/check-result"
+attach --stack shop --site-host --yes --check-url "https://shop.example/p" && fail "still waiting, passed" || pass "still waiting after: said"
+expect "... how" "$(grep -c "still waits for its site.*run this again" "$T/out.txt")" "1"
+fresh
+jq '.StandardOutputContent += "fail: the gate can not reach your site\n"' <<<"$WAITING" >"$T/check-result"
+attach --stack shop --site-host --yes && fail "waiting and broken, attached" || pass "an install key waiting, and another failure: refused"
+expect "... nothing sent" "$(calls 'update-distribution --id')" "0"
 
 fresh
 attach --stack shop --site-host --yes --check-url "https://shop.example/p';reboot;'" && fail "took a quote" || pass "a URL with a quote: refused"

@@ -40,6 +40,7 @@ case "$1 $2" in
   "secretsmanager get-secret-value")
     case "$(arg --secret-id "$@")" in
       *key*) cat "$T/key-secret" 2>/dev/null || { echo "AccessDenied" >&2; exit 254; } ;;
+      *headers*) cat "$T/headers-secret" 2>/dev/null || { echo "AccessDenied" >&2; exit 254; } ;;
       *) cat "$T/origin-secret" ;;
     esac ;;
   "autoscaling describe-auto-scaling-groups") cat "$T/instance" 2>/dev/null || echo i-0123456789abcdef0 ;;

@@ -91,9 +91,9 @@ command -v aws >/dev/null || die "needs the AWS CLI"
 command -v jq >/dev/null || die "needs jq"
 [[ "$DISTRIBUTION" =~ ^[A-Z0-9]{8,20}$ ]] || die "--distribution: the distribution's id (E2ABC…)"
 [[ "$ORIGIN" =~ ^[A-Za-z0-9._:-]{1,100}$ ]] || die "--origin: the id of the distribution's origin the gates go in front of"
-[[ "$ORIGIN" != stilebase-gate-* ]] || die "--origin: your site's origin, not the gates'"
+[[ "$ORIGIN" != stilebase-gate-* && "$ORIGIN" != stilebase-failover-* ]] || die "--origin: your site's origin, not the gates'"
 GATE_ORIGIN="stilebase-gate-$ORIGIN"
-GROUP_ID="stilebase-gate-$ORIGIN-failover"
+GROUP_ID="stilebase-failover-$ORIGIN" # never another origin's gate id
 if [ -n "$CHECK_URL" ]; then
   [[ "$CHECK_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/%:@!$\&\(\)*+,\;=?-]*)?$ ]] ||
     die "--check-url: an https URL of a priced page, without quotes or spaces"
@@ -143,6 +143,8 @@ skipped() {
 jq -n '$ARGS.positional' --args ${SKIP[@]+"${SKIP[@]}"} >"$WORK/skip.json"
 
 # --- the gates' own check, on one of them (Systems Manager): gate_check <name> [url]
+# 0: passed; 2: only an install key waiting for its site (Stilebase proves it through your distribution: only once
+# the gates are attached); 1: anything else
 
 gate_check() {
   local what=$1 url=${2:-} instance command status
@@ -171,7 +173,14 @@ gate_check() {
       return 1 ;;
   esac
   jq -r '.StandardOutputContent, .StandardErrorContent | select(. != "")' "$WORK/check.json" >&2
-  [ "$status" = Success ] || { say "it found problems (above; its status: $status)"; return 1; }
+  [ "$status" != Success ] || return 0
+  if jq -e '[.StandardOutputContent | split("\n")[] | select(startswith("fail:"))]
+      | length > 0 and all(test("^fail: +(the install key is waiting for its site|not connected yet)"))' \
+    "$WORK/check.json" >/dev/null; then
+    return 2
+  fi
+  say "it found problems (above; its status: $status)"
+  return 1
 }
 
 # every behavior: path ("(default)" for the default one), methods, target
@@ -248,7 +257,7 @@ if [ -n "$STACK" ]; then
 elif [ -n "$TF_OUTPUTS" ]; then
   [ -r "$TF_OUTPUTS" ] || die "--terraform-outputs: a file of \`terraform output -json\`"
   # the module's outputs at the top (a root module), or under one output holding the module (value = module.gate)
-  jq '(if has("vpc_origin_id") then map_values(.value)
+  jq '(if has("vpc_origin_id") then (if (.vpc_origin_id | type) == "object" then map_values(.value) else . end)
        else [.[] | .value | objects | select(has("vpc_origin_id"))] | if length == 1 then .[0] else {} end end)' \
     "$TF_OUTPUTS" >"$WORK/settings.json" 2>/dev/null || die "--terraform-outputs: not the JSON of \`terraform output -json\`"
 else
@@ -331,9 +340,30 @@ reserved=$(jq -r --arg names "$RESERVED_HEADERS" '($names | [splits("\\s+") | se
   "$WORK/site-origin.json")
 if [ -n "$reserved" ]; then
   problems+=("CloudFront adds $reserved to requests to $ORIGIN, which the gates set themselves or never send on: remove them from the origin (your origin must do without them)")
-elif jq -e '(.CustomHeaders.Quantity // 0) > 0' "$WORK/site-origin.json" >/dev/null && [ -z "$UPSTREAM_HEADERS" ]; then
-  headers=$(jq -r '[.CustomHeaders.Items[].HeaderName] | join(", ")' "$WORK/site-origin.json")
-  problems+=("CloudFront adds $headers to requests to $ORIGIN, and the gates would add nothing: put them in a secret, one \"Name: value\" line each (deploy/aws/README.md), set it as the stack's UpstreamHeadersSecretArn, then run this again")
+elif jq -e '(.CustomHeaders.Quantity // 0) > 0' "$WORK/site-origin.json" >/dev/null; then
+  # the names the stack's upstream headers secret holds ("Name: value" lines; the values never leave its file)
+  : >"$WORK/upstream-names"
+  readable=1
+  if [ -n "$UPSTREAM_HEADERS" ]; then
+    if regional secretsmanager get-secret-value --secret-id "$UPSTREAM_HEADERS" --query SecretString --output text \
+      >"$WORK/upstream-headers" 2>/dev/null; then
+      sed -n 's/^[[:space:]]*\([^:[:space:]][^:]*\):.*/\1/p' "$WORK/upstream-headers" |
+        sed 's/[[:space:]]*$//' | tr 'A-Z_' 'a-z-' >"$WORK/upstream-names"
+    else
+      readable=0
+    fi
+    rm -f "$WORK/upstream-headers"
+  fi
+  absent=$(jq -r --rawfile names "$WORK/upstream-names" '($names | split("\n")) as $have
+    | [.CustomHeaders.Items[].HeaderName | select(ascii_downcase | gsub("_"; "-") as $n | $have | index($n) | not)]
+    | join(", ")' "$WORK/site-origin.json")
+  if [ "$readable" = 0 ]; then
+    notes+=("couldn't read the stack's upstream headers secret: make sure it holds $absent, as CloudFront adds them to requests to $ORIGIN")
+  elif [ -n "$absent" ]; then
+    where="the secret the stack's UpstreamHeadersSecretArn names"
+    [ -n "$UPSTREAM_HEADERS" ] || where="a secret, set as the stack's UpstreamHeadersSecretArn"
+    problems+=("CloudFront adds $absent to requests to $ORIGIN, and the gates would not: put them in $where, one \"Name: value\" line each (deploy/aws/README.md), then run this again")
+  fi
 fi
 read_timeout=$(jq -r '.CustomOriginConfig.OriginReadTimeout // .VpcOriginConfig.OriginReadTimeout // 30' "$WORK/site-origin.json")
 if [ "$read_timeout" -gt "$GATE_UPSTREAM_SECONDS" ]; then
@@ -398,14 +428,32 @@ while IFS=$'\t' read -r path methods target; do
     continue
   fi
   orp=$(jq -r '.OriginRequestPolicyId // ""' "$WORK/behavior.json")
-  # the managed AllViewer becomes AllViewerAndCloudFrontHeaders: the same, plus the visitor's address
-  if [ -n "$orp" ] && [ "$orp" != "$POLICY" ] && ! { [ "$orp" = "$ALL_VIEWER" ] && [ "$POLICY" = "$ALL_VIEWER_AND_CLOUDFRONT" ]; }; then
-    problems+=("behavior $path has origin request policy $orp: the gates need $POLICY_NAME (the visitor's address); set it, or remove the behavior's, then run this again")
+  # the Host your origin got until now: its own name (no policy, or AllViewerExceptHostHeader) or the visitor's
+  # (AllViewer, AllViewerAndCloudFrontHeaders); any other policy is refused. These managed ones are replaced, the
+  # visitor's address added (the earlier attach's own included, whatever the stack says now).
+  case "$orp" in
+    "" | "$ALL_VIEWER_EXCEPT_HOST") own_name=1 ;;
+    "$ALL_VIEWER" | "$ALL_VIEWER_AND_CLOUDFRONT") own_name=0 ;;
+    *)
+      if [ -n "$UPSTREAM_HOST" ]; then
+        problems+=("behavior $path has origin request policy $orp: the gates need $POLICY_NAME (the visitor's address, your origin keeping its own name as Host); set it, then run this again")
+      else
+        problems+=("behavior $path has origin request policy $orp: the gates need the visitor's address. If $ORIGIN serves your site's own name, set $POLICY_NAME on the behavior; if it needs its own name ($ORIGIN_DOMAIN) as Host, set the stack's UpstreamHost to it (and Domain) instead. Then run this again")
+      fi
+      continue ;;
+  esac
+  if [ -z "$UPSTREAM_HOST" ] && [ "$own_name" = 1 ] && [ "$SITE_HOST" != 1 ]; then
+    problems+=("behavior $path sends $ORIGIN its own name ($ORIGIN_DOMAIN) as Host, and the gates would send your site's: set the stack's UpstreamHost to $ORIGIN_DOMAIN (and Domain), or run with --site-host if $ORIGIN serves your site's own name too")
     continue
   fi
-  # the visitor's Host where your origin got its own name before (no policy: CloudFront sends the origin's name)
-  if [ -z "$UPSTREAM_HOST" ] && [ -z "$orp" ] && [ "$target" = "$ORIGIN" ] && [ "$SITE_HOST" != 1 ]; then
-    problems+=("behavior $path sends $ORIGIN its own name ($ORIGIN_DOMAIN) as Host, and the gates would send your site's: set the stack's UpstreamHost to $ORIGIN_DOMAIN (and Domain), or run with --site-host if $ORIGIN serves your site's own name too")
+  # what a VPC origin (the gates') can't serve
+  if jq -e '.LambdaFunctionAssociations.Items[]? | select(.EventType == "origin-request" or .EventType == "origin-response")' \
+    "$WORK/behavior.json" >/dev/null; then
+    problems+=("behavior $path has an origin-request or origin-response Lambda@Edge function, which CloudFront doesn't run for a VPC origin (the gates'): move it to a viewer trigger, or --skip '$path'")
+    continue
+  fi
+  if jq -e '.GrpcConfig.Enabled == true' "$WORK/behavior.json" >/dev/null; then
+    problems+=("behavior $path takes gRPC, which a VPC origin (the gates') doesn't: --skip '$path'")
     continue
   fi
   if [ "$S3_ORIGIN" = 1 ] && [ -z "$UPSTREAM_HOST" ]; then
@@ -424,9 +472,6 @@ while IFS=$'\t' read -r path methods target; do
     changes+=("  $path ($methods): already $how")
   else
     changes+=("  $path ($methods): $how$extra")
-  fi
-  if jq -e '.LambdaFunctionAssociations.Items[]? | select(.EventType == "origin-request")' "$WORK/behavior.json" >/dev/null; then
-    notes+=("behavior $path has an origin-request Lambda@Edge function: if it changes the origin, requests skip the gates")
   fi
   if jq -e '.FunctionAssociations.Items[]? | select(.EventType == "viewer-request")' "$WORK/behavior.json" >/dev/null; then
     notes+=("behavior $path has a viewer-request CloudFront Function: if it picks the origin, requests skip the gates")
@@ -482,8 +527,10 @@ fi
 if same "$WORK/config.json" "$WORK/new.json"; then
   say "already attached: nothing to change"
 else
-  gate_check "the gates' check, before anything changes" ||
-    die "the gates aren't ready (above): nothing changed"
+  gate_check "the gates' check, before anything changes" || case $? in
+    2) say "the install key waits for its site: Stilebase proves it through your distribution, so once the gates are attached" ;;
+    *) die "the gates aren't ready (above): nothing changed" ;;
+  esac
   apply "Attach the gates to"
 fi
 UNDO="to undo it: $0 --detach --distribution $DISTRIBUTION --origin $ORIGIN"
@@ -497,5 +544,8 @@ UNDO="to undo it: $0 --detach --distribution $DISTRIBUTION --origin $ORIGIN"
 say "waiting for CloudFront to deploy the distribution…"
 aws cloudfront wait distribution-deployed --id "$DISTRIBUTION" ||
   die "CloudFront didn't finish deploying: run this again later to check ($UNDO)"
-gate_check "the install check" "$CHECK_URL" || die "the install check failed (above): fix it, or $UNDO"
+gate_check "the install check" "$CHECK_URL" || case $? in
+  2) die "the install key still waits for its site: Stilebase proves it within a few minutes (approve the site in Stilebase if it asks), then run this again to check; or $UNDO" ;;
+  *) die "the install check failed (above): fix it, or $UNDO" ;;
+esac
 say "the install check passed"

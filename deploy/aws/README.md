@@ -70,7 +70,8 @@ Two ways to install the same resources:
    ```
 
    With Terraform, give it the module's outputs instead of `--stack`: add `output "stilebase_gate" { value =
-   module.<your module's name> }` to your configuration, then `terraform output -json > outputs.json` and
+   module.<your module's name> }` to your configuration, then `terraform output -json stilebase_gate > outputs.json`
+   (that output only: the others may hold secrets) and
    `--terraform-outputs outputs.json`.
 
    It shows what it will change and asks first. Only the behaviors sent to that origin change, except those you
@@ -90,7 +91,7 @@ Two ways to install the same resources:
 
    **The `Host` your origin gets.** Without the stack's `UpstreamHost`, the visitor's (`AllViewerAndCloudFrontHeaders-2022-06`):
    right when your origin serves your site's own name. If CloudFront sent your origin its own name until now (a
-   behavior with no origin request policy), the script stops: set the stack's `UpstreamHost` to your origin's name
+   behavior with no origin request policy, or `AllViewerExceptHostHeader`), the script stops: set the stack's `UpstreamHost` to your origin's name
    (then `AllViewerExceptHostHeader`: your origin keeps getting its own name; with an install key (`sbi_…`), also set
    `Domain` to your site's: the script reads the key's first characters and stops without it), or run it
    with `--site-host` if your origin serves your site's own name too. An S3 origin always needs `UpstreamHost`.
@@ -109,9 +110,10 @@ Two ways to install the same resources:
    cache settings; another origin request policy; an origin the gates can't reach as CloudFront did (a private
    bucket behind an origin access control, an origin path, custom headers the stack's `UpstreamHeadersSecretArn`
    doesn't add, or headers the gates set themselves or never send on: `Host`, `X-Forwarded-…`, `Stilebase-…`,
-   `X-Stilebase-Origin`, the payment headers and the connection's own). It notes what may still go around the gates or change: CloudFront Functions or Lambda@Edge
-   functions that pick the origin, a staging distribution, an origin CloudFront waited longer for than the gates'
-   25 seconds.
+   `X-Stilebase-Origin`, the payment headers and the connection's own); what CloudFront doesn't do for a VPC origin
+   (the gates'): origin-request or origin-response Lambda@Edge functions, gRPC (leave such behaviors out with
+   `--skip`). It notes what may still go around the gates or change: CloudFront Functions that pick the origin, a
+   staging distribution, an origin CloudFront waited longer for than the gates' 25 seconds.
 
    **A distribution managed as code** (CloudFormation, CDK, Terraform): its next deploy puts back what its code says,
    and the gates are gone. Attach once, then copy what the script set (the saved file and `aws cloudfront
@@ -120,7 +122,8 @@ Two ways to install the same resources:
    those free, so attach that origin too, or change them.
 
    Before changing anything, it runs the gates' own check on one of them (Systems Manager: the key, Stilebase and
-   your origin reached), and stops while it fails. After the change, with `--check-url`, it waits for CloudFront to
+   your origin reached), and stops while it fails; an install key still waiting for its site doesn't stop it (Stilebase
+   proves the site through your distribution, so only once the gates are attached). After the change, with `--check-url`, it waits for CloudFront to
    deploy and runs the install check on a gate; if that fails, it prints the `--detach` command that undoes it. To
    run the check yourself on an instance (Session Manager):
 
@@ -134,14 +137,18 @@ Two ways to install the same resources:
    distributions share them, so anyone can put your origin behind their own): have your origin require a secret
    header, set on your distribution's origin for it (a custom header, for the way around the gates) and in the
    stack's `UpstreamHeadersSecretArn` (the gates add it), or keep your origin private, reached only through your
-   VPC. That secret holds one header per line, `Name: value`:
+   VPC. That secret holds one header per line, `Name: value` (here from a file only you can read, holding the line
+   `X-Origin-Secret: …`, so the value stays out of your shell's history):
 
    ```bash
-   aws secretsmanager create-secret --name shop-origin-headers --secret-string 'X-Origin-Secret: …'
+   aws secretsmanager create-secret --name shop-origin-headers --secret-string file://origin-headers.txt
    ```
 
    The gates read it when they start: setting it on the stack replaces them; after changing its value, replace them
-   yourself (`aws autoscaling start-instance-refresh --auto-scaling-group-name <GroupName>`). No WAF rule in front that blocks AI agents before the gates: nothing would be left to charge.
+   yourself (`aws autoscaling start-instance-refresh --auto-scaling-group-name <GroupName>`). The script checks that
+   the secret names every custom header your distribution adds for your origin (it never shows their values).
+
+   No WAF rule in front that blocks AI agents before the gates: nothing would be left to charge.
 
 ## Upgrading, resizing
 
