@@ -1,6 +1,6 @@
 [package]
 name = "stilebase-gate"
-version = "0.1.3"
+version = "0.2.0-rc.1"
 edition = "2021"
 rust-version = "1.85"
 description = "Stilebase's gate as a reverse proxy: put it in front of any site"
