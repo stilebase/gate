@@ -8,12 +8,6 @@ variable "name" {
   }
 }
 
-variable "gate_version" {
-  description = "The gate's release. Upgrade by taking the module at the new release's tag (its default follows)."
-  type        = string
-  default     = "0.1.3"
-}
-
 variable "gate_sha256" {
   description = "The SHA-256 of the release's arm64 binary, to check the download against. Empty: the release's own .sha256 file is used."
   type        = string

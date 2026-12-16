@@ -29,6 +29,7 @@ TERMINATE_HOOK=gate-terminate
 CFN_STACK=gate-stack
 CFN_RESOURCE=Gates
 METRICS_NAMESPACE=Stilebase/Gate
+TARGET_GROUP_ARN=arn:aws:elasticloadbalancing:eu-west-1:111122223333:targetgroup/gate/0123456789abcdef
 LAUNCH_HOOK=${LAUNCH_HOOK-gate-launch}
 KEY_SECRET_ARN=arn:aws:secretsmanager:eu-west-1:111122223333:secret:gate-key-AbCdEf
 ORIGIN_SECRET_ARN=arn:aws:secretsmanager:us-east-1:111122223333:secret:gate-origin-AbCdEf
@@ -119,6 +120,15 @@ $SCRIPT boot 2>/work/out.txt && fail "three secrets: booted" || pass "three secr
 expect "... said why" "$(grep -c "one or two secrets" /work/out.txt)" "1"
 rm -f /work/origin-secret
 
+echo "== the load balancer never counts the gate healthy"
+stack "$sha"
+echo unhealthy >/work/target-health
+BOOT_LIMIT=40 $SCRIPT boot 2>/work/out.txt && pass "the gate is up all the same" || fail "boot: $(cat /work/out.txt)"
+expect "... no signal: an update rolls back" "$(calls signal-resource)" "0"
+expect "... said" "$(grep -c "didn't count the gate healthy" /work/out.txt)" "1"
+rm -f /work/target-health /var/lib/stilebase-gate/launched /etc/stilebase-gate/gate.env
+systemctl stop stilebase-gate.service
+
 echo "== the launch hook's answer lost"
 stack "$sha"
 echo 3 >/work/fail-complete
@@ -137,6 +147,9 @@ expect "the binary installed" "$(sha256sum /usr/local/bin/stilebase-gate | cut -
 expect "the gate answers its checks" "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/healthz)" "200"
 expect "the launch completed" "$(calls 'complete-lifecycle-action --auto-scaling-group-name gate-asg .*gate-launch.*CONTINUE')" "1"
 expect "CloudFormation signalled" "$(calls 'signal-resource.*--status SUCCESS') $(calls 'signal-resource.*FAILURE')" "1 0"
+expect "... once the load balancer counted the gate healthy" \
+  "$(grep -e describe-target-health -e signal-resource /work/calls.log | cut -d' ' -f1,2 | tr '\n' '|')" \
+  "elbv2 describe-target-health|cloudformation signal-resource|"
 env=/etc/stilebase-gate/gate.env
 expect "each secret read in its own region" "$(grep -c 'get-secret-value --region us-east-1 .*gate-origin' /work/calls.log) $(grep -c 'get-secret-value --region eu-west-1 .*gate-headers' /work/calls.log)" "1 1"
 expect "the upstream headers in their file, for the gate only" \
@@ -160,6 +173,12 @@ out=$(SYSTEMD_LOG_LEVEL=warning /usr/bin/systemd-analyze verify /etc/systemd/sys
 expect "systemd accepts the units" "$out" ""
 
 echo "== the metrics"
+: >/work/calls.log
+touch /work/fail-metrics
+/usr/local/sbin/stilebase-gate-instance publish-metrics 2>/dev/null && fail "a failed send, unsaid" || pass "a failed send: said"
+expect "... tried 3 times" "$(calls put-metric-data)" "3"
+expect "... its increase kept for the next" "$([ -e /run/stilebase-gate/counters ] && echo advanced || echo kept)" "kept"
+rm -f /work/fail-metrics
 : >/work/calls.log
 /usr/local/sbin/stilebase-gate-instance publish-metrics 2>/work/out.txt || fail "publish-metrics: $(cat /work/out.txt)"
 sent=$(grep 'put-metric-data' /work/calls.log)

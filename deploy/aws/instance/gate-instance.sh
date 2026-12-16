@@ -30,6 +30,8 @@
 #   API_URL              optional: where Stilebase is
 #   CFN_STACK            optional: the CloudFormation stack to signal once the gate is up (or the boot failed)
 #   CFN_RESOURCE         with CFN_STACK: the group's logical id in it
+#   TARGET_GROUP_ARN     optional: the load balancer's target group; CloudFormation's signal waits for it to count
+#                        the instance healthy (an update then never has a gate fewer serving)
 #   METRICS_NAMESPACE    optional: the CloudWatch namespace the metrics go to (empty: none published)
 #   RELEASES_URL         optional: where releases are downloaded from (https://github.com/stilebase/gate/releases/download)
 #   IMDS_URL             optional, for tests: the instance metadata service
@@ -53,7 +55,7 @@ log() { echo "stilebase-gate-instance: $*" >&2; }
 read_stack() {
   local line name value
   local -a names=(GATE_VERSION GATE_SHA256 AWS_REGION ASG_NAME LAUNCH_HOOK TERMINATE_HOOK CFN_STACK CFN_RESOURCE
-    METRICS_NAMESPACE KEY_SECRET_ARN
+    METRICS_NAMESPACE TARGET_GROUP_ARN KEY_SECRET_ARN
     ORIGIN_SECRET_ARN UPSTREAM UPSTREAM_HOST UPSTREAM_TLS_NAME UPSTREAM_HEADERS_SECRET_ARN DOMAIN API_URL
     RELEASES_URL IMDS_URL)
   for name in "${names[@]}"; do printf -v "$name" '%s' ""; done
@@ -134,6 +136,20 @@ group_name() {
     echo "$name" >"$KEEP/group"
   fi
   echo "$name"
+}
+
+# Whether the load balancer counts this instance healthy, waiting up to the boot's limit (nothing to wait for
+# without a target group).
+serving() {
+  [ -n "$TARGET_GROUP_ARN" ] || return 0
+  local state
+  while :; do
+    state=$(aws elbv2 describe-target-health --target-group-arn "$TARGET_GROUP_ARN" --targets "Id=$INSTANCE" \
+      --query 'TargetHealthDescriptions[0].TargetHealth.State' --output text 2>/dev/null) || state=""
+    [ "$state" != healthy ] || return 0
+    [ "$(left)" -gt 5 ] || return 1
+    sleep 5
+  done
 }
 
 # CloudFormation's signal for this instance: an update rolls back when new instances don't send SUCCESS.
@@ -361,7 +377,13 @@ boot() {
   BOOTED=yes
   lifecycle "$LAUNCH_HOOK" CONTINUE ||
     log "the launch hook's completion failed (or its answer was lost): the hook's own default decides"
-  signal SUCCESS || log "CloudFormation's signal failed: its update waits, then rolls back"
+  # the signal once the load balancer serves through the gate: an update then replaces the next gate only once this
+  # one takes its share
+  if serving; then
+    signal SUCCESS || log "CloudFormation's signal failed: its update waits, then rolls back"
+  else
+    log "the load balancer didn't count the gate healthy within the boot's limit: no signal (an update rolls back)"
+  fi
   log "the gate is up"
 }
 
@@ -438,9 +460,10 @@ publish_metrics() {
     case "$name" in undecided) name=Undecided ;; failures) name=InternalFailures ;; esac
     data+="{\"MetricName\":\"$name\",\"Unit\":\"Count\",\"Value\":$((now - before)),\"Dimensions\":$dims},"
   done
-  echo "${undecided:-0} ${failures:-0}" >"$STATE/counters"
   [ -n "$data" ] || return 0
-  aws cloudwatch put-metric-data --namespace "$METRICS_NAMESPACE" --metric-data "[${data%,}]"
+  retried aws cloudwatch put-metric-data --namespace "$METRICS_NAMESPACE" --metric-data "[${data%,}]"
+  # only once sent: an increase that couldn't be sent is sent with the next
+  echo "${undecided:-0} ${failures:-0}" >"$STATE/counters"
 }
 
 case "${1:-}" in

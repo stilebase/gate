@@ -67,8 +67,8 @@ jobs:
           terraform init -backend=false -input=false
           terraform validate
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' ../../../Cargo.toml | head -1)
-          grep -A3 'variable "gate_version"' variables.tf | grep -q "default     = \"$version\"" ||
-            { echo "variables.tf's gate_version default isn't Cargo.toml's $version"; exit 1; }
+          grep -q "^  gate_version = \"$version\"$" main.tf ||
+            { echo "main.tf's gate_version isn't Cargo.toml's $version"; exit 1; }
       - run: docker build -t stilebase-gate .
       - run: deploy/aws/instance/test/run.sh
 

@@ -4,7 +4,15 @@ echo "$*" >>/work/calls.log
 case "$1 $2" in
   "autoscaling describe-auto-scaling-instances")
     if [ -e /work/no-group ]; then echo None; else echo gate-asg; fi ;;
-  "cloudformation signal-resource" | "cloudwatch put-metric-data") ;;
+  "cloudformation signal-resource") ;;
+  "cloudwatch put-metric-data")
+    if [ -e /work/fail-metrics ]; then
+      echo "Throttling" >&2
+      exit 254
+    fi ;;
+  "elbv2 describe-target-health")
+    # /work/target-health: what the load balancer says of the instance (healthy by default)
+    cat /work/target-health 2>/dev/null || echo healthy ;;
   "secretsmanager get-secret-value")
     left=$(cat /work/fail-secret 2>/dev/null || echo 0)
     if [ "$left" -gt 0 ]; then

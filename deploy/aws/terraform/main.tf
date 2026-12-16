@@ -14,13 +14,19 @@ data "aws_ssm_parameter" "image" {
 }
 
 locals {
-  namespace = "Stilebase/Gate"
-  image_id  = var.image_id != "" ? var.image_id : nonsensitive(data.aws_ssm_parameter.image[0].value)
+  # the module's own release: its instance script is checked against the module's copy, so the two go together
+  # (upgrade by taking the module at the new release's tag)
+  gate_version = "0.1.3"
+  namespace    = "Stilebase/Gate"
+  image_id     = var.image_id != "" ? var.image_id : nonsensitive(data.aws_ssm_parameter.image[0].value)
+  # the owner's secret as given, with or without Secrets Manager's random suffix
   secrets = compact([
     aws_secretsmanager_secret.key.arn,
     aws_secretsmanager_secret.origin.arn,
-    var.upstream_headers_secret_arn,
+    var.upstream_headers_secret_arn == "" ? "" : "${var.upstream_headers_secret_arn}*",
   ])
+  # every range of the VPC (subnets may be in a secondary one)
+  vpc_cidrs = [for association in data.aws_vpc.gates.cidr_block_associations : association.cidr_block]
   # the group's name is fixed, so the alarms (which name it) and its own instance refresh (which names them) meet
   group = "${var.name}-gates"
 }
@@ -68,13 +74,13 @@ resource "aws_security_group" "load_balancer" {
     protocol    = "tcp"
     from_port   = 80
     to_port     = 80
-    cidr_blocks = [data.aws_vpc.gates.cidr_block]
+    cidr_blocks = local.vpc_cidrs
   }
   egress {
     protocol    = "-1"
     from_port   = 0
     to_port     = 0
-    cidr_blocks = [data.aws_vpc.gates.cidr_block]
+    cidr_blocks = local.vpc_cidrs
   }
   lifecycle {
     create_before_destroy = true
@@ -227,7 +233,7 @@ resource "aws_launch_template" "gates" {
     http_put_response_hop_limit = 1
   }
   user_data = base64encode(templatefile("${path.module}/user_data.sh.tftpl", {
-    gate_version                = var.gate_version
+    gate_version                = local.gate_version
     gate_sha256                 = var.gate_sha256
     region                      = data.aws_region.current.region
     namespace                   = local.namespace

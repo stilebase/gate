@@ -69,6 +69,7 @@ TERMINATE_HOOK=gate-terminate
 CFN_STACK=${{AWS::StackName}}
 CFN_RESOURCE={GROUP}
 METRICS_NAMESPACE={NAMESPACE}
+TARGET_GROUP_ARN=${{TargetGroup}}
 KEY_SECRET_ARN=${{KeySecret}}
 ORIGIN_SECRET_ARN=${{OriginSecret}}
 UPSTREAM=${{Upstream}}
@@ -132,6 +133,12 @@ def template(version: str, sha256: str) -> dict:
             "Description": "The VPC's address range (CloudFront's VPC origin reaches the load balancer from it)",
             "AllowedPattern": r"^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$",
         },
+        "SecondaryVpcCidr": {
+            "Type": "String",
+            "Default": "",
+            "Description": "Optional: the VPC's second address range, when the subnets are in it",
+            "AllowedPattern": r"^$|^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$",
+        },
         "SubnetIds": {
             "Type": "List<AWS::EC2::Subnet::Id>",
             "Description": "Private subnets in two zones or more, reaching the internet through a NAT gateway "
@@ -158,8 +165,25 @@ def template(version: str, sha256: str) -> dict:
     }
     conditions = {
         "HasUpstreamHeaders": {"Fn::Not": [{"Fn::Equals": [ref("UpstreamHeadersSecretArn"), ""]}]},
+        "HasSecondaryCidr": {"Fn::Not": [{"Fn::Equals": [ref("SecondaryVpcCidr"), ""]}]},
     }
-    secrets = [ref("KeySecret"), ref("OriginSecret"), if_("HasUpstreamHeaders", ref("UpstreamHeadersSecretArn"), NO)]
+    rules = {
+        # an update replaces gates one at a time, keeping MinSize in service: below MaxSize
+        "SizesLeaveRoom": {
+            "Assertions": [
+                {
+                    "Assert": {"Fn::Not": [{"Fn::Equals": [ref("MinSize"), ref("MaxSize")]}]},
+                    "AssertDescription": "MaxSize must be larger than MinSize (an update replaces gates one at a time)",
+                }
+            ]
+        }
+    }
+    # the owner's secret as given, with or without Secrets Manager's random suffix
+    secrets = [
+        ref("KeySecret"),
+        ref("OriginSecret"),
+        if_("HasUpstreamHeaders", sub("${UpstreamHeadersSecretArn}*"), NO),
+    ]
     group_arn = sub("arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*")
     resources = {
         # The owner puts their key in it, outside CloudFormation: never change these properties (an update would
@@ -190,7 +214,12 @@ def template(version: str, sha256: str) -> dict:
                 "GroupDescription": "Stilebase gates load balancer - CloudFront VPC origin only",
                 "VpcId": ref("VpcId"),
                 "SecurityGroupIngress": [
-                    {"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "CidrIp": ref("VpcCidr")}
+                    {"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "CidrIp": ref("VpcCidr")},
+                    if_(
+                        "HasSecondaryCidr",
+                        {"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "CidrIp": ref("SecondaryVpcCidr")},
+                        NO,
+                    ),
                 ],
             },
         },
@@ -295,7 +324,14 @@ def template(version: str, sha256: str) -> dict:
                                         "StringEquals": {"autoscaling:ResourceTag/stilebase:stack": ref("AWS::StackName")}
                                     },
                                 },
-                                {"Effect": "Allow", "Action": "autoscaling:DescribeAutoScalingInstances", "Resource": "*"},
+                                {
+                                    "Effect": "Allow",
+                                    "Action": [
+                                        "autoscaling:DescribeAutoScalingInstances",
+                                        "elasticloadbalancing:DescribeTargetHealth",
+                                    ],
+                                    "Resource": "*",
+                                },
                                 {
                                     "Effect": "Allow",
                                     "Action": "cloudformation:SignalResource",
@@ -486,13 +522,14 @@ def template(version: str, sha256: str) -> dict:
             "AWS::CloudFormation::Interface": {
                 "ParameterGroups": [
                     {"Label": {"default": "Your site"}, "Parameters": ["Upstream", "Domain", "UpstreamHost", "UpstreamTlsName", "UpstreamHeadersSecretArn"]},
-                    {"Label": {"default": "Network"}, "Parameters": ["VpcId", "VpcCidr", "SubnetIds"]},
+                    {"Label": {"default": "Network"}, "Parameters": ["VpcId", "VpcCidr", "SubnetIds", "SecondaryVpcCidr"]},
                     {"Label": {"default": "Size"}, "Parameters": ["InstanceType", "MinSize", "MaxSize"]},
                     {"Label": {"default": "Leave as they are"}, "Parameters": ["ApiUrl", "ImageId"]},
                 ]
             }
         },
         "Parameters": parameters,
+        "Rules": rules,
         "Conditions": conditions,
         "Resources": resources,
         "Outputs": outputs,
