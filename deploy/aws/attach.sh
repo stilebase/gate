@@ -143,6 +143,14 @@ skipped() {
 jq -n '$ARGS.positional' --args ${SKIP[@]+"${SKIP[@]}"} >"$WORK/skip.json"
 
 # --- the gates' own check, on one of them (Systems Manager): gate_check <name> [url]
+# It also prints the SHA-256 of the origin secrets and of each upstream header's value the gate started with (the
+# values never leave it), so the script can compare them with what CloudFront will send.
+# shellcheck disable=SC2016 # run on the gate
+LOADED='e=/etc/stilebase-gate; sed -n "s/^STILEBASE_ORIGIN_SECRETS=//p" $e/gate.env | tr "," "\n" | while IFS= read -r v; do [ -z "$v" ] || echo "loaded origin secret: $(printf %s "$v" | sha256sum | cut -c1-64)"; done; [ ! -r $e/upstream-headers ] || while IFS= read -r l; do case "$l" in *:*) n=$(printf %s "${l%%:*}" | tr -d " \t" | tr A-Z a-z); case "$n" in ""|"#"*) ;; *) echo "loaded header: $n $(printf %s "${l#*:}" | sed "s/^[[:space:]]*//; s/[[:space:]]*\$//" | sha256sum | cut -c1-64)" ;; esac ;; esac; done <$e/upstream-headers'
+sha256() { # stdin's SHA-256, in hex
+  if command -v sha256sum >/dev/null; then sha256sum; elif command -v shasum >/dev/null; then shasum -a 256; else openssl dgst -sha256 -r; fi |
+    cut -c1-64
+}
 # 0: passed; 2: only an install key waiting for its site (Stilebase proves it through your distribution: only once
 # the gates are attached); 1: anything else
 
@@ -151,7 +159,8 @@ gate_check() {
   instance=$(regional autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$GROUP" \
     --query 'AutoScalingGroups[0].Instances[?LifecycleState==`InService`] | [0].InstanceId' --output text) || instance=""
   [[ "$instance" =~ ^i-[0-9a-f]+$ ]] || { say "no gate in service in $GROUP to run the check on"; return 1; }
-  jq -n --arg url "$url" '{commands: ["systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/stilebase-gate/gate.env /usr/local/bin/stilebase-gate check"
+  jq -n --arg url "$url" --arg loaded "$LOADED" '{commands: [$loaded,
+    "systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/stilebase-gate/gate.env /usr/local/bin/stilebase-gate check"
     + (if $url == "" then "" else " " + ($url | @sh) end)]}' >"$WORK/command.json"
   command=$(regional ssm send-command --instance-ids "$instance" --document-name AWS-RunShellScript \
     --comment "stilebase-gate check" --parameters "file://$WORK/command.json" --query Command.CommandId --output text) ||
@@ -172,10 +181,12 @@ gate_check() {
       say "the check still runs after $CHECK_MINUTES minutes: see Systems Manager, command $command"
       return 1 ;;
   esac
-  jq -r '.StandardOutputContent, .StandardErrorContent | select(. != "")' "$WORK/check.json" >&2
+  jq -r '(.StandardOutputContent | split("\n") | map(select(startswith("loaded ") | not)) | join("\n")),
+    .StandardErrorContent | select(. != "")' "$WORK/check.json" >&2
   [ "$status" != Success ] || return 0
   if jq -e '[.StandardOutputContent | split("\n")[] | select(startswith("fail:"))]
-      | length > 0 and all(test("^fail: +(the install key is waiting for its site|not connected yet)"))' \
+      | any(test("^fail: +the install key is waiting for its site"))
+        and all(test("^fail: +(the install key is waiting for its site|not connected yet)"))' \
     "$WORK/check.json" >/dev/null; then
     return 2
   fi
@@ -288,8 +299,10 @@ else
 fi
 
 # the origin secret: the current one (the first of "current,next"), only ever in files of this run
-regional secretsmanager get-secret-value --secret-id "$ORIGIN_SECRET_ARN" --query SecretString --output text \
-  >"$WORK/secret-raw" || die "couldn't read the origin secret"
+# a secret is read in its ARN's region, as the gates read it
+secret_value() { aws secretsmanager get-secret-value --secret-id "$1" --region "$(cut -d: -f4 <<<"$1")" \
+  --query SecretString --output text; }
+secret_value "$ORIGIN_SECRET_ARN" >"$WORK/secret-raw" || die "couldn't read the origin secret"
 cut -d, -f1 <"$WORK/secret-raw" | tr -d '\n' >"$WORK/secret"
 length=$(wc -c <"$WORK/secret" | tr -d ' ')
 grep -q -E '^[[:graph:]]+$' "$WORK/secret" && [ "$length" -ge 32 ] && [ "$length" -le 256 ] ||
@@ -306,9 +319,23 @@ jq -n --arg id "$GROUP_ID" --arg g "$GATE_ORIGIN" --arg o "$ORIGIN" '{
     Id: $id, FailoverCriteria: {StatusCodes: {Quantity: 2, Items: [502, 504]}},
     Members: {Quantity: 2, Items: [{OriginId: $g}, {OriginId: $o}]}, SelectionCriteria: "default"}' >"$WORK/group.json"
 
+# --- the gates as they run: their check, and what they loaded
+
+PRECHECK=0
+gate_check "the gates' check" || PRECHECK=$?
+[ "$PRECHECK" != 1 ] || die "the gates aren't ready (above): nothing changed"
+[ "$PRECHECK" != 2 ] ||
+  say "the install key waits for its site: Stilebase proves it through your distribution, so once the gates are attached"
+cp "$WORK/check.json" "$WORK/loaded.json"
+loaded() { jq -r --arg p "$1" '.StandardOutputContent | split("\n")[] | select(startswith($p)) | ltrimstr($p)' "$WORK/loaded.json"; }
+loaded "loaded origin secret: " >"$WORK/loaded-secrets"
+loaded "loaded header: " >"$WORK/loaded-headers"
+
 # --- what the distribution has that the gates can't work with
 
 problems=() notes=()
+grep -q -x -F "$(sha256 <"$WORK/secret")" "$WORK/loaded-secrets" ||
+  problems+=("the gates didn't start with the origin secret's current value (they read it when they start): replace them (aws autoscaling start-instance-refresh --auto-scaling-group-name $GROUP), wait for it to finish, then run this again")
 while IFS=$'\t' read -r code page response; do
   problems+=("its custom error response for $code (${page:-no page}, answering ${response:-$code}) would replace the gates' answers: remove it")
 done < <(jq -r '.CustomErrorResponses.Items[]? | select(((.ErrorCode == 403 or .ErrorCode == 503)
@@ -340,29 +367,32 @@ reserved=$(jq -r --arg names "$RESERVED_HEADERS" '($names | [splits("\\s+") | se
   "$WORK/site-origin.json")
 if [ -n "$reserved" ]; then
   problems+=("CloudFront adds $reserved to requests to $ORIGIN, which the gates set themselves or never send on: remove them from the origin (your origin must do without them)")
-elif jq -e '(.CustomHeaders.Quantity // 0) > 0' "$WORK/site-origin.json" >/dev/null; then
-  # the names the stack's upstream headers secret holds ("Name: value" lines; the values never leave its file)
-  : >"$WORK/upstream-names"
-  readable=1
-  if [ -n "$UPSTREAM_HEADERS" ]; then
-    if regional secretsmanager get-secret-value --secret-id "$UPSTREAM_HEADERS" --query SecretString --output text \
-      >"$WORK/upstream-headers" 2>/dev/null; then
-      sed -n 's/^[[:space:]]*\([^:[:space:]][^:]*\):.*/\1/p' "$WORK/upstream-headers" |
-        sed 's/[[:space:]]*$//' | tr 'A-Z_' 'a-z-' >"$WORK/upstream-names"
+else
+  # each header CloudFront adds for your origin, as the gates send it: its name and value's SHA-256 (values never shown)
+  absent=() different=()
+  count=$(jq '.CustomHeaders.Quantity // 0' "$WORK/site-origin.json")
+  i=-1
+  while [ $((i += 1)) -lt "$count" ]; do
+    name=$(jq -r --argjson i "$i" '.CustomHeaders.Items[$i].HeaderName' "$WORK/site-origin.json")
+    lower=$(tr 'A-Z' 'a-z' <<<"$name")
+    hash=$(jq -j --argjson i "$i" '.CustomHeaders.Items[$i].HeaderValue | sub("^\\s+"; "") | sub("\\s+$"; "")' \
+      "$WORK/site-origin.json" | sha256)
+    if grep -q -x -F "$lower $hash" "$WORK/loaded-headers"; then
+      continue
+    elif awk -v n="$lower" '$1 == n {found = 1} END {exit !found}' "$WORK/loaded-headers"; then
+      different+=("$name")
     else
-      readable=0
+      absent+=("$name")
     fi
-    rm -f "$WORK/upstream-headers"
+  done
+  if [ ${#absent[@]} -gt 0 ]; then
+    where="a secret, one \"Name: value\" line each, set as the stack's UpstreamHeadersSecretArn (deploy/aws/README.md)"
+    [ -z "$UPSTREAM_HEADERS" ] ||
+      where="the secret the stack's UpstreamHeadersSecretArn names, one \"Name: value\" line each, then replace the gates (aws autoscaling start-instance-refresh --auto-scaling-group-name $GROUP: they read it when they start)"
+    problems+=("CloudFront adds ${absent[*]} to requests to $ORIGIN, and the gates don't: put them in $where, then run this again")
   fi
-  absent=$(jq -r --rawfile names "$WORK/upstream-names" '($names | split("\n")) as $have
-    | [.CustomHeaders.Items[].HeaderName | select(ascii_downcase | gsub("_"; "-") as $n | $have | index($n) | not)]
-    | join(", ")' "$WORK/site-origin.json")
-  if [ "$readable" = 0 ]; then
-    notes+=("couldn't read the stack's upstream headers secret: make sure it holds $absent, as CloudFront adds them to requests to $ORIGIN")
-  elif [ -n "$absent" ]; then
-    where="the secret the stack's UpstreamHeadersSecretArn names"
-    [ -n "$UPSTREAM_HEADERS" ] || where="a secret, set as the stack's UpstreamHeadersSecretArn"
-    problems+=("CloudFront adds $absent to requests to $ORIGIN, and the gates would not: put them in $where, one \"Name: value\" line each (deploy/aws/README.md), then run this again")
+  if [ ${#different[@]} -gt 0 ]; then
+    problems+=("the gates send ${different[*]} with another value than CloudFront does for $ORIGIN: put the same in the stack's upstream headers secret, replace the gates (aws autoscaling start-instance-refresh --auto-scaling-group-name $GROUP), then run this again")
   fi
 fi
 read_timeout=$(jq -r '.CustomOriginConfig.OriginReadTimeout // .VpcOriginConfig.OriginReadTimeout // 30' "$WORK/site-origin.json")
@@ -371,9 +401,12 @@ if [ "$read_timeout" -gt "$GATE_UPSTREAM_SECONDS" ]; then
 fi
 # with UpstreamHost, the gates get your origin's name as Host: an install key then needs the stack's Domain to know the
 # site (only the key's first four characters are read)
+# with UpstreamHost, your origin gets its own name: from the gates, and from CloudFront when they can't be reached
+if [ -n "$UPSTREAM_HOST" ] && [ "$(tr 'A-Z' 'a-z' <<<"$UPSTREAM_HOST")" != "$(tr 'A-Z' 'a-z' <<<"$ORIGIN_DOMAIN")" ]; then
+  problems+=("the stack's UpstreamHost ($UPSTREAM_HOST) isn't $ORIGIN's name ($ORIGIN_DOMAIN), which CloudFront sends when the gates can't be reached: set UpstreamHost to $ORIGIN_DOMAIN")
+fi
 if [ -n "$UPSTREAM_HOST" ] && [ -z "$DOMAIN" ]; then
-  regional secretsmanager get-secret-value --secret-id "$KEY_SECRET_ARN" --query SecretString --output text \
-    >"$WORK/key" 2>/dev/null || : >"$WORK/key"
+  secret_value "$KEY_SECRET_ARN" >"$WORK/key" 2>/dev/null || : >"$WORK/key"
   kind=$(head -c 4 "$WORK/key")
   rm -f "$WORK/key"
   case "$kind" in
@@ -442,6 +475,23 @@ while IFS=$'\t' read -r path methods target; do
       fi
       continue ;;
   esac
+  # a cache policy with Host in its key sends your origin the visitor's Host too
+  cache_policy=$(jq -r '.CachePolicyId' "$WORK/behavior.json")
+  if [ "$own_name" = 1 ] && [ "$cache_policy" != "$CACHING_DISABLED" ]; then
+    if aws cloudfront get-cache-policy --id "$cache_policy" --output json >"$WORK/cache-policy.json" 2>/dev/null; then
+      if jq -e '.CachePolicy.CachePolicyConfig.ParametersInCacheKeyAndForwardedToOrigin.HeadersConfig
+          | .HeaderBehavior == "whitelist" and any(.Headers.Items[]?; ascii_downcase == "host")' \
+        "$WORK/cache-policy.json" >/dev/null; then
+        own_name=0
+      fi
+    else
+      notes+=("couldn't read behavior $path's cache policy $cache_policy: if it has Host in its key, your origin got the visitor's Host")
+    fi
+  fi
+  if [ "$target" = "$ORIGIN" ] && [ -n "$UPSTREAM_HOST" ] && [ "$own_name" = 0 ]; then
+    problems+=("behavior $path sends $ORIGIN the visitor's Host, and with the stack's UpstreamHost it would get $UPSTREAM_HOST: remove UpstreamHost from the stack and run with --site-host")
+    continue
+  fi
   if [ -z "$UPSTREAM_HOST" ] && [ "$own_name" = 1 ] && [ "$SITE_HOST" != 1 ]; then
     problems+=("behavior $path sends $ORIGIN its own name ($ORIGIN_DOMAIN) as Host, and the gates would send your site's: set the stack's UpstreamHost to $ORIGIN_DOMAIN (and Domain), or run with --site-host if $ORIGIN serves your site's own name too")
     continue
@@ -527,10 +577,6 @@ fi
 if same "$WORK/config.json" "$WORK/new.json"; then
   say "already attached: nothing to change"
 else
-  gate_check "the gates' check, before anything changes" || case $? in
-    2) say "the install key waits for its site: Stilebase proves it through your distribution, so once the gates are attached" ;;
-    *) die "the gates aren't ready (above): nothing changed" ;;
-  esac
   apply "Attach the gates to"
 fi
 UNDO="to undo it: $0 --detach --distribution $DISTRIBUTION --origin $ORIGIN"
@@ -544,6 +590,12 @@ UNDO="to undo it: $0 --detach --distribution $DISTRIBUTION --origin $ORIGIN"
 say "waiting for CloudFront to deploy the distribution…"
 aws cloudfront wait distribution-deployed --id "$DISTRIBUTION" ||
   die "CloudFront didn't finish deploying: run this again later to check ($UNDO)"
+if [ "$PRECHECK" = 2 ]; then # the key first: until Stilebase proves the site, every request passes
+  gate_check "the gates' check" || case $? in
+    2) die "the install key still waits for its site: Stilebase proves it within a few minutes (approve the site in Stilebase if it asks), then run this again to check; or $UNDO" ;;
+    *) die "the gates' check failed (above): fix it, or $UNDO" ;;
+  esac
+fi
 gate_check "the install check" "$CHECK_URL" || case $? in
   2) die "the install key still waits for its site: Stilebase proves it within a few minutes (approve the site in Stilebase if it asks), then run this again to check; or $UNDO" ;;
   *) die "the install check failed (above): fix it, or $UNDO" ;;

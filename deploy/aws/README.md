@@ -95,6 +95,9 @@ Two ways to install the same resources:
    (then `AllViewerExceptHostHeader`: your origin keeps getting its own name; with an install key (`sbi_…`), also set
    `Domain` to your site's: the script reads the key's first characters and stops without it), or run it
    with `--site-host` if your origin serves your site's own name too. An S3 origin always needs `UpstreamHost`.
+   `UpstreamHost` must be your origin's own name (CloudFront sends that when the gates can't be reached), and a
+   behavior that sent your origin the visitor's `Host` (`AllViewer`, or `Host` in its cache policy's key) keeps it:
+   no `UpstreamHost`, and `--site-host`.
 
    The gates' origin (`stilebase-gate-<your origin's id>`) is the stack's VPC origin with `X-Stilebase-Origin` set to
    the origin secret, one connection attempt (CloudFront would otherwise send a paid request twice), 2 seconds to
@@ -122,7 +125,8 @@ Two ways to install the same resources:
    those free, so attach that origin too, or change them.
 
    Before changing anything, it runs the gates' own check on one of them (Systems Manager: the key, Stilebase and
-   your origin reached), and stops while it fails; an install key still waiting for its site doesn't stop it (Stilebase
+   your origin reached, and fingerprints of the origin secret and headers the gate started with), and stops while it
+   fails or while the gates didn't start with the origin secret CloudFront will send; an install key still waiting for its site doesn't stop it (Stilebase
    proves the site through your distribution, so only once the gates are attached). After the change, with `--check-url`, it waits for CloudFront to
    deploy and runs the install check on a gate; if that fails, it prints the `--detach` command that undoes it. To
    run the check yourself on an instance (Session Manager):
@@ -146,7 +150,8 @@ Two ways to install the same resources:
 
    The gates read it when they start: setting it on the stack replaces them; after changing its value, replace them
    yourself (`aws autoscaling start-instance-refresh --auto-scaling-group-name <GroupName>`). The script checks that
-   the secret names every custom header your distribution adds for your origin (it never shows their values).
+   the gates started with every custom header your distribution adds for your origin, with the same value (a gate
+   shows it only the values' SHA-256).
 
    No WAF rule in front that blocks AI agents before the gates: nothing would be left to charge.
 

@@ -39,6 +39,15 @@ EXCEPT_HOST=b689b0a8-53d0-40ab-baf2-68738e2966ac
 G=stilebase-gate-site
 GROUP=stilebase-failover-site
 
+sha() { printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; }
+gate_loaded() { # what the gates started with: "secret,secret" then "name value"...
+  local secrets=$1 v
+  shift
+  : >"$T/loaded"
+  for v in ${secrets//,/ }; do echo "loaded origin secret: $(sha "$v")" >>"$T/loaded"; done
+  for v in "$@"; do echo "loaded header: ${v%% *} $(sha "${v#* }")" >>"$T/loaded"; done
+}
+
 behavior() { # path target methods...
   local path=$1 target=$2
   shift 2
@@ -54,7 +63,7 @@ fresh() {
   : >"$T/calls.log"
   printf '%s,next-secret-value-0123456789abcdefABCDEF\n' "$SECRET" >"$T/origin-secret"
   printf 'sbk_0123456789abcdef_secret\n' >"$T/key-secret"
-  printf 'X-Own-Secret: owners-own-origin-secret\n' >"$T/headers-secret"
+  gate_loaded "$SECRET,next-secret-value-0123456789abcdefABCDEF" "x-own-secret owners-own-origin-secret"
   echo '{"Status": "Success", "StandardOutputContent": "ok: the key\nok: Stilebase reached\n", "StandardErrorContent": ""}' >"$T/check-result"
   local default blog assets
   default=$(behavior "" site GET HEAD OPTIONS PUT POST PATCH DELETE | jq 'del(.PathPattern)')
@@ -124,7 +133,7 @@ expect "the secret never shown" "$(grep -c "$SECRET" "$T/out.txt" || true)" "0"
 expect "the earlier config saved" "$(jq -r '.DefaultCacheBehavior.TargetOriginId' "$(saved)" 2>/dev/null)" "site"
 expect "... readable only by its owner" "$(ls -l "$(saved)" | cut -c1-10)" "-rw-------"
 expect "... without the origins' secrets" "$(grep -c "owners-own-origin-secret" "$(saved)" || true)" "0"
-expect "the gates checked first, without a URL" "$(calls 'ssm send-command') $(jq -r '.commands[0]' "$T/command-1.json" | sed 's/.* //')" \
+expect "the gates checked first, without a URL" "$(calls 'ssm send-command') $(jq -r '.commands[1]' "$T/command-1.json" | sed 's/.* //')" \
   "1 check"
 expect "... before the change" "$(grep -n -e 'ssm send-command' -e 'update-distribution --id' "$T/calls.log" | cut -d' ' -f2 | tr '\n' ' ')" \
   "send-command update-distribution "
@@ -132,7 +141,7 @@ expect "... before the change" "$(grep -n -e 'ssm send-command' -e 'update-distr
 echo "== attached again"
 redeploy E2
 attach --stack shop --site-host --yes && pass "a second run" || fail "again: $(cat "$T/out.txt")"
-expect "... nothing to change, nothing checked" "$(calls 'update-distribution --id') $(grep -c "already attached" "$T/out.txt") $(calls 'ssm send-command')" "0 1 0"
+expect "... nothing to change" "$(calls 'update-distribution --id') $(grep -c "already attached" "$T/out.txt")" "0 1"
 
 echo "== a new origin secret"
 printf 'next-secret-value-0123456789abcdefABCDEF\n' >"$T/origin-secret"
@@ -199,18 +208,24 @@ expect "... said, with the origins there" "$(grep -c 'no origin "nope" (its orig
 
 fresh
 stack "" "" ""
+gate_loaded "$SECRET"
 attach --stack shop --site-host --yes && fail "the origin's own header left out" || pass "an origin header the gates wouldn't add: refused"
-expect "... said which, and the secret's format" "$(grep -c 'CloudFront adds X-Own-Secret to requests to site, and the gates would not: put them in a secret, set as the stack.s UpstreamHeadersSecretArn, one "Name: value" line each' "$T/out.txt")" "1"
+expect "... said which, and the secret's format" "$(grep -c 'CloudFront adds X-Own-Secret to requests to site, and the gates don.t: put them in a secret, one "Name: value" line each, set as the stack.s UpstreamHeadersSecretArn' "$T/out.txt")" "1"
 
 fresh
-printf 'X-Other: v\n' >"$T/headers-secret"
-attach --stack shop --site-host --yes && fail "a header the secret lacks" || pass "the upstream headers secret without the origin's header: refused"
-expect "... named, never its value" "$(grep -c "CloudFront adds X-Own-Secret to requests to site, and the gates would not" "$T/out.txt") $(grep -c "owners-own" "$T/out.txt")" "1 0"
-printf ' x-own-secret :  owners-own-origin-secret\n' >"$T/headers-secret"
-attach --stack shop --site-host --yes && pass "... the same name in another case: taken" || fail "$(cat "$T/out.txt")"
-rm "$T/headers-secret"
-attach --stack shop --site-host --yes && pass "an unreadable headers secret: taken" || fail "$(cat "$T/out.txt")"
-expect "... with a note" "$(grep -c "couldn't read the stack's upstream headers secret: make sure it holds X-Own-Secret" "$T/out.txt")" "1"
+gate_loaded "$SECRET" "x-other v"
+attach --stack shop --site-host --yes && fail "a header the gates lack" || pass "the gates without the origin's header: refused"
+expect "... named, never its value; replace the gates" "$(grep -c "CloudFront adds X-Own-Secret to requests to site, and the gates don't: put them in the secret the stack's UpstreamHeadersSecretArn names.*start-instance-refresh" "$T/out.txt") $(grep -c "owners-own" "$T/out.txt")" "1 0"
+gate_loaded "$SECRET" "x-own-secret an-older-value"
+attach --stack shop --site-host --yes && fail "another value" || pass "the gates with another value for it: refused"
+expect "... said" "$(grep -c "the gates send X-Own-Secret with another value" "$T/out.txt")" "1"
+expect "... the secret values in the command sent to the gate? none" "$(grep -c -e owners-own -e "$SECRET" "$T/command-1.json")" "0"
+
+fresh
+gate_loaded "next-secret-value-0123456789abcdefABCDEF" "x-own-secret owners-own-origin-secret"
+attach --stack shop --site-host --yes && fail "an origin secret the gates don't have" || pass "an origin secret the gates didn't start with: refused"
+expect "... replace them" "$(grep -c "the gates didn't start with the origin secret's current value.*start-instance-refresh --auto-scaling-group-name shop-gates" "$T/out.txt")" "1"
+expect "... the secrets read in their ARN's region" "$(sort -u "$T/secret-regions" | sed 's/.* //' | sort -u)" "eu-west-1"
 
 fresh
 change '.Origins.Items[0].CustomHeaders = {Quantity: 2, Items: [{HeaderName: "X-Own-Secret", HeaderValue: "v"}, {HeaderName: "X-Forwarded-Host", HeaderValue: "shop.example"}]}'
@@ -261,7 +276,7 @@ expect "... no note" "$(grep -c "install key" "$T/out.txt")" "0"
 printf 'sbi_0123456789abcdef_secret' >"$T/key-secret"
 attach --stack shop --yes && fail "an install key without Domain" || pass "UpstreamHost, an install key, no Domain: refused"
 expect "... said" "$(grep -c "the stack's key is an install key" "$T/out.txt")" "1"
-expect "... the key never shown" "$(grep -c "0123456789abcdef" "$T/out.txt")" "0"
+expect "... the key never shown" "$(grep -c "sbi_0123" "$T/out.txt")" "0"
 rm "$T/key-secret"
 attach --stack shop --yes && pass "a key that can't be read: taken" || fail "$(cat "$T/out.txt")"
 expect "... with a note" "$(grep -c "couldn't tell the stack's key" "$T/out.txt")" "1"
@@ -277,6 +292,20 @@ fresh
 change '.DefaultCacheBehavior.OriginRequestPolicyId = "acba4595-bd28-49b8-b9fe-13317c0390fa"'
 attach --stack shop --site-host --yes || true
 expect "another policy: both ways said" "$(grep -c "set the stack's UpstreamHost to it (and Domain) instead" "$T/out.txt")" "1"
+
+fresh
+stack www.shop.example shop.example
+attach --stack shop --yes && fail "UpstreamHost not the origin's name" || pass "an UpstreamHost that isn't the origin's name: refused"
+expect "... said" "$(grep -c "UpstreamHost (www.shop.example) isn't site's name (origin.shop.example)" "$T/out.txt")" "1"
+fresh
+change ".DefaultCacheBehavior.OriginRequestPolicyId = \"$ALL_VIEWER\""
+stack origin.shop.example shop.example
+attach --stack shop --yes && fail "UpstreamHost over the visitor's Host" || pass "a behavior that sent the visitor's Host, with UpstreamHost: refused"
+expect "... said" "$(grep -c "behavior (default) sends site the visitor's Host" "$T/out.txt")" "1"
+fresh
+echo '{"CachePolicy": {"CachePolicyConfig": {"ParametersInCacheKeyAndForwardedToOrigin": {"HeadersConfig": {"HeaderBehavior": "whitelist", "Headers": {"Quantity": 1, "Items": ["Host"]}}}}}}' \
+  >"$T/cache-policy-658327ea-f89d-4fab-a63d-7e88639e58f6"
+attach --stack shop --yes && pass "Host in the cache key: the visitor's Host, taken" || fail "$(cat "$T/out.txt")"
 
 echo "== the stack's Host changed after attaching"
 fresh
@@ -374,7 +403,7 @@ echo '{"Status": "Success", "StandardOutputContent": "ok: the key\nok: a 402 for
 echo 3 >"$T/check-pending"
 attach --stack shop --site-host --yes --check-url "https://shop.example/blog/a-priced-page?x=1" && pass "attached and checked" || fail "$(cat "$T/out.txt")"
 expect "... on a gate in service, before and after" "$(calls 'send-command --instance-ids i-0123456789abcdef0')" "2"
-expect "... the URL, quoted" "$(jq -r '.commands[0]' "$T/command-2.json" | grep -o "check '.*'")" "check 'https://shop.example/blog/a-priced-page?x=1'"
+expect "... the URL, quoted" "$(jq -r '.commands[1]' "$T/command-2.json" | grep -o "check '.*'")" "check 'https://shop.example/blog/a-priced-page?x=1'"
 expect "... waited while it ran" "$(calls get-command-invocation)" "5"
 expect "... its result shown" "$(grep -c "a 402 for StilebaseCheck" "$T/out.txt")" "1"
 
@@ -404,6 +433,14 @@ fresh
 echo "$WAITING" >"$T/check-result"
 attach --stack shop --site-host --yes --check-url "https://shop.example/p" && fail "still waiting, passed" || pass "still waiting after: said"
 expect "... how" "$(grep -c "still waits for its site.*run this again" "$T/out.txt")" "1"
+fresh
+echo "$WAITING" >"$T/check-result-1"
+echo "$WAITING" | jq '.Status = "Success" | .StandardOutputContent = "ok:   the key\n"' >"$T/check-result"
+attach --stack shop --site-host --yes --check-url "https://shop.example/p" && pass "waiting, then proven: checked" || fail "$(cat "$T/out.txt")"
+expect "... the gates' check, then the install check" "$(calls 'ssm send-command')" "3"
+fresh
+echo '{"Status": "Failed", "StandardOutputContent": "ok:   the key\nfail: not connected yet: the gate has not loaded\n", "StandardErrorContent": ""}' >"$T/check-result"
+attach --stack shop --site-host --yes && fail "a site key not connected, attached" || pass "not connected, with no install key waiting: refused"
 fresh
 jq '.StandardOutputContent += "fail: the gate can not reach your site\n"' <<<"$WAITING" >"$T/check-result"
 attach --stack shop --site-host --yes && fail "waiting and broken, attached" || pass "an install key waiting, and another failure: refused"

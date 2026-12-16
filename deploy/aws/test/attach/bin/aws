@@ -37,10 +37,13 @@ case "$1 $2" in
   "cloudformation describe-stacks")
     [ -e "$T/stack.json" ] || { echo "Stack does not exist" >&2; exit 254; }
     cat "$T/stack.json" ;;
+  "cloudfront get-cache-policy")
+    cat "$T/cache-policy-$(arg --id "$@")" 2>/dev/null ||
+      echo '{"CachePolicy": {"CachePolicyConfig": {"ParametersInCacheKeyAndForwardedToOrigin": {"HeadersConfig": {"HeaderBehavior": "none"}}}}}' ;;
   "secretsmanager get-secret-value")
+    echo "$(arg --secret-id "$@") $(arg --region "$@")" >>"$T/secret-regions"
     case "$(arg --secret-id "$@")" in
       *key*) cat "$T/key-secret" 2>/dev/null || { echo "AccessDenied" >&2; exit 254; } ;;
-      *headers*) cat "$T/headers-secret" 2>/dev/null || { echo "AccessDenied" >&2; exit 254; } ;;
       *) cat "$T/origin-secret" ;;
     esac ;;
   "autoscaling describe-auto-scaling-groups") cat "$T/instance" 2>/dev/null || echo i-0123456789abcdef0 ;;
@@ -60,7 +63,9 @@ case "$1 $2" in
       echo '{"Status": "InProgress", "StandardOutputContent": "", "StandardErrorContent": ""}'
     else # the nth check's result, or every check's
       n=$(cat "$T/check-count")
-      cat "$T/check-result-$n" 2>/dev/null || cat "$T/check-result"
+      # what the gate loaded ($T/loaded: its "loaded …" lines) before the check's own output
+      { cat "$T/check-result-$n" 2>/dev/null || cat "$T/check-result"; } |
+        jq --rawfile loaded "$T/loaded" '.StandardOutputContent = $loaded + .StandardOutputContent' 
     fi ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
