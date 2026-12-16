@@ -51,7 +51,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - run: shellcheck -S warning deploy/aws/instance/gate-instance.sh deploy/aws/instance/test/*.sh deploy/aws/instance/test/bin/*
+      - run: shellcheck -S warning deploy/aws/instance/gate-instance.sh deploy/aws/instance/test/*.sh deploy/aws/instance/test/bin/* deploy/aws/attach.sh deploy/aws/test/attach/run.sh deploy/aws/test/attach/bin/*
+      - run: deploy/aws/test/attach/run.sh
       - name: The CloudFormation template is current, and valid
         run: |
           pip install --quiet pyyaml==6.0.3 cfn-lint==1.38.0

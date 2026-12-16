@@ -8,6 +8,14 @@ What's known and not yet done, each with why it waits. Review findings that aren
 Released: `v0.1.1` (`v0.1.0` before it; the release workflow first ran on `v0.1.0-rc.1`; the image is public on `ghcr.io/stilebase/gate`).
 Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, CloudFront).
 
+**The AWS install, on a real distribution** (a test account, before the CloudFront install is offered):
+- Failover when no gate can be reached. A review read AWS's documentation as failing over on a failure to *connect*
+  only when `503` is a failover code; an earlier trial on CloudFront failed over with `[502, 504]` for a stopped gate
+  and a dropped connection. Try again with the gates' instances terminated, the load balancer's targets gone, and a
+  connection timeout, before deciding on `503` (which would also send the gates' own paid `503`s to the origin).
+- `attach.sh` end to end: an install key enrolling through the distribution, the fingerprints of what the gates
+  started with, `--skip`, detach.
+
 ## Still to build (each in its own pull request)
 
 - **Capture** (SPEC section 9, AgentView): ignored until then, as SPEC allows.

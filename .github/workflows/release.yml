@@ -70,6 +70,7 @@ jobs:
           pip install --quiet pyyaml==6.0.3 cfn-lint==1.38.0
           python3 deploy/aws/cloudformation/build.py --check
           cfn-lint deploy/aws/cloudformation/gate.yaml
+      - run: deploy/aws/test/attach/run.sh
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_wrapper: false

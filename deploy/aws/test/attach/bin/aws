@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# A stand-in for the AWS CLI for attach.sh's test: answers from the files in $T, and logs every call to $T/calls.log.
+set -euo pipefail
+echo "$*" >>"$T/calls.log"
+
+arg() { # the value after a flag
+  local flag=$1
+  shift
+  while [ $# -gt 0 ]; do
+    [ "$1" != "$flag" ] || { echo "${2:-}"; return 0; }
+    shift
+  done
+}
+
+[ "$1" != --version ] || { echo "aws-cli/2.34.0 Python/3.13.7 Linux/6 exe/x86_64"; exit 0; }
+if [ "$1 $2 ${3:-}" = "cloudfront update-distribution --generate-cli-skeleton" ]; then
+  # the fields attach.sh knows, less those in $CLI_LACKS (an older CLI)
+  awk '/^CLOUDFRONT_FIELDS="/ {on = 1; sub(/^CLOUDFRONT_FIELDS="/, "")} on {line = $0; sub(/".*/, "", line); print line} /"$/ && on {on = 0}' \
+    "$(dirname "$0")/../../../attach.sh" | tr ' ' '\n' | grep -v -x -F -e "${CLI_LACKS:-}" -e '' |
+    jq -R -n '{DistributionConfig: ([inputs | {(.): ""}] | add)}'
+  exit 0
+fi
+
+case "$1 $2" in
+  "cloudfront get-distribution") echo "arn:aws:cloudfront::111122223333:distribution/E2ABCDEF123" ;;
+  "cloudfront list-tags-for-resource") cat "$T/tag" 2>/dev/null || echo None ;;
+  "cloudfront get-distribution-config")
+    [ -e "$T/distribution.json" ] || { echo "NoSuchDistribution" >&2; exit 254; }
+    cat "$T/distribution.json" ;;
+  "cloudfront update-distribution")
+    [ "$(arg --if-match "$@")" = "$(jq -r .ETag "$T/distribution.json")" ] || { echo "PreconditionFailed" >&2; exit 254; }
+    if [ -e "$T/refuse-update" ]; then cat "$T/refuse-update" >&2; exit 254; fi
+    file=$(arg --distribution-config "$@")
+    cp "${file#file://}" "$T/updated.json"
+    jq -n --slurpfile c "$T/updated.json" '{ETag: "E2", Distribution: {DistributionConfig: $c[0]}}' ;;
+  "cloudfront wait") ;;
+  "cloudformation describe-stacks")
+    [ -e "$T/stack.json" ] || { echo "Stack does not exist" >&2; exit 254; }
+    cat "$T/stack.json" ;;
+  "cloudfront get-cache-policy")
+    cat "$T/cache-policy-$(arg --id "$@")" 2>/dev/null ||
+      echo '{"CachePolicy": {"CachePolicyConfig": {"ParametersInCacheKeyAndForwardedToOrigin": {"HeadersConfig": {"HeaderBehavior": "none"}}}}}' ;;
+  "secretsmanager get-secret-value")
+    echo "$(arg --secret-id "$@") $(arg --region "$@")" >>"$T/secret-regions"
+    case "$(arg --secret-id "$@")" in
+      *key*) cat "$T/key-secret" 2>/dev/null || { echo "AccessDenied" >&2; exit 254; } ;;
+      *) cat "$T/origin-secret" ;;
+    esac ;;
+  "autoscaling describe-auto-scaling-groups") cat "$T/instance" 2>/dev/null || echo i-0123456789abcdef0 ;;
+  "ssm send-command")
+    file=$(arg --parameters "$@")
+    cp "${file#file://}" "$T/command.json"
+    n=$(($(cat "$T/check-count" 2>/dev/null || echo 0) + 1))
+    echo "$n" >"$T/check-count"
+    cp "$T/command.json" "$T/command-$n.json"
+    echo "cmd-$n" ;;
+  "ssm wait") ;;
+  "ssm get-command-invocation")
+    # /work/check-pending: how many times it's still running
+    left=$(cat "$T/check-pending" 2>/dev/null || echo 0)
+    if [ "$left" -gt 0 ]; then
+      echo $((left - 1)) >"$T/check-pending"
+      echo '{"Status": "InProgress", "StandardOutputContent": "", "StandardErrorContent": ""}'
+    else # the nth check's result, or every check's
+      n=$(cat "$T/check-count")
+      # what the gate loaded ($T/loaded: its "loaded …" lines) before the check's own output
+      { cat "$T/check-result-$n" 2>/dev/null || cat "$T/check-result"; } |
+        jq --rawfile loaded "$T/loaded" '.StandardOutputContent = $loaded + .StandardOutputContent' 
+    fi ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
