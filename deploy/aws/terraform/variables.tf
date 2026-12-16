@@ -9,13 +9,18 @@ variable "name" {
 }
 
 variable "gate_sha256" {
-  description = "The SHA-256 of the release's arm64 binary, to check the download against. Empty: the release's own .sha256 file is used."
+  description = "The SHA-256 of this release's arm64 binary (stilebase-gate-<version>-linux-aarch64.sha256 on its release page): every gate checks its download against it"
+  type        = string
+  validation {
+    condition     = can(regex("^[0-9a-f]{64}$", var.gate_sha256))
+    error_message = "64 lowercase hex digits."
+  }
+}
+
+variable "key_secret_arn" {
+  description = "Optional: a Secrets Manager secret you made, holding your Stilebase key (recommended: it outlives this module's resources). Empty: the module makes one for you to fill."
   type        = string
   default     = ""
-  validation {
-    condition     = can(regex("^([0-9a-f]{64})?$", var.gate_sha256))
-    error_message = "64 lowercase hex digits, or empty."
-  }
 }
 
 variable "upstream" {

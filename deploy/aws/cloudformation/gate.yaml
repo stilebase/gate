@@ -330,7 +330,7 @@ Resources:
               UPSTREAM_TLS_NAME=${UpstreamTlsName}\nUPSTREAM_HEADERS_SECRET_ARN=${UpstreamHeadersSecretArn}\nDOMAIN=${Domain}\n\
               API_URL=${ApiUrl}\nSETTINGS\nscript=$(mktemp)\ncurl -sSfL --retry 5 --retry-all-errors -m 60 -o \"$script\"\
               \ \\\n  https://raw.githubusercontent.com/stilebase/gate/v0.1.3/deploy/aws/instance/gate-instance.sh\necho \"\
-              15473a460d618c1b015809e52cc916eb3149f2ab8a6f6f40995f57dde788c69a  $script\" | sha256sum -c -\nexec bash \"$script\"\
+              c67e5d181493012ad4ab56f9c56d6e0e72ff895bcd637c5f2e8b1d13af588ecb  $script\" | sha256sum -c -\nexec bash \"$script\"\
               \ boot\n"
         TagSpecifications:
         - ResourceType: instance

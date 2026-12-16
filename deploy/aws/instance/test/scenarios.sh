@@ -62,15 +62,10 @@ expect "... its termination handled all the same: the timers enabled first" \
   "$(calls 'enable --now stilebase-gate-on-terminate.timer')" "1"
 expect "... never CloudFormation's FAILURE (its replacement may boot)" "$(calls 'signal-resource')" "0"
 
-echo "== no SHA-256 given: the release's own"
+echo "== no SHA-256 given"
 stack ""
-echo "$(printf '0%.0s' {1..64})  stilebase-gate-9.9.9-linux-$arch" >"/work/releases/v9.9.9/stilebase-gate-9.9.9-linux-$arch.sha256"
-$SCRIPT boot 2>/dev/null && fail "booted against a .sha256 that doesn't match" || pass "a .sha256 that doesn't match: refused"
-echo "$sha  stilebase-gate-9.9.9-linux-$arch" >"/work/releases/v9.9.9/stilebase-gate-9.9.9-linux-$arch.sha256"
-stack ""
-$SCRIPT boot 2>/work/out.txt && pass "the release's .sha256: booted" || fail "the release's .sha256: $(cat /work/out.txt)"
-systemctl stop stilebase-gate.service
-rm -f /var/lib/stilebase-gate/launched /usr/local/bin/stilebase-gate /etc/stilebase-gate/gate.env
+$SCRIPT boot 2>/work/out.txt && fail "booted without a SHA-256" || pass "refused"
+expect "... said" "$(grep -c "GATE_SHA256 is missing" /work/out.txt)" "1"
 
 echo "== a secret read throttled once"
 stack "$sha"

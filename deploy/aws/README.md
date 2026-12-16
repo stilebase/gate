@@ -15,9 +15,8 @@ Two ways to install the same resources:
 - **CloudFormation:** each release's own template, `stilebase-gate-<version>-aws.yaml` on its release page, pinned to
   that release's binary and its SHA-256. (`cloudformation/gate.yaml` here is its source: never deploy it.)
 - **Terraform:** the module in `terraform/`, at the release's tag:
-  `source = "git::https://github.com/stilebase/gate.git//deploy/aws/terraform?ref=v<version>"`. Set `gate_sha256`
-  to the release's arm64 SHA-256 (on its release page): without it, the download is checked only against the
-  release's own `.sha256` file.
+  `source = "git::https://github.com/stilebase/gate.git//deploy/aws/terraform?ref=v<version>"`, with `gate_sha256`
+  the release's arm64 SHA-256 (on its release page): every gate checks its download against it.
 
 ## Before you start
 
@@ -56,7 +55,9 @@ Two ways to install the same resources:
    aws secretsmanager put-secret-value --secret-id <KeySecretArn> --secret-string 'sbk_…'
    ```
 
-   The gates read it within a minute; until then, every request passes.
+   The gates read it within a minute; until then, every request passes. With Terraform, prefer a secret you make
+   yourself (`key_secret_arn`): one the module makes is new, and blank, whenever it's replaced (renaming the
+   install), and the gates then pass every request until the key is put back.
 3. **Connect your distribution.** On the behaviors serving your pages: an origin for the VPC origin (its id is an
    output), with a custom header `X-Stilebase-Origin` holding the origin secret, an origin request policy that sends
    `CloudFront-Viewer-Address`, and caching disabled for the gated pages. For read-only behaviors, an origin group
@@ -70,13 +71,14 @@ Two ways to install the same resources:
 
 ## Upgrading, resizing
 
-- **CloudFormation:** update the stack with the new release's template (or new sizes). The gates are replaced one at
-  a time, the group keeping its size; each new gate signals it's up, and one that doesn't within 15 minutes rolls the
-  update back. Scaling waits meanwhile. To roll back on the alarms too, give the update the stack's
+- **CloudFormation:** update the stack with the new release's template (or new sizes), at a quiet time. The gates are
+  replaced one at a time; each new gate signals once the load balancer serves through it, and one that doesn't within
+  15 minutes rolls the update back. Scaling waits meanwhile, and with more gates running than the fewest, each old one
+  stops before its replacement starts: one gate fewer at a time. To roll back on the alarms too, give the update the stack's
   `RollbackAlarms` output as rollback triggers (`--rollback-configuration`); never the `Undecided` alarm, which a
   Stilebase outage would set off.
-- **Terraform:** take the module at the new release's tag. A new launch template replaces the gates a few at a time,
-  new ones first, and rolls back on the alarms.
+- **Terraform:** take the module at the new release's tag (and its `gate_sha256`). A new launch template replaces a
+  third of the gates at a time, new ones first, each counted healthy after 5 minutes, and rolls back on the alarms.
 
 ## Removing
 

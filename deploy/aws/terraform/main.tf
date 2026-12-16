@@ -21,17 +21,21 @@ locals {
   image_id     = var.image_id != "" ? var.image_id : nonsensitive(data.aws_ssm_parameter.image[0].value)
   # the owner's secret as given, with or without Secrets Manager's random suffix
   secrets = compact([
-    aws_secretsmanager_secret.key.arn,
+    local.key_secret_arn,
     aws_secretsmanager_secret.origin.arn,
     var.upstream_headers_secret_arn == "" ? "" : "${var.upstream_headers_secret_arn}*",
   ])
   # every range of the VPC (subnets may be in a secondary one)
-  vpc_cidrs = [for association in data.aws_vpc.gates.cidr_block_associations : association.cidr_block]
+  vpc_cidrs      = [for association in data.aws_vpc.gates.cidr_block_associations : association.cidr_block]
+  key_secret_arn = var.key_secret_arn != "" ? var.key_secret_arn : aws_secretsmanager_secret.key[0].arn
   # the group's name is fixed, so the alarms (which name it) and its own instance refresh (which names them) meet
   group = "${var.name}-gates"
 }
 
+# The owner's key, outside Terraform once put in. A new secret (a renamed install, a replacement) starts blank, and the
+# gates then pass every request until the key is put back in it: a secret the owner made (key_secret_arn) never is.
 resource "aws_secretsmanager_secret" "key" {
+  count       = var.key_secret_arn == "" ? 1 : 0
   name_prefix = "${var.name}-key-"
   description = "The Stilebase key of the gates of ${var.name}: put yours in it"
   tags        = var.tags
@@ -39,7 +43,8 @@ resource "aws_secretsmanager_secret" "key" {
 
 # blank until the owner puts their key in (a blank secret reads as no key: every request passes); never changed back
 resource "aws_secretsmanager_secret_version" "key" {
-  secret_id     = aws_secretsmanager_secret.key.id
+  count         = var.key_secret_arn == "" ? 1 : 0
+  secret_id     = aws_secretsmanager_secret.key[0].id
   secret_string = " "
   lifecycle {
     ignore_changes = [secret_string]
@@ -237,7 +242,7 @@ resource "aws_launch_template" "gates" {
     gate_sha256                 = var.gate_sha256
     region                      = data.aws_region.current.region
     namespace                   = local.namespace
-    key_secret_arn              = aws_secretsmanager_secret.key.arn
+    key_secret_arn              = local.key_secret_arn
     origin_secret_arn           = aws_secretsmanager_secret.origin.arn
     upstream                    = var.upstream
     upstream_host               = var.upstream_host
@@ -288,10 +293,12 @@ resource "aws_autoscaling_group" "gates" {
   # rolls back when the alarms go off
   instance_refresh {
     strategy = "Rolling"
+    # a third of the gates at a time (at least one), new ones first; each counted healthy only after 5 minutes, past
+    # the load balancer's own registration and checks, before the old ones it replaces are drained
     preferences {
       min_healthy_percentage = 100
-      max_healthy_percentage = 200
-      instance_warmup        = 120
+      max_healthy_percentage = 133
+      instance_warmup        = 300
       auto_rollback          = true
       alarm_specification {
         # never the Undecided alarm: a Stilebase outage must not roll back a good release

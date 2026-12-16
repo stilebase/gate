@@ -370,8 +370,10 @@ def template(version: str, sha256: str) -> dict:
             "Type": "AWS::AutoScaling::AutoScalingGroup",
             "CreationPolicy": {"ResourceSignal": {"Count": ref("MinSize"), "Timeout": "PT15M"}},
             # an update (a new release's template, another size) replaces the gates one at a time in the same group,
-            # keeping its size (scaled out or not), each new gate signalling it's up; a gate that doesn't within 15
-            # minutes rolls the update back. Scaling and replacements wait meanwhile: only the update's gates signal.
+            # each new gate signalling once the load balancer serves through it; a gate that doesn't within 15 minutes
+            # rolls the update back. Scaling waits meanwhile (only the update's gates signal), and with more gates
+            # than MinSize, each is stopped before its replacement starts: one gate fewer at a time (CloudFormation
+            # keeps only MinInstancesInService): update at a quiet time.
             "UpdatePolicy": {
                 "AutoScalingRollingUpdate": {
                     "MaxBatchSize": 1,

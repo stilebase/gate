@@ -14,8 +14,7 @@
 # The settings come from /etc/stilebase-gate/stack.env (the stack writes it; KEY=value lines, no secrets):
 #
 #   GATE_VERSION         the release (0.2.0)
-#   GATE_SHA256          the SHA-256 of that release's binary for this instance's architecture (empty: the release's
-#                        own .sha256 file, which only checks the download arrived whole)
+#   GATE_SHA256          the SHA-256 of that release's binary for this instance's architecture
 #   AWS_REGION           the stack's region
 #   ASG_NAME             optional: the auto scaling group (looked up from the instance otherwise)
 #   LAUNCH_HOOK          the launch lifecycle hook's name (empty: none)
@@ -179,9 +178,6 @@ install_binary() {
     return 1
   fi
   local want=${GATE_SHA256,,}
-  if [ -z "$want" ]; then
-    want=$(curl -sSfL --retry 5 --retry-all-errors -m 30 "$url.sha256" | cut -d' ' -f1) || want=""
-  fi
   if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]] || [ "$(sha256sum "$tmp" | cut -d' ' -f1)" != "$want" ]; then
     rm -f "$tmp"
     log "the binary from $url doesn't match GATE_SHA256: not installed"
@@ -351,7 +347,7 @@ boot() {
   dirs
   # the group first: a boot failing on what follows can then abandon its launch
   ASG_NAME=$(group_name)
-  require GATE_VERSION AWS_REGION KEY_SECRET_ARN ORIGIN_SECRET_ARN UPSTREAM
+  require GATE_VERSION GATE_SHA256 AWS_REGION KEY_SECRET_ARN ORIGIN_SECRET_ARN UPSTREAM
   [ -z "$CFN_STACK" ] || require CFN_RESOURCE
   # the launch hook's heartbeat renewed while the boot lasts (an address held by a draining instance, a slow
   # download), never past its limit or the boot itself

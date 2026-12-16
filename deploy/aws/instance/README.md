@@ -8,8 +8,7 @@ CloudFormation template or the Terraform module) writes `/etc/stilebase-gate/sta
 
 0. Looks up its group (a group CloudFormation replaces on an update has a new name), then enables its timers, so an
    instance whose boot fails is terminated like any other.
-1. Downloads the release's binary for its architecture and installs it only if its SHA-256 is the stack's (or, when
-   the stack gives none, the release's own `.sha256`). The instance is in a private subnet: its requests, to your
+1. Downloads the release's binary for its architecture and installs it only if its SHA-256 is the stack's. The instance is in a private subnet: its requests, to your
    site too, leave through your NAT gateway, whose address is the one your site's allow-list holds.
 2. Writes the gate's settings (`/etc/stilebase-gate/gate.env`, readable by root only): the site, the key's secret
    (the gate reads the key itself, `STILEBASE_KEY_SECRET_ARN`), the origin secrets CloudFront sends (read from their

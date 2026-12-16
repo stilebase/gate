@@ -5,7 +5,7 @@ output "vpc_origin_id" {
 
 output "key_secret_arn" {
   description = "Put your Stilebase key in this secret"
-  value       = aws_secretsmanager_secret.key.arn
+  value       = local.key_secret_arn
 }
 
 output "origin_secret_arn" {
