@@ -1,0 +1,521 @@
+"""Writes gate.yaml, the AWS install's CloudFormation template (deploy/aws/README.md).
+
+    python3 deploy/aws/cloudformation/build.py                  the repository's copy (the version in Cargo.toml,
+                                                                no binary checksum: the release's own fills it)
+    python3 deploy/aws/cloudformation/build.py --check          fails when gate.yaml isn't what this writes (CI)
+    python3 deploy/aws/cloudformation/build.py --sha256 <hex> --out <file>
+                                                                a release's template: its binary's SHA-256 (arm64)
+
+A template belongs to one release: it pins that release's binary and instance script. Upgrading is a stack update
+with the new release's template.
+"""
+
+import argparse
+import hashlib
+import pathlib
+import re
+import sys
+
+import yaml
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+SCRIPT = ROOT / "deploy/aws/instance/gate-instance.sh"
+NAMESPACE = "Stilebase/Gate"
+GROUP = "Gates"  # the group's logical id: instances signal it
+INSTANCE_TYPES = [
+    f"{family}.{size}"
+    for family in ("t4g", "c7g", "m7g")
+    for size in ("small", "medium", "large", "xlarge", "2xlarge")
+    if not (family != "t4g" and size in ("small",))
+]
+HOST = r"^$|^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$"
+SECRET_ARN = r"^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$"
+
+
+def ref(name: str) -> dict:
+    return {"Ref": name}
+
+
+def sub(text: str) -> dict:
+    return {"Fn::Sub": text}
+
+
+def att(name: str, attribute: str) -> dict:
+    return {"Fn::GetAtt": [name, attribute]}
+
+
+def if_(condition: str, yes, no) -> dict:
+    return {"Fn::If": [condition, yes, no]}
+
+
+NO = ref("AWS::NoValue")
+
+
+def user_data(version: str, sha256: str, script_sha256: str) -> dict:
+    """The instance's boot: its settings as data, then the release's instance script, checked, run."""
+    return {
+        "Fn::Base64": sub(
+            f"""#!/bin/bash
+set -euo pipefail
+install -d -m 755 /etc/stilebase-gate
+cat >/etc/stilebase-gate/stack.env <<'SETTINGS'
+GATE_VERSION={version}
+GATE_SHA256={sha256}
+AWS_REGION=${{AWS::Region}}
+LAUNCH_HOOK=gate-launch
+TERMINATE_HOOK=gate-terminate
+CFN_STACK=${{AWS::StackName}}
+CFN_RESOURCE={GROUP}
+METRICS_NAMESPACE={NAMESPACE}
+KEY_SECRET_ARN=${{KeySecret}}
+ORIGIN_SECRET_ARN=${{OriginSecret}}
+UPSTREAM=${{Upstream}}
+UPSTREAM_HOST=${{UpstreamHost}}
+UPSTREAM_TLS_NAME=${{UpstreamTlsName}}
+UPSTREAM_HEADERS_SECRET_ARN=${{UpstreamHeadersSecretArn}}
+DOMAIN=${{Domain}}
+API_URL=${{ApiUrl}}
+SETTINGS
+script=$(mktemp)
+curl -sSfL --retry 5 --retry-all-errors -m 60 -o "$script" \\
+  https://raw.githubusercontent.com/stilebase/gate/v{version}/deploy/aws/instance/gate-instance.sh
+echo "{script_sha256}  $script" | sha256sum -c -
+exec bash "$script" boot
+"""
+        )
+    }
+
+
+def template(version: str, sha256: str) -> dict:
+    script_sha256 = hashlib.sha256(SCRIPT.read_bytes()).hexdigest()
+    parameters = {
+        "Upstream": {
+            "Type": "String",
+            "Description": "Your site (the origin the gate sends requests on to): https://origin.example.com",
+            "AllowedPattern": r"^https?://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$",
+        },
+        "Domain": {
+            "Type": "String",
+            "Default": "",
+            "Description": "With an install key: your site's domain (shop.example.com). Empty with a site key.",
+            "AllowedPattern": HOST,
+        },
+        "UpstreamHost": {
+            "Type": "String",
+            "Default": "",
+            "Description": "Optional: the Host header sent to your site (default: the visitor's)",
+            "AllowedPattern": HOST,
+        },
+        "UpstreamTlsName": {
+            "Type": "String",
+            "Default": "",
+            "Description": "Optional: the name your site's certificate is checked against",
+            "AllowedPattern": HOST,
+        },
+        "UpstreamHeadersSecretArn": {
+            "Type": "String",
+            "Default": "",
+            "Description": "Optional: a secret with headers added to every request to your site (Name: value per line)",
+            "AllowedPattern": SECRET_ARN,
+        },
+        "ApiUrl": {
+            "Type": "String",
+            "Default": "",
+            "Description": "Leave empty (Stilebase's own)",
+            "AllowedPattern": r"^$|^https://[A-Za-z0-9.-]+$",
+        },
+        "VpcId": {"Type": "AWS::EC2::VPC::Id", "Description": "The VPC the gates run in"},
+        "VpcCidr": {
+            "Type": "String",
+            "Description": "The VPC's address range (CloudFront's VPC origin reaches the load balancer from it)",
+            "AllowedPattern": r"^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$",
+        },
+        "SubnetIds": {
+            "Type": "List<AWS::EC2::Subnet::Id>",
+            "Description": "Private subnets in two zones or more, reaching the internet through a NAT gateway "
+            "(your site's allow-list gets the NAT's address)",
+        },
+        "InstanceType": {
+            "Type": "String",
+            "Default": "t4g.small",
+            "AllowedValues": INSTANCE_TYPES,
+            "Description": "Each gate's instance (Graviton): its memory sets the requests at once it holds",
+        },
+        "MinSize": {
+            "Type": "Number",
+            "Default": 2,
+            "MinValue": 2,
+            "Description": "The fewest gates (never fewer than 2)",
+        },
+        "MaxSize": {"Type": "Number", "Default": 6, "MinValue": 2, "MaxValue": 100, "Description": "The most gates"},
+        "ImageId": {
+            "Type": "AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>",
+            "Default": "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64",
+            "Description": "Leave as it is: Amazon Linux 2023 for Graviton",
+        },
+    }
+    conditions = {
+        "HasUpstreamHeaders": {"Fn::Not": [{"Fn::Equals": [ref("UpstreamHeadersSecretArn"), ""]}]},
+    }
+    secrets = [ref("KeySecret"), ref("OriginSecret"), if_("HasUpstreamHeaders", ref("UpstreamHeadersSecretArn"), NO)]
+    group_arn = sub("arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*")
+    resources = {
+        "KeySecret": {
+            "Type": "AWS::SecretsManager::Secret",
+            "Properties": {
+                "Description": sub("The Stilebase key of the gates of ${AWS::StackName}: put yours in it"),
+                # blank until the owner puts their key in (a blank secret reads as no key: every request passes)
+                "SecretString": " ",
+            },
+        },
+        "OriginSecret": {
+            "Type": "AWS::SecretsManager::Secret",
+            "Properties": {
+                "Description": sub(
+                    "The secret CloudFront sends the gates of ${AWS::StackName} (X-Stilebase-Origin)"
+                ),
+                "GenerateSecretString": {"PasswordLength": 64, "ExcludePunctuation": True},
+            },
+        },
+        "LoadBalancerSecurityGroup": {
+            "Type": "AWS::EC2::SecurityGroup",
+            "Properties": {
+                "GroupDescription": "Stilebase gates load balancer - CloudFront VPC origin only",
+                "VpcId": ref("VpcId"),
+                "SecurityGroupIngress": [
+                    {"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "CidrIp": ref("VpcCidr")}
+                ],
+            },
+        },
+        "GateSecurityGroup": {
+            "Type": "AWS::EC2::SecurityGroup",
+            "Properties": {
+                "GroupDescription": "Stilebase gates - their load balancer only (requests on 8080, health checks on 8081)",
+                "VpcId": ref("VpcId"),
+                "SecurityGroupIngress": [
+                    {
+                        "IpProtocol": "tcp",
+                        "FromPort": port,
+                        "ToPort": port,
+                        "SourceSecurityGroupId": ref("LoadBalancerSecurityGroup"),
+                    }
+                    for port in (8080, 8081)
+                ],
+            },
+        },
+        "LoadBalancer": {
+            "Type": "AWS::ElasticLoadBalancingV2::LoadBalancer",
+            "Properties": {
+                "Type": "network",
+                "Scheme": "internal",
+                "Subnets": ref("SubnetIds"),
+                "SecurityGroups": [ref("LoadBalancerSecurityGroup")],
+                "LoadBalancerAttributes": [{"Key": "load_balancing.cross_zone.enabled", "Value": "true"}],
+            },
+        },
+        "TargetGroup": {
+            "Type": "AWS::ElasticLoadBalancingV2::TargetGroup",
+            "Properties": {
+                "Protocol": "TCP",
+                "Port": 8080,
+                "VpcId": ref("VpcId"),
+                "TargetType": "instance",
+                "HealthCheckProtocol": "HTTP",
+                "HealthCheckPort": "8081",
+                "HealthCheckPath": "/healthz/ready",
+                "HealthCheckIntervalSeconds": 10,
+                "HealthyThresholdCount": 2,
+                "UnhealthyThresholdCount": 2,
+                "TargetGroupAttributes": [
+                    # CloudFront's origin keep-alive (60 s) + the gate's drain (65 s) + its paid budget, and room
+                    {"Key": "deregistration_delay.timeout_seconds", "Value": "170"},
+                    # the gate trusts CloudFront by its origin secret, never by the address: the load balancer's own
+                    # address reaches it, which its security group allows
+                    {"Key": "preserve_client_ip.enabled", "Value": "false"},
+                ],
+            },
+        },
+        "Listener": {
+            "Type": "AWS::ElasticLoadBalancingV2::Listener",
+            "Properties": {
+                "LoadBalancerArn": ref("LoadBalancer"),
+                "Protocol": "TCP",
+                "Port": 80,
+                "DefaultActions": [{"Type": "forward", "TargetGroupArn": ref("TargetGroup")}],
+            },
+        },
+        "VpcOrigin": {
+            "Type": "AWS::CloudFront::VpcOrigin",
+            "DependsOn": "Listener",
+            "Properties": {
+                "VpcOriginEndpointConfig": {
+                    "Name": sub("${AWS::StackName}-gates"),
+                    "Arn": ref("LoadBalancer"),
+                    "HTTPPort": 80,
+                    "HTTPSPort": 443,
+                    "OriginProtocolPolicy": "http-only",
+                }
+            },
+        },
+        "Role": {
+            "Type": "AWS::IAM::Role",
+            "Properties": {
+                "AssumeRolePolicyDocument": {
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}
+                    ],
+                },
+                # Run Command (the attach script runs the install check through it) and Session Manager
+                "ManagedPolicyArns": [sub("arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore")],
+                "Policies": [
+                    {
+                        "PolicyName": "gate",
+                        "PolicyDocument": {
+                            "Version": "2012-10-17",
+                            "Statement": [
+                                {"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": secrets},
+                                {
+                                    "Effect": "Allow",
+                                    "Action": [
+                                        "autoscaling:CompleteLifecycleAction",
+                                        "autoscaling:RecordLifecycleActionHeartbeat",
+                                        "autoscaling:SetInstanceHealth",
+                                    ],
+                                    "Resource": group_arn,
+                                    # only this stack's groups (a group replaced on an update has a new name)
+                                    "Condition": {
+                                        "StringEquals": {"autoscaling:ResourceTag/stilebase:stack": ref("AWS::StackName")}
+                                    },
+                                },
+                                {"Effect": "Allow", "Action": "autoscaling:DescribeAutoScalingInstances", "Resource": "*"},
+                                {
+                                    "Effect": "Allow",
+                                    "Action": "cloudformation:SignalResource",
+                                    "Resource": ref("AWS::StackId"),
+                                },
+                                {
+                                    "Effect": "Allow",
+                                    "Action": "cloudwatch:PutMetricData",
+                                    "Resource": "*",
+                                    "Condition": {"StringEquals": {"cloudwatch:namespace": NAMESPACE}},
+                                },
+                            ],
+                        },
+                    }
+                ],
+            },
+        },
+        "InstanceProfile": {"Type": "AWS::IAM::InstanceProfile", "Properties": {"Roles": [ref("Role")]}},
+        "LaunchTemplate": {
+            "Type": "AWS::EC2::LaunchTemplate",
+            "Properties": {
+                "LaunchTemplateData": {
+                    "ImageId": ref("ImageId"),
+                    "InstanceType": ref("InstanceType"),
+                    "IamInstanceProfile": {"Arn": att("InstanceProfile", "Arn")},
+                    "SecurityGroupIds": [ref("GateSecurityGroup")],
+                    "MetadataOptions": {"HttpTokens": "required", "HttpPutResponseHopLimit": 1},
+                    "UserData": user_data(version, sha256, script_sha256),
+                    "TagSpecifications": [
+                        {"ResourceType": "instance", "Tags": [{"Key": "Name", "Value": sub("${AWS::StackName}-gate")}]}
+                    ],
+                }
+            },
+        },
+        GROUP: {
+            "Type": "AWS::AutoScaling::AutoScalingGroup",
+            "CreationPolicy": {"ResourceSignal": {"Count": ref("MinSize"), "Timeout": "PT15M"}},
+            # an update (a new release's template, another size) makes a new group beside the old one, which serves
+            # until the new one's gates signal they're up; if they don't, the update rolls back and the old group stays
+            "UpdatePolicy": {"AutoScalingReplacingUpdate": {"WillReplace": True}},
+            "Properties": {
+                "MinSize": ref("MinSize"),
+                "MaxSize": ref("MaxSize"),
+                "VPCZoneIdentifier": ref("SubnetIds"),
+                "LaunchTemplate": {
+                    "LaunchTemplateId": ref("LaunchTemplate"),
+                    "Version": att("LaunchTemplate", "LatestVersionNumber"),
+                },
+                "TargetGroupARNs": [ref("TargetGroup")],
+                "HealthCheckType": "ELB",
+                "HealthCheckGracePeriod": 300,
+                "DefaultInstanceWarmup": 120,
+                "Tags": [{"Key": "stilebase:stack", "Value": ref("AWS::StackName"), "PropagateAtLaunch": False}],
+                "LifecycleHookSpecificationList": [
+                    {
+                        "LifecycleHookName": "gate-launch",
+                        "LifecycleTransition": "autoscaling:EC2_INSTANCE_LAUNCHING",
+                        "HeartbeatTimeout": 300,
+                        "DefaultResult": "ABANDON",
+                    },
+                    {
+                        "LifecycleHookName": "gate-terminate",
+                        "LifecycleTransition": "autoscaling:EC2_INSTANCE_TERMINATING",
+                        "HeartbeatTimeout": 240,
+                        "DefaultResult": "CONTINUE",
+                    },
+                ],
+            },
+        },
+        "ScaleOnCpu": {
+            "Type": "AWS::AutoScaling::ScalingPolicy",
+            "Properties": {
+                "AutoScalingGroupName": ref(GROUP),
+                "PolicyType": "TargetTrackingScaling",
+                "TargetTrackingConfiguration": {
+                    "PredefinedMetricSpecification": {"PredefinedMetricType": "ASGAverageCPUUtilization"},
+                    "TargetValue": 80,
+                },
+            },
+        },
+        "ScaleOnLoad": {
+            "Type": "AWS::AutoScaling::ScalingPolicy",
+            "Properties": {
+                "AutoScalingGroupName": ref(GROUP),
+                "PolicyType": "TargetTrackingScaling",
+                "TargetTrackingConfiguration": {
+                    # requests in flight, a share of each gate's ceiling (its memory): a gate waiting on a slow site
+                    # reaches it with CPU to spare
+                    "CustomizedMetricSpecification": {
+                        "Namespace": NAMESPACE,
+                        "MetricName": "Load",
+                        "Dimensions": [{"Name": "AutoScalingGroupName", "Value": ref(GROUP)}],
+                        "Statistic": "Average",
+                        "Unit": "Percent",
+                    },
+                    "TargetValue": 60,
+                },
+            },
+        },
+        "UnhealthyGatesAlarm": {
+            "Type": "AWS::CloudWatch::Alarm",
+            "Properties": {
+                "AlarmDescription": "Gates failing their load balancer's health check",
+                "Namespace": "AWS/NetworkELB",
+                "MetricName": "UnHealthyHostCount",
+                "Dimensions": [
+                    {"Name": "LoadBalancer", "Value": att("LoadBalancer", "LoadBalancerFullName")},
+                    {"Name": "TargetGroup", "Value": att("TargetGroup", "TargetGroupFullName")},
+                ],
+                "Statistic": "Maximum",
+                "Period": 60,
+                "EvaluationPeriods": 3,
+                "Threshold": 0,
+                "ComparisonOperator": "GreaterThanThreshold",
+                "TreatMissingData": "notBreaching",
+            },
+        },
+        "InternalFailuresAlarm": {
+            "Type": "AWS::CloudWatch::Alarm",
+            "Properties": {
+                "AlarmDescription": "Failures inside the gates' own code (a bad release), never the site's or Stilebase's",
+                "Namespace": NAMESPACE,
+                "MetricName": "InternalFailures",
+                "Dimensions": [{"Name": "AutoScalingGroupName", "Value": ref(GROUP)}],
+                "Statistic": "Sum",
+                "Period": 60,
+                "EvaluationPeriods": 5,
+                "DatapointsToAlarm": 2,
+                "Threshold": 0,
+                "ComparisonOperator": "GreaterThanThreshold",
+                "TreatMissingData": "notBreaching",
+            },
+        },
+        "UndecidedAlarm": {
+            "Type": "AWS::CloudWatch::Alarm",
+            "Properties": {
+                "AlarmDescription": "Requests Stilebase gave the gates no usable decision for (passed, or a payment's 503)",
+                "Namespace": NAMESPACE,
+                "MetricName": "Undecided",
+                "Dimensions": [{"Name": "AutoScalingGroupName", "Value": ref(GROUP)}],
+                "Statistic": "Sum",
+                "Period": 60,
+                "EvaluationPeriods": 5,
+                "DatapointsToAlarm": 3,
+                "Threshold": 50,
+                "ComparisonOperator": "GreaterThanThreshold",
+                "TreatMissingData": "notBreaching",
+            },
+        },
+    }
+    outputs = {
+        "VpcOriginId": {
+            "Description": "The VPC origin to add to your distribution (the attach script does)",
+            "Value": att("VpcOrigin", "Id"),
+        },
+        "KeySecretArn": {"Description": "Put your Stilebase key in this secret", "Value": ref("KeySecret")},
+        "OriginSecretArn": {
+            "Description": "CloudFront's X-Stilebase-Origin header carries this secret (the attach script sets it)",
+            "Value": ref("OriginSecret"),
+        },
+        "GroupName": {"Description": "The gates' auto scaling group", "Value": ref(GROUP)},
+        "RollbackAlarms": {
+            "Description": "Alarms for an update's rollback triggers (deploy/aws/README.md, Upgrading)",
+            "Value": {
+                "Fn::Join": [
+                    ",",
+                    [att(name, "Arn") for name in ("UnhealthyGatesAlarm", "InternalFailuresAlarm", "UndecidedAlarm")],
+                ]
+            },
+        },
+    }
+    return {
+        "AWSTemplateFormatVersion": "2010-09-09",
+        "Description": f"Stilebase gate {version} behind CloudFront: an auto scaling group of gates in your VPC, "
+        "a CloudFront VPC origin in front (deploy/aws/README.md)",
+        "Metadata": {
+            "AWS::CloudFormation::Interface": {
+                "ParameterGroups": [
+                    {"Label": {"default": "Your site"}, "Parameters": ["Upstream", "Domain", "UpstreamHost", "UpstreamTlsName", "UpstreamHeadersSecretArn"]},
+                    {"Label": {"default": "Network"}, "Parameters": ["VpcId", "VpcCidr", "SubnetIds"]},
+                    {"Label": {"default": "Size"}, "Parameters": ["InstanceType", "MinSize", "MaxSize"]},
+                    {"Label": {"default": "Leave as they are"}, "Parameters": ["ApiUrl", "ImageId"]},
+                ]
+            }
+        },
+        "Parameters": parameters,
+        "Conditions": conditions,
+        "Resources": resources,
+        "Outputs": outputs,
+    }
+
+
+def render(version: str, sha256: str) -> str:
+    head = (
+        "# Generated by deploy/aws/cloudformation/build.py: change that, then run it.\n"
+        if sha256 == "0" * 64
+        else f"# The AWS install's template for stilebase-gate {version} (deploy/aws/README.md).\n"
+    )
+    return head + yaml.safe_dump(template(version, sha256), sort_keys=False, width=120)
+
+
+def cargo_version() -> str:
+    text = (ROOT / "Cargo.toml").read_text()
+    return re.search(r'^version = "([^"]+)"', text, re.M).group(1)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--sha256", default="0" * 64)
+    parser.add_argument("--version", default=None)
+    parser.add_argument("--out", default=str(HERE / "gate.yaml"))
+    args = parser.parse_args()
+    if not re.fullmatch(r"[0-9a-f]{64}", args.sha256):
+        print("--sha256: 64 hex digits", file=sys.stderr)
+        return 2
+    text = render(args.version or cargo_version(), args.sha256)
+    out = pathlib.Path(args.out)
+    if args.check:
+        if not out.exists() or out.read_text() != text:
+            print(f"{out} isn't current: run python3 deploy/aws/cloudformation/build.py", file=sys.stderr)
+            return 1
+        return 0
+    out.write_text(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

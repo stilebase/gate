@@ -1,0 +1,116 @@
+variable "name" {
+  description = "A name for this install's resources (the group, the load balancer, the secrets)"
+  type        = string
+  default     = "stilebase-gate"
+  validation {
+    condition     = can(regex("^[a-z0-9-]{1,24}$", var.name))
+    error_message = "1 to 24 lowercase letters, digits or dashes."
+  }
+}
+
+variable "gate_version" {
+  description = "The gate's release. Upgrade by taking the module at the new release's tag (its default follows)."
+  type        = string
+  default     = "0.1.3"
+}
+
+variable "gate_sha256" {
+  description = "The SHA-256 of the release's arm64 binary, to check the download against. Empty: the release's own .sha256 file is used."
+  type        = string
+  default     = ""
+  validation {
+    condition     = can(regex("^([0-9a-f]{64})?$", var.gate_sha256))
+    error_message = "64 lowercase hex digits, or empty."
+  }
+}
+
+variable "upstream" {
+  description = "Your site (the origin the gate sends requests on to): https://origin.example.com"
+  type        = string
+  validation {
+    condition     = can(regex("^https?://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$", var.upstream))
+    error_message = "A scheme and a host (and a port), no path."
+  }
+}
+
+variable "domain" {
+  description = "With an install key: your site's domain (shop.example.com). Empty with a site key."
+  type        = string
+  default     = ""
+}
+
+variable "upstream_host" {
+  description = "Optional: the Host header sent to your site (default: the visitor's)"
+  type        = string
+  default     = ""
+}
+
+variable "upstream_tls_name" {
+  description = "Optional: the name your site's certificate is checked against"
+  type        = string
+  default     = ""
+}
+
+variable "upstream_headers_secret_arn" {
+  description = "Optional: a secret with headers added to every request to your site (Name: value per line)"
+  type        = string
+  default     = ""
+}
+
+variable "api_url" {
+  description = "Leave empty (Stilebase's own)"
+  type        = string
+  default     = ""
+}
+
+variable "vpc_id" {
+  description = "The VPC the gates run in"
+  type        = string
+}
+
+variable "subnet_ids" {
+  description = "Private subnets in two zones or more, reaching the internet through a NAT gateway (your site's allow-list gets the NAT's address)"
+  type        = list(string)
+  validation {
+    condition     = length(var.subnet_ids) >= 2
+    error_message = "Two subnets or more, in different zones."
+  }
+}
+
+variable "instance_type" {
+  description = "Each gate's instance (Graviton t4g, c7g or m7g): its memory sets the requests at once it holds"
+  type        = string
+  default     = "t4g.small"
+  validation {
+    condition     = can(regex("^(t4g|c7g|m7g)\\.", var.instance_type))
+    error_message = "A Graviton t4g, c7g or m7g type."
+  }
+}
+
+variable "min_size" {
+  description = "The fewest gates (never fewer than 2)"
+  type        = number
+  default     = 2
+  validation {
+    condition     = var.min_size >= 2
+    error_message = "2 or more: one gate leaves no way around it for requests that take writes."
+  }
+}
+
+variable "max_size" {
+  description = "The most gates"
+  type        = number
+  default     = 6
+}
+
+variable "image_id" {
+  description = "Leave empty: the latest Amazon Linux 2023 for Graviton"
+  type        = string
+  default     = ""
+}
+
+variable "tags" {
+  description = "Tags for every resource"
+  type        = map(string)
+  default     = {}
+}

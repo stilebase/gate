@@ -2,13 +2,9 @@
 # The AWS CLI, for the instance script's test: each call written to calls.log.
 echo "$*" >>/work/calls.log
 case "$1 $2" in
-  "ec2 describe-addresses")
-    # every pool address but eipalloc-busy is free
-    for word in "$@"; do [[ "$word" == eipalloc-* && "$word" != eipalloc-busy ]] && printf '%s\t' "$word"; done
-    echo ;;
-  "ec2 associate-address")
-    [[ "$*" == *eipalloc-busy* ]] && { echo "AddressInUse" >&2; exit 254; }
-    echo '{"AssociationId": "eipassoc-1"}' ;;
+  "autoscaling describe-auto-scaling-instances")
+    if [ -e /work/no-group ]; then echo None; else echo gate-asg; fi ;;
+  "cloudformation signal-resource" | "cloudwatch put-metric-data") ;;
   "secretsmanager get-secret-value")
     if [[ "$*" == *unreadable* ]]; then
       echo "AccessDenied" >&2

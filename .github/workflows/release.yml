@@ -161,6 +161,18 @@ jobs:
           for f in digests/*; do sources+=("$image@$(cat "$f")"); done
           docker buildx imagetools create "${tags[@]}" "${sources[@]}"
           docker buildx imagetools inspect "$image:$VERSION"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: source
+      - name: The AWS install's template, pinned to this release's binary
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          pip install --quiet pyyaml==6.0.3
+          sha=$(cut -d' ' -f1 "dist/stilebase-gate-$VERSION-linux-aarch64.sha256")
+          python3 source/deploy/aws/cloudformation/build.py --version "$VERSION" --sha256 "$sha" \
+            --out "dist/stilebase-gate-$VERSION-aws.yaml"
       - name: The GitHub release, with the binaries and their SHA-256
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

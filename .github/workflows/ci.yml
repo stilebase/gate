@@ -44,7 +44,7 @@ jobs:
       - run: docker build -t stilebase-gate .
       - run: ci/setups/run.sh
 
-  # the AWS install's instance script (deploy/aws/instance) in Amazon Linux 2023 with the real binary, and shellcheck
+  # the AWS install: its instance script in Amazon Linux 2023 with the real binary, shellcheck, and its templates
   aws-instance:
     runs-on: ubuntu-24.04
     steps:
@@ -52,6 +52,23 @@ jobs:
         with:
           persist-credentials: false
       - run: shellcheck -S warning deploy/aws/instance/gate-instance.sh deploy/aws/instance/test/*.sh deploy/aws/instance/test/bin/*
+      - name: The CloudFormation template is current, and valid
+        run: |
+          pip install --quiet pyyaml==6.0.3 cfn-lint==1.38.0
+          python3 deploy/aws/cloudformation/build.py --check
+          cfn-lint deploy/aws/cloudformation/gate.yaml
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_wrapper: false
+      - name: The Terraform module is formatted, valid, and at the gate's version
+        working-directory: deploy/aws/terraform
+        run: |
+          terraform fmt -check -diff
+          terraform init -backend=false -input=false
+          terraform validate
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' ../../../Cargo.toml | head -1)
+          grep -A3 'variable "gate_version"' variables.tf | grep -q "default     = \"$version\"" ||
+            { echo "variables.tf's gate_version default isn't Cargo.toml's $version"; exit 1; }
       - run: docker build -t stilebase-gate .
       - run: deploy/aws/instance/test/run.sh
 
