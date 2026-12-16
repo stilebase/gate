@@ -519,6 +519,12 @@ Outputs:
     Description: The gates' auto scaling group
     Value:
       Ref: Gates
+  LoadBalancerDnsName:
+    Description: 'The gates'' load balancer: the domain of your distribution''s origin for them (the attach script sets it)'
+    Value:
+      Fn::GetAtt:
+      - LoadBalancer
+      - DNSName
   RollbackAlarms:
     Description: Alarms for an update's rollback triggers (deploy/aws/README.md, Upgrading); never the Undecided one, which
       a Stilebase outage sets off

@@ -532,6 +532,10 @@ def template(version: str, sha256: str) -> dict:
             "Value": ref("OriginSecret"),
         },
         "GroupName": {"Description": "The gates' auto scaling group", "Value": ref(GROUP)},
+        "LoadBalancerDnsName": {
+            "Description": "The gates' load balancer: the domain of your distribution's origin for them (the attach script sets it)",
+            "Value": att("LoadBalancer", "DNSName"),
+        },
         "RollbackAlarms": {
             "Description": "Alarms for an update's rollback triggers (deploy/aws/README.md, Upgrading); never the "
             "Undecided one, which a Stilebase outage sets off",

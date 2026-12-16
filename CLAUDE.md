@@ -21,7 +21,8 @@ customers. The gate talks only to Stilebase's public API.
 - `deploy/aws/`: the AWS install (CloudFront in front, an auto scaling group of gates; `deploy/aws/README.md`).
   `instance/gate-instance.sh` runs the gate on each instance (its test: `deploy/aws/instance/test/run.sh`);
   `cloudformation/gate.yaml` is written by `cloudformation/build.py` (never edited by hand; each release publishes
-  its own, pinned to its binary); `terraform/` is the same as a module. CI's `aws-instance` job checks all three.
+  its own, pinned to its binary); `terraform/` is the same as a module; `attach.sh` connects a CloudFront distribution to the gates (its test:
+  `deploy/aws/test/attach/run.sh`, a stand-in AWS CLI). CI's `aws-instance` job checks them all.
 - `.github/workflows/release.yml`: a release, on a tag `v<version>` (`.claude/rules/development-workflow.md`).
 
 ## Build & test

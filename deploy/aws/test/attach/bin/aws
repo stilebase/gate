@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# A stand-in for the AWS CLI for attach.sh's test: answers from the files in $T, and logs every call to $T/calls.log.
+set -euo pipefail
+echo "$*" >>"$T/calls.log"
+
+arg() { # the value after a flag
+  local flag=$1
+  shift
+  while [ $# -gt 0 ]; do
+    [ "$1" != "$flag" ] || { echo "${2:-}"; return 0; }
+    shift
+  done
+}
+
+case "$1 $2" in
+  "cloudfront get-distribution-config")
+    [ -e "$T/distribution.json" ] || { echo "NoSuchDistribution" >&2; exit 254; }
+    cat "$T/distribution.json" ;;
+  "cloudfront update-distribution")
+    [ "$(arg --if-match "$@")" = "$(jq -r .ETag "$T/distribution.json")" ] || { echo "PreconditionFailed" >&2; exit 254; }
+    if [ -e "$T/refuse-update" ]; then cat "$T/refuse-update" >&2; exit 254; fi
+    file=$(arg --distribution-config "$@")
+    cp "${file#file://}" "$T/updated.json"
+    jq -n --slurpfile c "$T/updated.json" '{ETag: "E2", Distribution: {DistributionConfig: $c[0]}}' ;;
+  "cloudfront wait") ;;
+  "cloudformation describe-stacks")
+    [ -e "$T/stack.json" ] || { echo "Stack does not exist" >&2; exit 254; }
+    cat "$T/stack.json" ;;
+  "secretsmanager get-secret-value") cat "$T/origin-secret" ;;
+  "autoscaling describe-auto-scaling-groups") cat "$T/instance" 2>/dev/null || echo i-0123456789abcdef0 ;;
+  "ssm send-command")
+    file=$(arg --parameters "$@")
+    cp "${file#file://}" "$T/command.json"
+    echo cmd-1 ;;
+  "ssm wait") ;;
+  "ssm get-command-invocation") cat "$T/check-result" ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
