@@ -6,7 +6,12 @@ case "$1 $2" in
     if [ -e /work/no-group ]; then echo None; else echo gate-asg; fi ;;
   "cloudformation signal-resource" | "cloudwatch put-metric-data") ;;
   "secretsmanager get-secret-value")
-    if [[ "$*" == *unreadable* ]]; then
+    left=$(cat /work/fail-secret 2>/dev/null || echo 0)
+    if [ "$left" -gt 0 ]; then
+      echo $((left - 1)) >/work/fail-secret
+      echo "ThrottlingException" >&2
+      exit 254
+    elif [[ "$*" == *unreadable* ]]; then
       echo "AccessDenied" >&2
       exit 254
     elif [[ "$*" == *headers* ]]; then

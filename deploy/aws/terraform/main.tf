@@ -288,7 +288,8 @@ resource "aws_autoscaling_group" "gates" {
       instance_warmup        = 120
       auto_rollback          = true
       alarm_specification {
-        alarms = [for alarm in aws_cloudwatch_metric_alarm.rollback : alarm.alarm_name]
+        # never the Undecided alarm: a Stilebase outage must not roll back a good release
+        alarms = [aws_cloudwatch_metric_alarm.rollback["unhealthy"].alarm_name, aws_cloudwatch_metric_alarm.rollback["internal_failures"].alarm_name]
       }
     }
   }

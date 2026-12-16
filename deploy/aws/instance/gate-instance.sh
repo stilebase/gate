@@ -116,7 +116,7 @@ unhealthy() {
 
 # A secret, from its own region (the ARN's), as the gate reads its key.
 secret() {
-  aws secretsmanager get-secret-value --region "$(cut -d: -f4 <<<"$1")" --secret-id "$1" \
+  retried aws secretsmanager get-secret-value --region "$(cut -d: -f4 <<<"$1")" --secret-id "$1" \
     --query SecretString --output text
 }
 
@@ -137,7 +137,7 @@ group_name() {
 }
 
 # CloudFormation's signal for this instance: an update rolls back when new instances don't send SUCCESS.
-signal() { # SUCCESS|FAILURE
+signal() { # SUCCESS
   [ -n "$CFN_STACK" ] || return 0
   retried aws cloudformation signal-resource --stack-name "$CFN_STACK" --logical-resource-id "$CFN_RESOURCE" \
     --unique-id "$INSTANCE" --status "$1" >/dev/null
@@ -317,8 +317,9 @@ boot_ended() {
   [ -z "${BEATING:-}" ] || kill "$BEATING" 2>/dev/null || true
   [ "${BOOTED:-}" != yes ] || return 0
   [ -n "${INSTANCE:-}" ] || { log "boot failed before the instance was known: nothing can be told"; return 0; }
+  # never CloudFormation's FAILURE: one instance's failure (a throttled call) would fail the whole stack, though its
+  # replacement boots; a release that can't boot rolls back when its signals don't come
   log "boot failed: the instance is given back"
-  signal FAILURE || true
   if [ -n "$LAUNCH_HOOK" ] && [ -n "$ASG_NAME" ] && lifecycle "$LAUNCH_HOOK" ABANDON; then
     return 0
   fi

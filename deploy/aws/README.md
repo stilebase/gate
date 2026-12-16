@@ -12,10 +12,12 @@ visitor ─▶ CloudFront ─▶ VPC origin ─▶ internal load balancer ─▶
 
 Two ways to install the same resources:
 
-- **CloudFormation:** `cloudformation/gate.yaml`. Each release publishes its own copy
-  (`stilebase-gate-<version>-aws.yaml` on the release page), pinned to that release's binary and its SHA-256.
+- **CloudFormation:** each release's own template, `stilebase-gate-<version>-aws.yaml` on its release page, pinned to
+  that release's binary and its SHA-256. (`cloudformation/gate.yaml` here is its source: never deploy it.)
 - **Terraform:** the module in `terraform/`, at the release's tag:
-  `source = "git::https://github.com/stilebase/gate.git//deploy/aws/terraform?ref=v<version>"`.
+  `source = "git::https://github.com/stilebase/gate.git//deploy/aws/terraform?ref=v<version>"`. Set `gate_sha256`
+  to the release's arm64 SHA-256 (on its release page): without it, the download is checked only against the
+  release's own `.sha256` file.
 
 ## Before you start
 
@@ -68,10 +70,11 @@ Two ways to install the same resources:
 
 ## Upgrading, resizing
 
-- **CloudFormation:** update the stack with the new release's template (or new sizes). A new group is made beside the
-  old one, which keeps serving until the new gates signal they're up; if they don't, the update rolls back. To roll
-  back on the alarms too, give the update the stack's `RollbackAlarms` output as rollback triggers
-  (`--rollback-configuration`).
+- **CloudFormation:** update the stack with the new release's template (or new sizes). The gates are replaced one at
+  a time, the group keeping its size; each new gate signals it's up, and one that doesn't within 15 minutes rolls the
+  update back. Scaling waits meanwhile. To roll back on the alarms too, give the update the stack's
+  `RollbackAlarms` output as rollback triggers (`--rollback-configuration`); never the `Undecided` alarm, which a
+  Stilebase outage would set off.
 - **Terraform:** take the module at the new release's tag. A new launch template replaces the gates a few at a time,
   new ones first, and rolls back on the alarms.
 

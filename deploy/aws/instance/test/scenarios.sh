@@ -59,7 +59,7 @@ expect "... the launch abandoned" "$(calls 'complete-lifecycle-action.*gate-laun
 expect "... in the group looked up" "$(calls 'complete-lifecycle-action --auto-scaling-group-name gate-asg .*ABANDON')" "1"
 expect "... its termination handled all the same: the timers enabled first" \
   "$(calls 'enable --now stilebase-gate-on-terminate.timer')" "1"
-expect "... CloudFormation told" "$(calls 'signal-resource --stack-name gate-stack --logical-resource-id Gates --unique-id i-0123456789abcdef0 --status FAILURE')" "1"
+expect "... never CloudFormation's FAILURE (its replacement may boot)" "$(calls 'signal-resource')" "0"
 
 echo "== no SHA-256 given: the release's own"
 stack ""
@@ -70,6 +70,13 @@ stack ""
 $SCRIPT boot 2>/work/out.txt && pass "the release's .sha256: booted" || fail "the release's .sha256: $(cat /work/out.txt)"
 systemctl stop stilebase-gate.service
 rm -f /var/lib/stilebase-gate/launched /usr/local/bin/stilebase-gate /etc/stilebase-gate/gate.env
+
+echo "== a secret read throttled once"
+stack "$sha"
+echo 1 >/work/fail-secret
+$SCRIPT boot 2>/work/out.txt && pass "read again: booted" || fail "a throttled read: $(cat /work/out.txt)"
+systemctl stop stilebase-gate.service
+rm -f /var/lib/stilebase-gate/launched /etc/stilebase-gate/gate.env /work/fail-secret
 
 echo "== a secret that can't be read"
 stack "$sha" "UPSTREAM_HEADERS_SECRET_ARN=arn:aws:secretsmanager:eu-west-1:111122223333:secret:headers-unreadable"
@@ -83,7 +90,7 @@ touch /work/no-group
 $SCRIPT boot 2>/work/out.txt && fail "booted outside a group" || pass "no group: no boot"
 expect "... said" "$(grep -c "not in an auto scaling group" /work/out.txt)" "1"
 expect "... reported unhealthy (no group to abandon the launch in)" "$(calls 'set-instance-health.*Unhealthy')" "1"
-expect "... CloudFormation told" "$(calls 'signal-resource.*--status FAILURE')" "1"
+expect "... never CloudFormation's FAILURE" "$(calls 'signal-resource')" "0"
 rm -f /work/no-group
 
 echo "== a setting missing"
