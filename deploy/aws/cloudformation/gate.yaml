@@ -184,8 +184,7 @@ Resources:
           ToPort: 80
           CidrIp:
             Ref: SecondaryVpcCidr
-        - &id001
-          Ref: AWS::NoValue
+        - Ref: AWS::NoValue
   GateSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -267,8 +266,6 @@ Resources:
           Principal:
             Service: ec2.amazonaws.com
           Action: sts:AssumeRole
-      ManagedPolicyArns:
-      - Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
       Policies:
       - PolicyName: gate
         PolicyDocument:
@@ -282,7 +279,23 @@ Resources:
             - Fn::If:
               - HasUpstreamHeaders
               - Fn::Sub: ${UpstreamHeadersSecretArn}*
-              - *id001
+              - Ref: AWS::NoValue
+          - Effect: Allow
+            Action:
+            - ssm:UpdateInstanceInformation
+            - ssm:ListInstanceAssociations
+            - ssm:UpdateInstanceAssociationStatus
+            - ec2messages:AcknowledgeMessage
+            - ec2messages:DeleteMessage
+            - ec2messages:FailMessage
+            - ec2messages:GetEndpoint
+            - ec2messages:GetMessages
+            - ec2messages:SendReply
+            - ssmmessages:CreateControlChannel
+            - ssmmessages:CreateDataChannel
+            - ssmmessages:OpenControlChannel
+            - ssmmessages:OpenDataChannel
+            Resource: '*'
           - Fn::If:
             - HasKmsKey
             - Effect: Allow
@@ -293,7 +306,7 @@ Resources:
                 StringEquals:
                   kms:ViaService:
                     Fn::Sub: secretsmanager.${AWS::Region}.amazonaws.com
-            - *id001
+            - Ref: AWS::NoValue
           - Effect: Allow
             Action:
             - autoscaling:CompleteLifecycleAction

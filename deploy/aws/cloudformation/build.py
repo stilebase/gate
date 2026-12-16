@@ -89,6 +89,30 @@ exec bash "$script" boot
     }
 
 
+SSM_AGENT = [
+    "ssm:UpdateInstanceInformation",
+    "ssm:ListInstanceAssociations",
+    "ssm:UpdateInstanceAssociationStatus",
+    "ec2messages:AcknowledgeMessage",
+    "ec2messages:DeleteMessage",
+    "ec2messages:FailMessage",
+    "ec2messages:GetEndpoint",
+    "ec2messages:GetMessages",
+    "ec2messages:SendReply",
+    "ssmmessages:CreateControlChannel",
+    "ssmmessages:CreateDataChannel",
+    "ssmmessages:OpenControlChannel",
+    "ssmmessages:OpenDataChannel",
+]
+
+
+class NoAliases(yaml.SafeDumper):
+    """A value used twice (NO) written out twice: CloudFormation refuses YAML aliases (&id001)."""
+
+    def ignore_aliases(self, data: object) -> bool:
+        return True
+
+
 def template(version: str, sha256: str) -> dict:
     script_sha256 = hashlib.sha256(SCRIPT.read_bytes()).hexdigest()
     parameters = {
@@ -309,8 +333,6 @@ def template(version: str, sha256: str) -> dict:
                         {"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}
                     ],
                 },
-                # Run Command (the attach script runs the install check through it) and Session Manager
-                "ManagedPolicyArns": [sub("arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore")],
                 "Policies": [
                     {
                         "PolicyName": "gate",
@@ -318,6 +340,10 @@ def template(version: str, sha256: str) -> dict:
                             "Version": "2012-10-17",
                             "Statement": [
                                 {"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": secrets},
+                                # Run Command (the attach script runs the install check through it) and Session
+                                # Manager: the agent's own actions only. Not AmazonSSMManagedInstanceCore, which also
+                                # reads every SSM parameter in the account (other applications' secrets among them).
+                                {"Effect": "Allow", "Action": SSM_AGENT, "Resource": "*"},
                                 if_(
                                     "HasKmsKey",
                                     {
@@ -571,7 +597,7 @@ def render(version: str, sha256: str) -> str:
         if not sha256
         else f"# The AWS install's template for stilebase-gate {version} (deploy/aws/README.md).\n"
     )
-    return head + yaml.safe_dump(template(version, sha256), sort_keys=False, width=120)
+    return head + yaml.dump(template(version, sha256), Dumper=NoAliases, sort_keys=False, width=120)
 
 
 def cargo_version() -> str:

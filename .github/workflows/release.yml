@@ -67,7 +67,7 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          pip install --quiet pyyaml==6.0.3 cfn-lint==1.38.0
+          pip install --quiet pyyaml==6.0.3 cfn-lint==1.63.0
           python3 deploy/aws/cloudformation/build.py --check
           cfn-lint deploy/aws/cloudformation/gate.yaml
       - run: deploy/aws/test/attach/run.sh
