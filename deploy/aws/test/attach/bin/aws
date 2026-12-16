@@ -12,7 +12,11 @@ arg() { # the value after a flag
   done
 }
 
+[ "$1" != --version ] || { echo "aws-cli/${CLI_VERSION:-2.31.4} Python/3.13.7 Linux/6 exe/x86_64"; exit 0; }
+
 case "$1 $2" in
+  "cloudfront get-distribution") echo "arn:aws:cloudfront::111122223333:distribution/E2ABCDEF123" ;;
+  "cloudfront list-tags-for-resource") cat "$T/tag" 2>/dev/null || echo None ;;
   "cloudfront get-distribution-config")
     [ -e "$T/distribution.json" ] || { echo "NoSuchDistribution" >&2; exit 254; }
     cat "$T/distribution.json" ;;

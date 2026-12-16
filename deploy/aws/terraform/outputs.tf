@@ -33,6 +33,11 @@ output "domain" {
   value       = var.domain
 }
 
+output "upstream_headers_secret_arn" {
+  description = "The secret of the headers the gates add for your site, for the attach script"
+  value       = var.upstream_headers_secret_arn
+}
+
 output "upstream" {
   description = "Your site as the gates reach it, for the attach script"
   value       = var.upstream

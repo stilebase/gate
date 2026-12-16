@@ -50,7 +50,7 @@ behavior() { # path target methods...
 
 # a distribution: the default behavior (every method) and /blog/* (GET, HEAD) on the site's origin, /assets/* on S3
 fresh() {
-  rm -f "$T"/*.json "$T/refuse-update" "$T/calls.log" "$T/instance" "$T/check-pending"
+  rm -f "$T"/*.json "$T/refuse-update" "$T/calls.log" "$T/instance" "$T/check-pending" "$T/tag"
   : >"$T/calls.log"
   printf '%s,next-secret-value-0123456789abcdefABCDEF\n' "$SECRET" >"$T/origin-secret"
   local default blog assets
@@ -73,15 +73,16 @@ fresh() {
     >"$T/distribution.json"
   stack ""
 }
-stack() { # upstream host, domain
-  jq -n --arg host "${1:-}" --arg domain "${2:-}" '{Stacks: [{
+stack() { # upstream host, domain, the upstream headers' secret
+  jq -n --arg host "${1:-}" --arg domain "${2:-}" --arg headers "${3-arn:aws:secretsmanager:eu-west-1:111122223333:secret:headers-AbCdEf}" '{Stacks: [{
     Outputs: [
       {OutputKey: "VpcOriginId", OutputValue: "vo_0123"},
       {OutputKey: "OriginSecretArn", OutputValue: "arn:aws:secretsmanager:eu-west-1:111122223333:secret:origin-AbCdEf"},
       {OutputKey: "GroupName", OutputValue: "shop-gates"},
       {OutputKey: "LoadBalancerDnsName", OutputValue: "shop-nlb-123.elb.eu-west-1.amazonaws.com"}],
     Parameters: [{ParameterKey: "Upstream", ParameterValue: "https://origin.shop.example"},
-      {ParameterKey: "UpstreamHost", ParameterValue: $host}, {ParameterKey: "Domain", ParameterValue: $domain}]}]}' \
+      {ParameterKey: "UpstreamHost", ParameterValue: $host}, {ParameterKey: "Domain", ParameterValue: $domain},
+      {ParameterKey: "UpstreamHeadersSecretArn", ParameterValue: $headers}]}]}' \
     >"$T/stack.json"
 }
 run_attach() { "$BASH_UNDER_TEST" "$ATTACH" "$@" </dev/null 2>"$T/out.txt"; }
@@ -182,12 +183,41 @@ fresh
 run_attach --distribution E2ABCDEF123 --origin nope --stack shop --yes && fail "an unknown origin" || pass "an unknown origin: refused"
 expect "... said, with the origins there" "$(grep -c 'no origin "nope" (its origins: site, assets)' "$T/out.txt")" "1"
 
+fresh
+stack "" "" ""
+attach --stack shop --site-host --yes && fail "the origin's own header left out" || pass "an origin header the gates wouldn't add: refused"
+expect "... said which" "$(grep -c "CloudFront adds X-Own-Secret to requests to site" "$T/out.txt")" "1"
+
+fresh
+change '.Origins.Items[0].OriginPath = "/prod"'
+attach --stack shop --site-host --yes && fail "an origin path dropped" || pass "an origin path: refused"
+
+fresh
+change '.Origins.Items[0].OriginAccessControlId = "E2OAC"'
+attach --stack shop --site-host --yes && fail "a private bucket" || pass "an origin access control: refused"
+
+echo "== notes"
+fresh
+echo shop-distribution >"$T/tag"
+change '.Origins.Items[0].CustomOriginConfig.OriginReadTimeout = 60 | .ContinuousDeploymentPolicyId = "cdp-1"
+  | .CacheBehaviors.Items[0].FunctionAssociations = {Quantity: 1, Items: [{EventType: "viewer-request", FunctionARN: "arn:f"}]}'
+attach --stack shop --site-host --yes && pass "attached" || fail "$(cat "$T/out.txt")"
+expect "... CloudFormation's next update would undo it" "$(grep -c "CloudFormation stack shop-distribution manages it" "$T/out.txt")" "1"
+expect "... a slower origin" "$(grep -c "CloudFront waits 60 s for site, the gates 25 s" "$T/out.txt")" "1"
+expect "... the staging distribution" "$(grep -c "staging distribution" "$T/out.txt")" "1"
+expect "... the CloudFront Function" "$(grep -c "behavior /blog/\* has a viewer-request CloudFront Function" "$T/out.txt")" "1"
+
+fresh
+CLI_VERSION=2.15.0 attach --stack shop --site-host --yes && fail "an old CLI" || pass "an old AWS CLI: refused"
+expect "... before anything" "$(calls get-distribution-config)" "0"
+
 echo "== the Host the origin gets"
 fresh
 attach --stack shop --yes && fail "changed the Host the origin gets" || pass "an origin that got its own name: refused"
 expect "... said how, for each behavior" "$(grep -c "set the stack's UpstreamHost to origin.shop.example" "$T/out.txt")" "2"
 stack origin.shop.example ""
-attach --stack shop --yes && fail "attached without a Domain" || pass "UpstreamHost without Domain: refused"
+attach --stack shop --yes && pass "UpstreamHost without Domain (a site key): taken" || fail "$(cat "$T/out.txt")"
+expect "... with a note for install keys" "$(grep -c "with an install key" "$T/out.txt")" "1"
 stack origin.shop.example shop.example
 attach --stack shop --yes && pass "with UpstreamHost and Domain" || fail "$(cat "$T/out.txt")"
 expect "... AllViewerExceptHostHeader" "$(new '.DefaultCacheBehavior.OriginRequestPolicyId')" "$EXCEPT_HOST"
@@ -215,7 +245,8 @@ fresh
 rm -f "$T/stack.json"
 jq -n '{vpc_origin_id: {value: "vo_tf"}, origin_secret_arn: {value: "arn:aws:secretsmanager:eu-west-1:1:secret:o"},
   group_name: {value: "tf-gates"}, load_balancer_dns_name: {value: "tf-nlb.elb.amazonaws.com"},
-  upstream: {value: "https://origin.shop.example"}, upstream_host: {value: ""}, domain: {value: ""}}' >"$T/outputs.json"
+  upstream: {value: "https://origin.shop.example"}, upstream_host: {value: ""}, domain: {value: ""},
+  upstream_headers_secret_arn: {value: "arn:aws:secretsmanager:eu-west-1:1:secret:h"}}' >"$T/outputs.json"
 attach --terraform-outputs "$T/outputs.json" --site-host --yes && pass "a root module's outputs" || fail "$(cat "$T/out.txt")"
 expect "... its VPC origin" "$(new '.Origins.Items[] | select(.Id == "stilebase-gate-site") | .VpcOriginConfig.VpcOriginId')" "vo_tf"
 jq '{stilebase_gate: {value: map_values(.value), type: "object"}}' "$T/outputs.json" >"$T/module.json"

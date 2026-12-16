@@ -58,8 +58,8 @@ Two ways to install the same resources:
    The gates read it within a minute; until then, every request passes. With Terraform, prefer a secret you make
    yourself (`key_secret_arn`): one the module makes is new, and blank, whenever it's replaced (renaming the
    install), and the gates then pass every request until the key is put back.
-3. **Connect your distribution** with `attach.sh` (bash, the AWS CLI v2 and `jq`, with credentials for the
-   distribution's account), naming your distribution, the origin the gates stand in front of (your stack's
+3. **Connect your distribution** with `attach.sh` (bash, the AWS CLI 2.27 or later and `jq`, with credentials for
+   the distribution's account; an older CLI would drop distribution settings it doesn't know), naming your distribution, the origin the gates stand in front of (your stack's
    `Upstream`), and the stack:
 
    ```bash
@@ -82,7 +82,8 @@ Two ways to install the same resources:
    **The `Host` your origin gets.** Without the stack's `UpstreamHost`, the visitor's (`AllViewerAndCloudFrontHeaders-2022-06`):
    right when your origin serves your site's own name. If CloudFront sent your origin its own name until now (a
    behavior with no origin request policy), the script stops: set the stack's `UpstreamHost` to your origin's name
-   and `Domain` to your site's (then `AllViewerExceptHostHeader`: your origin keeps getting its own name), or run it
+   (then `AllViewerExceptHostHeader`: your origin keeps getting its own name; with an install key, also set `Domain`
+   to your site's), or run it
    with `--site-host` if your origin serves your site's own name too. An S3 origin always needs `UpstreamHost`.
 
    The gates' origin (`stilebase-gate-<your origin's id>`) is the stack's VPC origin with `X-Stilebase-Origin` set to
@@ -94,7 +95,15 @@ Two ways to install the same resources:
    It saves the distribution as it was to a file first (its origins' custom header values left out), and it stops,
    changing nothing, when the distribution has something the gates can't work with: a custom error response
    replacing a `403` or `503` (the gates' block and a payment's retry), or answering `200`; a behavior on the legacy
-   cache settings; another origin request policy. It lists the behaviors that don't go through the gates, and warns
+   cache settings; another origin request policy; an origin the gates can't reach as CloudFront did (a private
+   bucket behind an origin access control, an origin path, custom headers the stack's `UpstreamHeadersSecretArn`
+   doesn't add). It notes what may still go around the gates or change: CloudFront Functions or Lambda@Edge
+   functions that pick the origin, a staging distribution, an origin CloudFront waited longer for than the gates'
+   25 seconds.
+
+   **A distribution managed as code** (CloudFormation, CDK, Terraform): its next deploy puts back what its code says,
+   and the gates are gone. Attach once, then copy what the script set (the saved file and `aws cloudfront
+   get-distribution-config` show both) into your code; the script notes a CloudFormation-managed one. It lists the behaviors that don't go through the gates, and warns
    about those that still reach your site (another origin with its name, or an origin group with it): agents read
    those free, so attach that origin too, or change them.
 

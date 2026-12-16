@@ -33,6 +33,9 @@ ALL_VIEWER_EXCEPT_HOST=b689b0a8-53d0-40ab-baf2-68738e2966ac    # AllViewerExcept
 READ_TIMEOUT=60
 KEEPALIVE=60
 CHECK_MINUTES=10
+GATE_UPSTREAM_SECONDS=25 # the gate's own wait for the site (STILEBASE_UPSTREAM_TIMEOUT_MS)
+# an older CLI drops the distribution's settings it doesn't know when it reads them, and the update would reset them
+CLI_MINIMUM=2.27.0
 
 say() { printf '%s\n' "$*" >&2; }
 die() {
@@ -60,6 +63,9 @@ done
 
 command -v aws >/dev/null || die "needs the AWS CLI"
 command -v jq >/dev/null || die "needs jq"
+cli=$(aws --version 2>&1 | sed -n 's#^aws-cli/\([0-9][0-9.]*\).*#\1#p')
+[ -n "$cli" ] && [ "$(printf '%s\n%s\n' "$CLI_MINIMUM" "$cli" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" = "$CLI_MINIMUM" ] ||
+  die "needs the AWS CLI $CLI_MINIMUM or later (this is ${cli:-unknown}): an older one would drop distribution settings it doesn't know"
 [[ "$DISTRIBUTION" =~ ^[A-Z0-9]{8,20}$ ]] || die "--distribution: the distribution's id (E2ABC…)"
 [[ "$ORIGIN" =~ ^[A-Za-z0-9._:-]{1,100}$ ]] || die "--origin: the id of the distribution's origin the gates go in front of"
 [[ "$ORIGIN" != stilebase-gate-* ]] || die "--origin: your site's origin, not the gates'"
@@ -84,6 +90,8 @@ aws cloudfront get-distribution-config --id "$DISTRIBUTION" --output json >"$WOR
   die "couldn't read distribution $DISTRIBUTION"
 ETAG=$(jq -r '.ETag' "$WORK/current.json")
 jq '.DistributionConfig' "$WORK/current.json" >"$WORK/config.json"
+ARN=$(aws cloudfront get-distribution --id "$DISTRIBUTION" --query Distribution.ARN --output text) ||
+  die "couldn't read distribution $DISTRIBUTION"
 
 jq -e --arg o "$ORIGIN" '[.Origins.Items[]? | select(.Id == $o)] | length == 1' "$WORK/config.json" >/dev/null ||
   die "distribution $DISTRIBUTION has no origin \"$ORIGIN\" (its origins: $(jq -r '[.Origins.Items[]?.Id] | join(", ")' "$WORK/config.json"))"
@@ -147,14 +155,15 @@ fi
 
 # --- the stack
 
-KEYS="vpc_origin_id origin_secret_arn group_name load_balancer_dns_name upstream upstream_host domain"
+KEYS="vpc_origin_id origin_secret_arn group_name load_balancer_dns_name upstream upstream_host domain upstream_headers_secret_arn"
 if [ -n "$STACK" ]; then
   [ -z "$TF_OUTPUTS" ] || die "--stack or --terraform-outputs, not both"
   regional cloudformation describe-stacks --stack-name "$STACK" --output json >"$WORK/stack.json" ||
     die "couldn't read stack $STACK"
   jq '.Stacks[0] | ([.Outputs[]? | {(.OutputKey): .OutputValue}] + [.Parameters[]? | {(.ParameterKey): .ParameterValue}])
     | add // {} | {vpc_origin_id: .VpcOriginId, origin_secret_arn: .OriginSecretArn, group_name: .GroupName,
-      load_balancer_dns_name: .LoadBalancerDnsName, upstream: .Upstream, upstream_host: .UpstreamHost, domain: .Domain}' \
+      load_balancer_dns_name: .LoadBalancerDnsName, upstream: .Upstream, upstream_host: .UpstreamHost, domain: .Domain,
+      upstream_headers_secret_arn: .UpstreamHeadersSecretArn}' \
     "$WORK/stack.json" >"$WORK/settings.json"
 elif [ -n "$TF_OUTPUTS" ]; then
   [ -r "$TF_OUTPUTS" ] || die "--terraform-outputs: a file of \`terraform output -json\`"
@@ -170,20 +179,19 @@ missing=$(jq -r --arg keys "$KEYS" '. as $s | [$keys | split(" ")[] | select($s[
 setting() { jq -r --arg k "$1" '.[$k]' "$WORK/settings.json"; }
 VPC_ORIGIN=$(setting vpc_origin_id) ORIGIN_SECRET_ARN=$(setting origin_secret_arn) GROUP=$(setting group_name)
 LB_DNS=$(setting load_balancer_dns_name) UPSTREAM=$(setting upstream) UPSTREAM_HOST=$(setting upstream_host)
-DOMAIN=$(setting domain)
+DOMAIN=$(setting domain) UPSTREAM_HEADERS=$(setting upstream_headers_secret_arn)
 for value in VPC_ORIGIN ORIGIN_SECRET_ARN GROUP LB_DNS; do
   [ -n "${!value}" ] || die "the stack's $value is empty"
 done
 
 ORIGIN_DOMAIN=$(jq -r --arg o "$ORIGIN" '.Origins.Items[] | select(.Id == $o) | .DomainName' "$WORK/config.json")
 S3_ORIGIN=$(jq -r --arg o "$ORIGIN" '.Origins.Items[] | select(.Id == $o) | if .S3OriginConfig then 1 else 0 end' "$WORK/config.json")
+jq --arg o "$ORIGIN" '.Origins.Items[] | select(.Id == $o)' "$WORK/config.json" >"$WORK/site-origin.json"
 UPSTREAM_DOMAIN=$(sed -E 's#^https?://##; s#:[0-9]+$##' <<<"$UPSTREAM")
 
 # the origin request policy: the visitor's Host and address, or (the stack sends your origin its own name) everything
 # but the Host, the gates naming the site by the stack's Domain
 if [ -n "$UPSTREAM_HOST" ]; then
-  [ -n "$DOMAIN" ] || die "the stack sends your origin its own Host (UpstreamHost) but has no Domain: the gates" \
-    "couldn't tell which site a request is for. Set the stack's Domain (your site's), then run this again."
   POLICY=$ALL_VIEWER_EXCEPT_HOST POLICY_NAME=AllViewerExceptHostHeader
 else
   POLICY=$ALL_VIEWER_AND_CLOUDFRONT POLICY_NAME=AllViewerAndCloudFrontHeaders-2022-06
@@ -228,6 +236,32 @@ if [ -s "$WORK/existing-group.json" ] &&
   ! jq -e -n --slurpfile a "$WORK/existing-group.json" --slurpfile b "$WORK/group.json" \
     '$a[0].Members == $b[0].Members and $a[0].FailoverCriteria == $b[0].FailoverCriteria' >/dev/null; then
   problems+=("its origin group \"$GROUP_ID\" isn't the gates' (changed by hand?): remove it first")
+fi
+# what the gates can't do as CloudFront did: sign for a private bucket, add a path, add the origin's own headers
+if jq -e '(.OriginAccessControlId // "") != "" or (.S3OriginConfig.OriginAccessIdentity // "") != ""' "$WORK/site-origin.json" >/dev/null; then
+  problems+=("$ORIGIN is reached with an origin access control or identity (a private bucket): the gates can't sign their requests to it")
+fi
+path_prefix=$(jq -r '.OriginPath // ""' "$WORK/site-origin.json")
+[ -z "$path_prefix" ] ||
+  problems+=("$ORIGIN has an origin path ($path_prefix), which the gates wouldn't add: serve the site at the origin's root, or remove the path")
+if jq -e '(.CustomHeaders.Quantity // 0) > 0' "$WORK/site-origin.json" >/dev/null && [ -z "$UPSTREAM_HEADERS" ]; then
+  headers=$(jq -r '[.CustomHeaders.Items[].HeaderName] | join(", ")' "$WORK/site-origin.json")
+  problems+=("CloudFront adds $headers to requests to $ORIGIN, and the gates would add nothing: put them in a secret ({\"$headers\": \"…\"}, deploy/aws/README.md) and in the stack's UpstreamHeadersSecretArn, then run this again")
+fi
+read_timeout=$(jq -r '.CustomOriginConfig.OriginReadTimeout // .VpcOriginConfig.OriginReadTimeout // 30' "$WORK/site-origin.json")
+if [ "$read_timeout" -gt "$GATE_UPSTREAM_SECONDS" ]; then
+  notes+=("CloudFront waits ${read_timeout} s for $ORIGIN, the gates ${GATE_UPSTREAM_SECONDS} s: a page your site takes longer to start answering will get a 503")
+fi
+if [ -n "$UPSTREAM_HOST" ] && [ -z "$DOMAIN" ]; then
+  notes+=("with an install key (sbi_…), set the stack's Domain to your site's: the gates get your origin's name as Host")
+fi
+if [ -n "$(jq -r '.ContinuousDeploymentPolicyId // ""' "$WORK/config.json")" ]; then
+  notes+=("it has a staging distribution (continuous deployment): the share of traffic sent there skips the gates until you attach it too")
+fi
+stack_tag=$(aws cloudfront list-tags-for-resource --resource "$ARN" \
+  --query "Tags.Items[?Key=='aws:cloudformation:stack-name'].Value | [0]" --output text 2>/dev/null) || stack_tag=""
+if [ -n "$stack_tag" ] && [ "$stack_tag" != None ]; then
+  notes+=("CloudFormation stack $stack_tag manages it: its next update undoes this. Put the same settings in its template (deploy/aws/README.md)")
 fi
 if [ -n "$UPSTREAM_DOMAIN" ] && [ "$UPSTREAM_DOMAIN" != "$ORIGIN_DOMAIN" ]; then
   notes+=("the gates send requests to $UPSTREAM (the stack's Upstream), and $ORIGIN is $ORIGIN_DOMAIN: make sure they're the same site")
@@ -285,6 +319,9 @@ while IFS=$'\t' read -r path methods target; do
   fi
   if jq -e '.LambdaFunctionAssociations.Items[]? | select(.EventType == "origin-request")' "$WORK/behavior.json" >/dev/null; then
     notes+=("behavior $path has an origin-request Lambda@Edge function: if it changes the origin, requests skip the gates")
+  fi
+  if jq -e '.FunctionAssociations.Items[]? | select(.EventType == "viewer-request")' "$WORK/behavior.json" >/dev/null; then
+    notes+=("behavior $path has a viewer-request CloudFront Function: if it picks the origin, requests skip the gates")
   fi
 done < <(behaviors "$WORK/config.json")
 
