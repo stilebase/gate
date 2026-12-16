@@ -32,3 +32,8 @@ output "domain" {
   description = "Your site's domain as the gates know it (empty with a site key), for the attach script"
   value       = var.domain
 }
+
+output "upstream" {
+  description = "Your site as the gates reach it, for the attach script"
+  value       = var.upstream
+}

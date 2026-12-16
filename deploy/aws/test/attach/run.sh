@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # attach.sh's test: a distribution and a stack answered by a stand-in AWS CLI (bin/aws), every case checked on what
-# the script would send CloudFront. Needs bash and jq; no AWS.
+# the script would send CloudFront. Needs bash and jq; no AWS. ATTACH_BASH=/bin/bash runs it on macOS's bash 3.2.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ATTACH="$HERE/../../attach.sh"
+BASH_UNDER_TEST=${ATTACH_BASH:-bash}
 T=$(mktemp -d)
-export T PATH="$HERE/bin:$PATH"
+export T PATH="$HERE/bin:$PATH" CHECK_POLL_SECONDS=0
 trap 'rm -rf "$T"' EXIT
 cd "$T" # where the script saves the distribution as it was
 
@@ -21,11 +22,22 @@ expect() { # what, got, want
 }
 calls() { grep -c -e "$1" "$T/calls.log" || true; }
 new() { jq -r "$1" "$T/updated.json"; }
+saved() { sed -n 's/^the distribution as it was (custom header values left out): //p' "$T/out.txt"; }
+redeploy() { # the distribution as the last update left it
+  jq -n --slurpfile c "$T/updated.json" --arg e "$1" '{ETag: $e, DistributionConfig: $c[0]}' >"$T/distribution.json"
+  : >"$T/calls.log"
+}
+change() { # a jq change to the distribution's config
+  jq ".DistributionConfig |= ($1)" "$T/distribution.json" >"$T/d" && mv "$T/d" "$T/distribution.json"
+}
 
 SECRET=s3cr3t-origin-value-0123456789abcdefABCDEF
 CACHING_DISABLED=4135ea2d-6df8-44a3-9df3-4b5a84be39ad
-ALL_VIEWER=33f36d7e-f396-46d9-90e0-52428a34d9dc
+ALL_VIEWER=216adef6-5c7f-47e4-b989-5492eafa07d3
+ALL_VIEWER_AND_CLOUDFRONT=33f36d7e-f396-46d9-90e0-52428a34d9dc
 EXCEPT_HOST=b689b0a8-53d0-40ab-baf2-68738e2966ac
+G=stilebase-gate-site
+GROUP=stilebase-gate-site-failover
 
 behavior() { # path target methods...
   local path=$1 target=$2
@@ -38,7 +50,7 @@ behavior() { # path target methods...
 
 # a distribution: the default behavior (every method) and /blog/* (GET, HEAD) on the site's origin, /assets/* on S3
 fresh() {
-  rm -f "$T"/*.json "$T/refuse-update" "$T/calls.log" "$T/instance"
+  rm -f "$T"/*.json "$T/refuse-update" "$T/calls.log" "$T/instance" "$T/check-pending"
   : >"$T/calls.log"
   printf '%s,next-secret-value-0123456789abcdefABCDEF\n' "$SECRET" >"$T/origin-secret"
   local default blog assets
@@ -48,7 +60,8 @@ fresh() {
   jq -n --argjson d "$default" --argjson b "$blog" --argjson a "$assets" '{ETag: "E1", DistributionConfig: {
     CallerReference: "ref", Comment: "", Enabled: true,
     Origins: {Quantity: 2, Items: [
-      {Id: "site", DomainName: "origin.shop.example", OriginPath: "", CustomHeaders: {Quantity: 0},
+      {Id: "site", DomainName: "origin.shop.example", OriginPath: "", CustomHeaders: {Quantity: 1,
+         Items: [{HeaderName: "X-Own-Secret", HeaderValue: "owners-own-origin-secret"}]},
        CustomOriginConfig: {HTTPPort: 80, HTTPSPort: 443, OriginProtocolPolicy: "https-only"},
        ConnectionAttempts: 3, ConnectionTimeout: 10},
       {Id: "assets", DomainName: "assets.s3.amazonaws.com", OriginPath: "", CustomHeaders: {Quantity: 0},
@@ -67,140 +80,185 @@ stack() { # upstream host, domain
       {OutputKey: "OriginSecretArn", OutputValue: "arn:aws:secretsmanager:eu-west-1:111122223333:secret:origin-AbCdEf"},
       {OutputKey: "GroupName", OutputValue: "shop-gates"},
       {OutputKey: "LoadBalancerDnsName", OutputValue: "shop-nlb-123.elb.eu-west-1.amazonaws.com"}],
-    Parameters: [{ParameterKey: "UpstreamHost", ParameterValue: $host}, {ParameterKey: "Domain", ParameterValue: $domain}]}]}' \
+    Parameters: [{ParameterKey: "Upstream", ParameterValue: "https://origin.shop.example"},
+      {ParameterKey: "UpstreamHost", ParameterValue: $host}, {ParameterKey: "Domain", ParameterValue: $domain}]}]}' \
     >"$T/stack.json"
 }
-attach() { "$ATTACH" --distribution E2ABCDEF123 --origin site "$@" </dev/null 2>"$T/out.txt"; }
+run_attach() { "$BASH_UNDER_TEST" "$ATTACH" "$@" </dev/null 2>"$T/out.txt"; }
+attach() { run_attach --distribution E2ABCDEF123 --origin site "$@"; }
 
 echo "== attached"
 fresh
-attach --stack shop --region eu-west-1 --yes && pass "attached" || fail "attach: $(cat "$T/out.txt")"
-expect "the gates' origin" "$(new '.Origins.Items[] | select(.Id == "stilebase-gate") | [.DomainName, .VpcOriginConfig.VpcOriginId,
+attach --stack shop --site-host --yes && pass "attached" || fail "attach: $(cat "$T/out.txt")"
+expect "the gates' origin" "$(new '.Origins.Items[] | select(.Id == "stilebase-gate-site") | [.DomainName, .VpcOriginConfig.VpcOriginId,
   .VpcOriginConfig.OriginReadTimeout, .VpcOriginConfig.OriginKeepaliveTimeout, .ConnectionAttempts, .ConnectionTimeout] | join(" ")')" \
-  "shop-nlb-123.elb.eu-west-1.amazonaws.com vo_0123 120 60 1 2"
+  "shop-nlb-123.elb.eu-west-1.amazonaws.com vo_0123 60 60 1 2"
 expect "... its header: the current origin secret" \
-  "$(new '.Origins.Items[] | select(.Id == "stilebase-gate") | .CustomHeaders.Items[] | "\(.HeaderName)=\(.HeaderValue)"')" \
+  "$(new '.Origins.Items[] | select(.Id == "stilebase-gate-site") | .CustomHeaders.Items[] | "\(.HeaderName)=\(.HeaderValue)"')" \
   "X-Stilebase-Origin=$SECRET"
 expect "the site's origin unchanged" "$(new '.Origins.Items[] | select(.Id == "site") | .ConnectionAttempts')" "3"
 expect "an origin group: the gates, then the site on 502/504" \
   "$(new '.OriginGroups | [.Quantity, (.Items[0] | .Id, (.Members.Items | map(.OriginId) | join(",")), (.FailoverCriteria.StatusCodes.Items | map(tostring) | join(",")))] | join(" ")')" \
-  "1 stilebase-gate-site stilebase-gate,site 502,504"
-expect "the default behavior (writes): the gates alone" "$(new '.DefaultCacheBehavior.TargetOriginId')" "stilebase-gate"
-expect "/blog/* (read-only): the origin group" "$(new '.CacheBehaviors.Items[0].TargetOriginId')" "stilebase-gate-site"
+  "1 $GROUP $G,site 502,504"
+expect "the default behavior (writes): the gates alone" "$(new '.DefaultCacheBehavior.TargetOriginId')" "$G"
+expect "/blog/* (read-only): the origin group" "$(new '.CacheBehaviors.Items[0].TargetOriginId')" "$GROUP"
 expect "... caching off, the visitor's headers" \
   "$(new '[.DefaultCacheBehavior, .CacheBehaviors.Items[0]] | map(.CachePolicyId + " " + .OriginRequestPolicyId) | unique | join("|")')" \
-  "$CACHING_DISABLED $ALL_VIEWER"
+  "$CACHING_DISABLED $ALL_VIEWER_AND_CLOUDFRONT"
 expect "... their methods unchanged" "$(new '.DefaultCacheBehavior.AllowedMethods.Quantity, .CacheBehaviors.Items[0].AllowedMethods.Quantity' | tr '\n' ' ')" "7 2 "
 expect "/assets/* (another origin) untouched" "$(new '.CacheBehaviors.Items[1] | .TargetOriginId + " " + .CachePolicyId + " " + (.OriginRequestPolicyId // "-")')" \
   "assets 658327ea-f89d-4fab-a63d-7e88639e58f6 -"
+expect "403 and 503 never cached, the 404 page kept" \
+  "$(new '.CustomErrorResponses | [.Quantity, (.Items[] | "\(.ErrorCode):\(.ErrorCachingMinTTL):\(.ResponsePagePath // "-")")] | join(" ")')" \
+  "3 404:10:/404.html 403:0:- 503:0:-"
 expect "the rest of the distribution untouched" \
-  "$(jq -n --slurpfile a "$T/distribution.json" --slurpfile b "$T/updated.json" '($a[0].DistributionConfig | del(.Origins, .OriginGroups, .DefaultCacheBehavior, .CacheBehaviors)) == ($b[0] | del(.Origins, .OriginGroups, .DefaultCacheBehavior, .CacheBehaviors))')" "true"
+  "$(jq -n --slurpfile a "$T/distribution.json" --slurpfile b "$T/updated.json" 'def rest: del(.Origins, .OriginGroups, .DefaultCacheBehavior, .CacheBehaviors, .CustomErrorResponses);
+    ($a[0].DistributionConfig | rest) == ($b[0] | rest)')" "true"
 expect "... sent with the ETag read" "$(calls 'update-distribution --id E2ABCDEF123 --if-match E1')" "1"
 expect "the secret never shown" "$(grep -c "$SECRET" "$T/out.txt" || true)" "0"
-saved=$(sed -n 's/^the distribution as it was: //p' "$T/out.txt")
-expect "the earlier config saved" "$(jq -r '.DefaultCacheBehavior.TargetOriginId' "$saved" 2>/dev/null)" "site"
-rm -f "$saved"
+expect "the earlier config saved" "$(jq -r '.DefaultCacheBehavior.TargetOriginId' "$(saved)" 2>/dev/null)" "site"
+expect "... readable only by its owner" "$(ls -l "$(saved)" | cut -c1-10)" "-rw-------"
+expect "... without the origins' secrets" "$(grep -c "owners-own-origin-secret" "$(saved)" || true)" "0"
 expect "no check without --check-url" "$(calls 'ssm send-command')" "0"
 
 echo "== attached again"
-jq -n --slurpfile c "$T/updated.json" '{ETag: "E2", DistributionConfig: $c[0]}' >"$T/distribution.json"
-: >"$T/calls.log"
-attach --stack shop --yes && pass "a second run" || fail "again: $(cat "$T/out.txt")"
+redeploy E2
+attach --stack shop --site-host --yes && pass "a second run" || fail "again: $(cat "$T/out.txt")"
 expect "... nothing to change" "$(calls update-distribution) $(grep -c "already attached" "$T/out.txt")" "0 1"
 
 echo "== a new origin secret"
 printf 'next-secret-value-0123456789abcdefABCDEF\n' >"$T/origin-secret"
-rm -f "$T/updated.json"
-attach --stack shop --yes && pass "attached again" || fail "$(cat "$T/out.txt")"
-expect "... the new secret set" "$(new '.Origins.Items[] | select(.Id == "stilebase-gate") | .CustomHeaders.Items[0].HeaderValue')" \
+attach --stack shop --site-host --yes && pass "attached again" || fail "$(cat "$T/out.txt")"
+expect "... the new secret set" "$(new '.Origins.Items[] | select(.Id == "stilebase-gate-site") | .CustomHeaders.Items[0].HeaderValue')" \
   "next-secret-value-0123456789abcdefABCDEF"
-rm -f distribution-E2ABCDEF123-*.json
+expect "... the copy saved holds no secret" "$(grep -c "$SECRET" "$(saved)" || true)" "0"
 
 echo "== detached"
-jq -n --slurpfile c "$T/updated.json" '{ETag: "E3", DistributionConfig: $c[0]}' >"$T/distribution.json"
-: >"$T/calls.log"
-"$ATTACH" --detach --distribution E2ABCDEF123 --origin site --yes </dev/null 2>"$T/out.txt" && pass "detached" || fail "detach: $(cat "$T/out.txt")"
+redeploy E3
+run_attach --detach --distribution E2ABCDEF123 --origin site --yes && pass "detached" || fail "detach: $(cat "$T/out.txt")"
 expect "behaviors back to the site" "$(new '.DefaultCacheBehavior.TargetOriginId, .CacheBehaviors.Items[0].TargetOriginId' | tr '\n' ' ')" "site site "
 expect "the gates' origin and group removed" "$(new '([.Origins.Items[].Id] | join(",")), .OriginGroups.Quantity' | tr '\n' ' ')" "site,assets 0 "
-rm -f distribution-E2ABCDEF123-*.json
+redeploy E4
+run_attach --detach --distribution E2ABCDEF123 --origin site --yes && pass "detached again" || fail "$(cat "$T/out.txt")"
+expect "... nothing to do" "$(calls update-distribution)" "0"
+fresh
+attach --stack shop --site-host --yes
+redeploy E5
+run_attach --detach --distribution E2ABCDEF123 --origin assets --yes && pass "another origin's detach" || fail "$(cat "$T/out.txt")"
+expect "... never moves the site's behaviors" "$(calls update-distribution)" "0"
 
 echo "== what the gates can't work with"
 fresh
-jq '.DistributionConfig.CustomErrorResponses.Items += [{ErrorCode: 403, ResponsePagePath: "/denied.html", ResponseCode: "403"}]' \
-  "$T/distribution.json" >"$T/d" && mv "$T/d" "$T/distribution.json"
-attach --stack shop --yes && fail "attached over a 403 page" || pass "a custom 403 page: refused"
+change '.CustomErrorResponses.Items += [{ErrorCode: 403, ResponsePagePath: "/denied.html", ResponseCode: "403"}]'
+attach --stack shop --site-host --yes && fail "attached over a 403 page" || pass "a custom 403 page: refused"
 expect "... said" "$(grep -c "custom error response for 403" "$T/out.txt")" "1"
 expect "... nothing sent" "$(calls update-distribution)" "0"
 
 fresh
-jq '.DistributionConfig.CacheBehaviors.Items[0] |= (del(.CachePolicyId) + {ForwardedValues: {QueryString: false}, MinTTL: 0})' \
-  "$T/distribution.json" >"$T/d" && mv "$T/d" "$T/distribution.json"
-attach --stack shop --yes && fail "attached over legacy settings" || pass "legacy cache settings: refused"
+change '.CustomErrorResponses.Items += [{ErrorCode: 503, ErrorCachingMinTTL: 300}]'
+attach --stack shop --site-host --yes && pass "a cached 503 (no page): taken" || fail "$(cat "$T/out.txt")"
+expect "... cached no more" "$(new '.CustomErrorResponses.Items[] | select(.ErrorCode == 503) | .ErrorCachingMinTTL')" "0"
+
+fresh
+change '.CacheBehaviors.Items[0] |= (del(.CachePolicyId) + {ForwardedValues: {QueryString: false}, MinTTL: 0})'
+attach --stack shop --site-host --yes && fail "attached over legacy settings" || pass "legacy cache settings: refused"
 expect "... said" "$(grep -c "behavior /blog/\* uses the legacy cache settings" "$T/out.txt")" "1"
 
 fresh
-jq '.DistributionConfig.DefaultCacheBehavior.OriginRequestPolicyId = "216adef6-5c7f-47e4-b989-5492eafa07d3"' \
-  "$T/distribution.json" >"$T/d" && mv "$T/d" "$T/distribution.json"
-attach --stack shop --yes && fail "replaced an origin request policy" || pass "another origin request policy: refused"
-expect "... said" "$(grep -c "has origin request policy 216adef6" "$T/out.txt")" "1"
+change '.DefaultCacheBehavior.OriginRequestPolicyId = "acba4595-bd28-49b8-b9fe-13317c0390fa"'
+attach --stack shop --site-host --yes && fail "replaced an origin request policy" || pass "another origin request policy: refused"
+expect "... said" "$(grep -c "has origin request policy acba4595" "$T/out.txt")" "1"
 
 fresh
-jq '.DistributionConfig.Origins.Items += [{Id: "stilebase-gate", DomainName: "other.elb", VpcOriginConfig: {VpcOriginId: "vo_other"}}]' \
-  "$T/distribution.json" >"$T/d" && mv "$T/d" "$T/distribution.json"
-attach --stack shop --yes && fail "replaced another stack's origin" || pass "another stack's gates: refused"
+change ".DefaultCacheBehavior.OriginRequestPolicyId = \"$ALL_VIEWER\" | .CacheBehaviors.Items[0].OriginRequestPolicyId = \"$ALL_VIEWER\""
+attach --stack shop --yes && pass "AllViewer: taken (the visitor's Host already)" || fail "$(cat "$T/out.txt")"
+expect "... becomes AllViewerAndCloudFrontHeaders" "$(new '.DefaultCacheBehavior.OriginRequestPolicyId')" "$ALL_VIEWER_AND_CLOUDFRONT"
 
 fresh
-"$ATTACH" --distribution E2ABCDEF123 --origin nope --stack shop --yes </dev/null 2>"$T/out.txt" &&
-  fail "an unknown origin" || pass "an unknown origin: refused"
+change '.Origins.Items += [{Id: "stilebase-gate-site", DomainName: "other.elb", VpcOriginConfig: {VpcOriginId: "vo_other"}}]'
+attach --stack shop --site-host --yes && fail "replaced another stack's origin" || pass "another stack's gates: refused"
+
+fresh
+run_attach --distribution E2ABCDEF123 --origin nope --stack shop --yes && fail "an unknown origin" || pass "an unknown origin: refused"
 expect "... said, with the origins there" "$(grep -c 'no origin "nope" (its origins: site, assets)' "$T/out.txt")" "1"
 
-echo "== the origin's own Host"
+echo "== the Host the origin gets"
 fresh
-stack origin-alb.example ""
+attach --stack shop --yes && fail "changed the Host the origin gets" || pass "an origin that got its own name: refused"
+expect "... said how, for each behavior" "$(grep -c "set the stack's UpstreamHost to origin.shop.example" "$T/out.txt")" "2"
+stack origin.shop.example ""
 attach --stack shop --yes && fail "attached without a Domain" || pass "UpstreamHost without Domain: refused"
-stack origin-alb.example shop.example
-attach --stack shop --yes && pass "with a Domain" || fail "$(cat "$T/out.txt")"
+stack origin.shop.example shop.example
+attach --stack shop --yes && pass "with UpstreamHost and Domain" || fail "$(cat "$T/out.txt")"
 expect "... AllViewerExceptHostHeader" "$(new '.DefaultCacheBehavior.OriginRequestPolicyId')" "$EXCEPT_HOST"
-rm -f distribution-E2ABCDEF123-*.json
+
+fresh
+change '.Origins.Items[0] |= (del(.CustomOriginConfig) + {S3OriginConfig: {OriginAccessIdentity: ""}})'
+attach --stack shop --site-host --yes && fail "an S3 origin with the visitor's Host" || pass "an S3 origin: refused"
+
+echo "== other ways to the site"
+fresh
+change '.Origins.Items += [{Id: "site-dr", DomainName: "dr.shop.example"}, {Id: "site-again", DomainName: "origin.shop.example"}]
+  | .OriginGroups = {Quantity: 1, Items: [{Id: "own-failover", Members: {Quantity: 2, Items: [{OriginId: "site"}, {OriginId: "site-dr"}]},
+      FailoverCriteria: {StatusCodes: {Quantity: 1, Items: [500]}}}]}
+  | .CacheBehaviors.Items += [{PathPattern: "/docs/*", TargetOriginId: "own-failover", AllowedMethods: {Quantity: 2, Items: ["GET", "HEAD"]}, CachePolicyId: "x"},
+      {PathPattern: "/api/*", TargetOriginId: "site-again", AllowedMethods: {Quantity: 2, Items: ["GET", "HEAD"]}, CachePolicyId: "x"}]
+  | .CacheBehaviors.Quantity = 4'
+attach --stack shop --site-host --yes && pass "attached" || fail "$(cat "$T/out.txt")"
+expect "... /docs/* (an origin group with the site) said to skip the gates" "$(grep -c "/docs/\* (own-failover): reaches your site WITHOUT the gates" "$T/out.txt")" "1"
+expect "... /api/* (the site under another id) too" "$(grep -c "/api/\* (site-again): reaches your site WITHOUT the gates" "$T/out.txt")" "1"
+expect "... /assets/* only another origin" "$(grep -c "/assets/\* (assets): another origin$" "$T/out.txt")" "1"
+expect "... their group kept" "$(new '[.OriginGroups.Items[].Id] | sort | join(",")')" "own-failover,$GROUP"
 
 echo "== Terraform's outputs"
 fresh
 rm -f "$T/stack.json"
 jq -n '{vpc_origin_id: {value: "vo_tf"}, origin_secret_arn: {value: "arn:aws:secretsmanager:eu-west-1:1:secret:o"},
-  group_name: {value: "tf-gates"}, load_balancer_dns_name: {value: "tf-nlb.elb.amazonaws.com"}, upstream_host: {value: ""},
-  domain: {value: ""}}' >"$T/outputs.json"
-attach --terraform-outputs "$T/outputs.json" --yes && pass "from Terraform's outputs" || fail "$(cat "$T/out.txt")"
-expect "... its VPC origin" "$(new '.Origins.Items[] | select(.Id == "stilebase-gate") | .VpcOriginConfig.VpcOriginId')" "vo_tf"
-rm -f distribution-E2ABCDEF123-*.json
+  group_name: {value: "tf-gates"}, load_balancer_dns_name: {value: "tf-nlb.elb.amazonaws.com"},
+  upstream: {value: "https://origin.shop.example"}, upstream_host: {value: ""}, domain: {value: ""}}' >"$T/outputs.json"
+attach --terraform-outputs "$T/outputs.json" --site-host --yes && pass "a root module's outputs" || fail "$(cat "$T/out.txt")"
+expect "... its VPC origin" "$(new '.Origins.Items[] | select(.Id == "stilebase-gate-site") | .VpcOriginConfig.VpcOriginId')" "vo_tf"
+jq '{stilebase_gate: {value: map_values(.value), type: "object"}}' "$T/outputs.json" >"$T/module.json"
+rm -f "$T/updated.json"
+attach --terraform-outputs "$T/module.json" --site-host --yes && pass "an output holding the module" || fail "$(cat "$T/out.txt")"
+expect "... its VPC origin" "$(new '.Origins.Items[] | select(.Id == "stilebase-gate-site") | .VpcOriginConfig.VpcOriginId')" "vo_tf"
+jq 'del(.domain)' "$T/outputs.json" >"$T/partial.json"
+attach --terraform-outputs "$T/partial.json" --site-host --yes && fail "outputs missing one" || pass "an output missing: refused"
+expect "... named" "$(grep -c "lack domain" "$T/out.txt")" "1"
 
 echo "== no answer, no change"
 fresh
-attach --stack shop && fail "changed without a yes" || pass "no terminal, no --yes: refused"
+attach --stack shop --site-host && fail "changed without a yes" || pass "no terminal, no --yes: refused"
 expect "... nothing sent" "$(calls update-distribution)" "0"
 
-echo "== CloudFront refuses the response timeout"
+echo "== CloudFront refuses it"
 fresh
-echo "InvalidArgument: The parameter OriginReadTimeout must be between 1 and 60" >"$T/refuse-update"
-attach --stack shop --yes && fail "said done" || pass "refused: said"
-expect "... how to raise it" "$(grep -c "Response timeout per origin" "$T/out.txt")" "1"
+echo "InvalidArgument: something" >"$T/refuse-update"
+attach --stack shop --site-host --yes && fail "said done" || pass "refused: said"
+expect "... CloudFront's reason shown" "$(grep -c "InvalidArgument: something" "$T/out.txt")" "1"
 
 echo "== the install check"
 fresh
 echo '{"Status": "Success", "StandardOutputContent": "ok: the key\nok: a 402 for StilebaseCheck\n", "StandardErrorContent": ""}' >"$T/check-result"
-attach --stack shop --yes --check-url "https://shop.example/blog/a-priced-page?x=1" && pass "attached and checked" || fail "$(cat "$T/out.txt")"
+echo 3 >"$T/check-pending"
+attach --stack shop --site-host --yes --check-url "https://shop.example/blog/a-priced-page?x=1" && pass "attached and checked" || fail "$(cat "$T/out.txt")"
 expect "... on a gate in service" "$(calls 'send-command --instance-ids i-0123456789abcdef0')" "1"
 expect "... the URL, quoted" "$(jq -r '.commands[0]' "$T/command.json" | grep -o "check '.*'")" "check 'https://shop.example/blog/a-priced-page?x=1'"
+expect "... waited while it ran" "$(calls get-command-invocation)" "4"
 expect "... its result shown" "$(grep -c "a 402 for StilebaseCheck" "$T/out.txt")" "1"
-rm -f distribution-E2ABCDEF123-*.json
 
 fresh
 echo '{"Status": "Failed", "StandardOutputContent": "FAIL: a cached page\n", "StandardErrorContent": ""}' >"$T/check-result"
-attach --stack shop --yes --check-url "https://shop.example/p" && fail "a failed check, passed" || pass "a failed check: said"
+attach --stack shop --site-host --yes --check-url "https://shop.example/p" && fail "a failed check, passed" || pass "a failed check: said"
 expect "... its findings shown" "$(grep -c "FAIL: a cached page" "$T/out.txt")" "1"
-rm -f distribution-E2ABCDEF123-*.json
 
 fresh
-attach --stack shop --yes --check-url "https://shop.example/p';reboot;'" && fail "took a quote" || pass "a URL with a quote: refused"
+echo 1000 >"$T/check-pending"
+attach --stack shop --site-host --yes --check-url "https://shop.example/p" && fail "a check never done, passed" || pass "a check still running: said"
+expect "... as still running" "$(grep -c "still runs after 10 minutes" "$T/out.txt")" "1"
+
+fresh
+attach --stack shop --site-host --yes --check-url "https://shop.example/p';reboot;'" && fail "took a quote" || pass "a URL with a quote: refused"
 expect "... before anything" "$(calls update-distribution)" "0"
 
 [ "$failed" = 0 ] && echo "every check passed" || { echo "some checks failed"; exit 1; }

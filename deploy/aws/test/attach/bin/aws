@@ -33,6 +33,14 @@ case "$1 $2" in
     cp "${file#file://}" "$T/command.json"
     echo cmd-1 ;;
   "ssm wait") ;;
-  "ssm get-command-invocation") cat "$T/check-result" ;;
+  "ssm get-command-invocation")
+    # /work/check-pending: how many times it's still running
+    left=$(cat "$T/check-pending" 2>/dev/null || echo 0)
+    if [ "$left" -gt 0 ]; then
+      echo $((left - 1)) >"$T/check-pending"
+      echo '{"Status": "InProgress", "StandardOutputContent": "", "StandardErrorContent": ""}'
+    else
+      cat "$T/check-result"
+    fi ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
 esac

@@ -58,14 +58,18 @@ Two ways to install the same resources:
    The gates read it within a minute; until then, every request passes. With Terraform, prefer a secret you make
    yourself (`key_secret_arn`): one the module makes is new, and blank, whenever it's replaced (renaming the
    install), and the gates then pass every request until the key is put back.
-3. **Connect your distribution** with `attach.sh` (the AWS CLI v2 and `jq`, with credentials for the distribution's
-   account), naming your distribution, the origin the gates stand in front of, and the stack:
+3. **Connect your distribution** with `attach.sh` (bash, the AWS CLI v2 and `jq`, with credentials for the
+   distribution's account), naming your distribution, the origin the gates stand in front of (your stack's
+   `Upstream`), and the stack:
 
    ```bash
    deploy/aws/attach.sh --distribution E2ABC… --origin <your origin's id> --stack <stack name> \
      --region <the stack's region> --check-url https://your-site.example/a-priced-page
-   # Terraform: terraform output -json > outputs.json, then --terraform-outputs outputs.json instead of --stack
    ```
+
+   With Terraform, give it the module's outputs instead of `--stack`: add `output "stilebase_gate" { value =
+   module.<your module's name> }` to your configuration, then `terraform output -json > outputs.json` and
+   `--terraform-outputs outputs.json`.
 
    It shows what it will change and asks first. Only the behaviors sent to that origin change:
 
@@ -73,16 +77,26 @@ Two ways to install the same resources:
      the gates can't be reached (CloudFront's `502` or `504`), so your site stays up;
    - those that take writes (`POST`, `PUT`…) go to **the gates alone**: CloudFront can't send a write around them;
    - each gets the managed `CachingDisabled` policy (a cached page would reach agents without the gates hearing of
-     it) and an origin request policy carrying the visitor's address (`AllViewerAndCloudFrontHeaders-2022-06`, or
-     `AllViewerExceptHostHeader` when the stack sends your origin its own `Host`, `UpstreamHost`; then set `Domain`).
+     it) and an origin request policy carrying the visitor's address.
 
-   The gates' origin is the stack's VPC origin with `X-Stilebase-Origin` set to the origin secret, one connection
-   attempt (CloudFront would otherwise send a paid request twice), 2 seconds to connect, 120 seconds for an answer
-   (above the gate's 90-second budget for a paid request; above 60 needs a quota increase: Service Quotas →
-   CloudFront → "Response timeout per origin") and a 60-second keep-alive. A behavior's methods are never changed.
-   It saves the distribution as it was to a file first, and it stops, changing nothing, when the distribution has
-   something the gates can't work with: a custom error response replacing a `403` or `503` (the gates' block and a
-   payment's retry), or answering `200`; a behavior on the legacy cache settings; another origin request policy.
+   **The `Host` your origin gets.** Without the stack's `UpstreamHost`, the visitor's (`AllViewerAndCloudFrontHeaders-2022-06`):
+   right when your origin serves your site's own name. If CloudFront sent your origin its own name until now (a
+   behavior with no origin request policy), the script stops: set the stack's `UpstreamHost` to your origin's name
+   and `Domain` to your site's (then `AllViewerExceptHostHeader`: your origin keeps getting its own name), or run it
+   with `--site-host` if your origin serves your site's own name too. An S3 origin always needs `UpstreamHost`.
+
+   The gates' origin (`stilebase-gate-<your origin's id>`) is the stack's VPC origin with `X-Stilebase-Origin` set to
+   the origin secret, one connection attempt (CloudFront would otherwise send a paid request twice), 2 seconds to
+   connect, 60 seconds for an answer (above the gate's 25 seconds for a paid request or your site's answer) and a
+   60-second keep-alive. Your distribution's `403` and `503` answers are never cached at the edge (a block and a
+   payment's retry are for one request). A behavior's methods are never changed.
+
+   It saves the distribution as it was to a file first (its origins' custom header values left out), and it stops,
+   changing nothing, when the distribution has something the gates can't work with: a custom error response
+   replacing a `403` or `503` (the gates' block and a payment's retry), or answering `200`; a behavior on the legacy
+   cache settings; another origin request policy. It lists the behaviors that don't go through the gates, and warns
+   about those that still reach your site (another origin with its name, or an origin group with it): agents read
+   those free, so attach that origin too, or change them.
 
    Then it waits for CloudFront to deploy, and runs the install check on a gate (Systems Manager). To run the check
    yourself on an instance (Session Manager):
@@ -92,8 +106,12 @@ Two ways to install the same resources:
      /usr/local/bin/stilebase-gate check https://your-site.example/a-priced-page
    ```
 
-4. **Close the other ways in.** Your origin must answer only CloudFront and the gates (the NAT gateway's address);
-   otherwise an agent can ask it directly and read free. No WAF rule in front that blocks AI agents before the gates.
+4. **Close the other ways in.** Your origin must answer only your distribution and the gates; otherwise an agent can
+   ask it directly and read free. An allow-list of CloudFront's addresses isn't enough (every AWS customer's
+   distributions share them, so anyone can put your origin behind their own): have your origin require a secret
+   header, set on your distribution's origin for it (a custom header, for the way around the gates) and in the
+   stack's `UpstreamHeadersSecretArn` (the gates add it), or keep your origin private, reached only through your
+   VPC. No WAF rule in front that blocks AI agents before the gates: nothing would be left to charge.
 
 ## Upgrading, resizing
 
@@ -105,9 +123,10 @@ Two ways to install the same resources:
   Stilebase outage would set off.
 - **Terraform:** take the module at the new release's tag (and its `gate_sha256`). A new launch template replaces a
   third of the gates at a time, new ones first, each counted healthy after 5 minutes, and rolls back on the alarms.
-- **A new origin secret:** put it in the stack's origin secret first, before the old one (`new,old`: the gates take
-  both); after a minute (the gates read it), run `attach.sh` again, which sets the first on CloudFront; once
-  CloudFront has deployed that, leave only the new one in the secret.
+- **A new origin secret:** the gates read it when they start. Put it in the stack's origin secret before the old
+  one (`new,old`: the gates take both), replace the gates (`aws autoscaling start-instance-refresh
+  --auto-scaling-group-name <GroupName>`, and wait for it to finish), then run `attach.sh` again, which sets the first
+  on CloudFront. Once CloudFront has deployed that, leave only the new one in the secret and replace the gates again.
 
 ## Removing
 
