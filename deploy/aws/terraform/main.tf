@@ -193,14 +193,25 @@ resource "aws_iam_role_policy" "gates" {
     Version = "2012-10-17"
     Statement = concat([
       { Effect = "Allow", Action = "secretsmanager:GetSecretValue", Resource = local.secrets },
-      # Run Command (the attach script runs the install check through it) and Session Manager: the agent's own actions
-      # only. Not AmazonSSMManagedInstanceCore, which also reads every SSM parameter in the account.
+      # Run Command (the attach script runs the install check through it), Session Manager, and State Manager, patching
+      # and inventory where the account uses them: AmazonSSMManagedInstanceCore's actions without GetParameter(s),
+      # which read every SSM parameter in the account.
       {
         Effect = "Allow"
         Action = [
           "ssm:UpdateInstanceInformation",
           "ssm:ListInstanceAssociations",
           "ssm:UpdateInstanceAssociationStatus",
+          "ssm:DescribeAssociation",
+          "ssm:GetDeployablePatchSnapshotForInstance",
+          "ssm:GetDocument",
+          "ssm:DescribeDocument",
+          "ssm:GetManifest",
+          "ssm:ListAssociations",
+          "ssm:PutInventory",
+          "ssm:PutComplianceItems",
+          "ssm:PutConfigurePackageResult",
+          "ssm:UpdateAssociationStatus",
           "ec2messages:AcknowledgeMessage",
           "ec2messages:DeleteMessage",
           "ec2messages:FailMessage",

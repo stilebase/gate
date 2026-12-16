@@ -285,6 +285,16 @@ Resources:
             - ssm:UpdateInstanceInformation
             - ssm:ListInstanceAssociations
             - ssm:UpdateInstanceAssociationStatus
+            - ssm:DescribeAssociation
+            - ssm:GetDeployablePatchSnapshotForInstance
+            - ssm:GetDocument
+            - ssm:DescribeDocument
+            - ssm:GetManifest
+            - ssm:ListAssociations
+            - ssm:PutInventory
+            - ssm:PutComplianceItems
+            - ssm:PutConfigurePackageResult
+            - ssm:UpdateAssociationStatus
             - ec2messages:AcknowledgeMessage
             - ec2messages:DeleteMessage
             - ec2messages:FailMessage

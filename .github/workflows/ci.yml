@@ -55,7 +55,7 @@ jobs:
       - run: deploy/aws/test/attach/run.sh
       - name: The CloudFormation template is current, and valid
         run: |
-          pip install --quiet pyyaml==6.0.3 cfn-lint==1.63.0
+          pip install --quiet pyyaml==6.0.4 cfn-lint==1.63.0
           python3 deploy/aws/cloudformation/build.py --check
           cfn-lint deploy/aws/cloudformation/gate.yaml
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2

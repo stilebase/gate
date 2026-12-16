@@ -93,6 +93,16 @@ SSM_AGENT = [
     "ssm:UpdateInstanceInformation",
     "ssm:ListInstanceAssociations",
     "ssm:UpdateInstanceAssociationStatus",
+    "ssm:DescribeAssociation",
+    "ssm:GetDeployablePatchSnapshotForInstance",
+    "ssm:GetDocument",
+    "ssm:DescribeDocument",
+    "ssm:GetManifest",
+    "ssm:ListAssociations",
+    "ssm:PutInventory",
+    "ssm:PutComplianceItems",
+    "ssm:PutConfigurePackageResult",
+    "ssm:UpdateAssociationStatus",
     "ec2messages:AcknowledgeMessage",
     "ec2messages:DeleteMessage",
     "ec2messages:FailMessage",
@@ -341,8 +351,9 @@ def template(version: str, sha256: str) -> dict:
                             "Statement": [
                                 {"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": secrets},
                                 # Run Command (the attach script runs the install check through it) and Session
-                                # Manager: the agent's own actions only. Not AmazonSSMManagedInstanceCore, which also
-                                # reads every SSM parameter in the account (other applications' secrets among them).
+                                # Manager, and State Manager, patching and inventory where the account uses them:
+                                # AmazonSSMManagedInstanceCore's actions without GetParameter(s), which read every SSM
+                                # parameter in the account (other applications' secrets among them).
                                 {"Effect": "Allow", "Action": SSM_AGENT, "Resource": "*"},
                                 if_(
                                     "HasKmsKey",
