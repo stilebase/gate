@@ -310,6 +310,9 @@ struct Holding {
     /// The last enroll call started, and whether one is out.
     enroll_at: Option<Instant>,
     enrolling: bool,
+    /// The last enroll call got a usable answer (false until one does): a host without a site then is Stilebase's
+    /// answer (waiting for the owner's yes), not a decision missing.
+    enroll_answered: bool,
     /// The process's first enroll call: when it started, and its end.
     first_enroll: Option<(Instant, watch::Receiver<bool>)>,
     /// Hosts seen while there's no primary, least recently seen first.
@@ -1061,6 +1064,7 @@ impl Gate {
             return; // another key since: this answer is about a key the gate no longer holds
         }
         h.enrolling = false;
+        h.enroll_answered = !failed;
         if refused_key {
             h.refused = true;
         } else if answer.is_some() {
@@ -1197,18 +1201,24 @@ impl Gate {
             }
         }
         // the key changed while this request waited: it passes rather than be decided by another key's site
-        let site = {
+        let (site, answered) = {
             let h = self.holding();
             if h.generation != generation {
                 return PASS;
             }
-            h.lane_of(holder)
+            (h.lane_of(holder), h.enroll_answered)
         };
         let Some(site) = site else {
+            // no site because the install key's enroll got no usable answer (none yet, unreachable, an error, the
+            // key refused): undecided; one Stilebase answered (a host waiting for the owner's yes) isn't
+            if !answered {
+                crate::health::undecided();
+            }
             return PASS;
         };
         let deadline = deadline.unwrap_or(site.started + SETTINGS_WAIT);
         let Some(settings) = Gate::settings_of(&site, deadline).await else {
+            crate::health::undecided();
             return PASS;
         };
         if !settings.enabled {
@@ -1249,6 +1259,7 @@ impl Gate {
             }
             let probe = match state.breaker.admit(now, budget) {
                 Admit::No => {
+                    crate::health::undecided();
                     // open: everyone passes; a payment gets 503 rather than a page whose payment can't be told
                     return if paying {
                         Check::Respond(unknown_payment(UNKNOWN_RETRY))
@@ -1288,13 +1299,21 @@ impl Gate {
             // Another request like this one is being asked about: its answer is ours (never remembered here).
             let answer =
                 tokio::time::timeout(budget, shared.answer.wait_for(Option::is_some)).await;
-            let answer = match answer {
-                Ok(Ok(a)) => a.clone().unwrap_or(UNUSABLE),
-                _ => UNUSABLE,
-            };
-            return self.obey(answer, &site, &settings, body, paying);
+            match answer {
+                Ok(Ok(a)) => {
+                    let answer = a.clone().unwrap_or(UNUSABLE);
+                    return self.obey(answer, &site, &settings, body, paying);
+                }
+                Err(_) => return self.obey(UNUSABLE, &site, &settings, body, paying),
+                // the request asking was dropped (its own failure, or its visitor gone) before an answer: never a
+                // pass for those waiting on it (SPEC section 6), each asks for itself, below
+                Ok(Err(_)) => {}
+            }
         }
 
+        if publish.is_some() && self.config.fault == Some(crate::config::Fault::Asking) {
+            panic!("a failure made for a test: Asking");
+        }
         let mut probing = Probing { site: &site, probe };
         let signing_key = site.key();
         let path = format!("/v1/gate/sites/{}/decide", signing_key.gateway_id);
@@ -1367,6 +1386,7 @@ impl Gate {
         paying: bool,
     ) -> Check {
         if !answer.usable {
+            crate::health::undecided();
             return if paying {
                 Check::Respond(unknown_payment(UNKNOWN_RETRY))
             } else {
@@ -1425,6 +1445,7 @@ impl Gate {
             };
         match answer.decision {
             _ if !answer.usable => {
+                crate::health::undecided();
                 self.report("Stilebase's settle answer was unusable or late: 503, the payment's outcome unknown");
                 Check::Respond(unknown_payment(UNKNOWN_RETRY))
             }

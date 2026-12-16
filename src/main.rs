@@ -4,6 +4,7 @@ use stilebase_gate::config::{self, Config};
 use stilebase_gate::{check, health, limits, proxy, VERSION};
 
 fn main() {
+    stilebase_gate::health::count_panics();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version" | "version") => {
@@ -34,6 +35,7 @@ fn main() {
         config::own_memory(),
         config.hold_budget_bytes,
     ));
+    stilebase_gate::health::set_ceiling(ceiling.requests.min(ceiling.wanted));
     // without its health port the gate still serves the site (the checks it can't answer fail, never the site)
     let health_listener = config.health_listen.and_then(|address| {
         std::net::TcpListener::bind(address)

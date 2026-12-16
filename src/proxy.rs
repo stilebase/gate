@@ -214,6 +214,8 @@ async fn join(
 const DECIDING: u8 = 0;
 const PASSED: u8 = 1;
 const SENT: u8 = 2;
+/// A paid answer held, Stilebase asked to settle it.
+const SETTLING: u8 = 3;
 
 /// When the request last made progress towards the site: sent, or a piece of its body sent.
 #[derive(Clone)]
@@ -774,6 +776,10 @@ impl Proxy {
                 Ok(Ok(response)) => response,
                 Ok(Err(_)) => self.after_failure(&phase, true),
                 Err(_) => {
+                    // still waiting on Stilebase (its decision, or the settle): undecided, as an answer too late
+                    if matches!(phase.load(Ordering::SeqCst), DECIDING | SETTLING) {
+                        health::undecided();
+                    }
                     self.gate.report(
                         "a paid request passed its time limit: 503, the payment's outcome unknown",
                     );
@@ -1051,6 +1057,7 @@ impl Proxy {
         }
         drop(block);
         self.fail_at(Fault::Settling);
+        phase.store(SETTLING, Ordering::SeqCst);
         let settled = match self.gate.settle(hold, parts.status.as_u16(), &held).await {
             Check::Respond(answer) => return answered(answer),
             Check::Pass {

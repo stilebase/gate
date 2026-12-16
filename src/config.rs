@@ -84,6 +84,8 @@ pub enum Fault {
     AfterPass,
     /// Settling a held answer, after the site got the request.
     Settling,
+    /// Deciding, after the request asking for others like it took that role (`asking`).
+    Asking,
 }
 
 /// Headers added to every request to the site: their values never printed (`Debug` names only the headers).
