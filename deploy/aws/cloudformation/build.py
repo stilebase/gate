@@ -31,7 +31,8 @@ INSTANCE_TYPES = [
     if not (family != "t4g" and size in ("small",))
 ]
 HOST = r"^$|^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$"
-SECRET_ARN = r"^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$"
+# a secret's full ARN, with Secrets Manager's six-character suffix: the gates may read that secret only
+SECRET_ARN = r"^$|arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$"
 
 
 def ref(name: str) -> dict:
@@ -89,6 +90,40 @@ exec bash "$script" boot
     }
 
 
+SSM_AGENT = [
+    "ssm:UpdateInstanceInformation",
+    "ssm:ListInstanceAssociations",
+    "ssm:UpdateInstanceAssociationStatus",
+    "ssm:DescribeAssociation",
+    "ssm:GetDeployablePatchSnapshotForInstance",
+    "ssm:GetDocument",
+    "ssm:DescribeDocument",
+    "ssm:GetManifest",
+    "ssm:ListAssociations",
+    "ssm:PutInventory",
+    "ssm:PutComplianceItems",
+    "ssm:PutConfigurePackageResult",
+    "ssm:UpdateAssociationStatus",
+    "ec2messages:AcknowledgeMessage",
+    "ec2messages:DeleteMessage",
+    "ec2messages:FailMessage",
+    "ec2messages:GetEndpoint",
+    "ec2messages:GetMessages",
+    "ec2messages:SendReply",
+    "ssmmessages:CreateControlChannel",
+    "ssmmessages:CreateDataChannel",
+    "ssmmessages:OpenControlChannel",
+    "ssmmessages:OpenDataChannel",
+]
+
+
+class NoAliases(yaml.SafeDumper):
+    """A value used twice (NO) written out twice: CloudFormation refuses YAML aliases (&id001)."""
+
+    def ignore_aliases(self, data: object) -> bool:
+        return True
+
+
 def template(version: str, sha256: str) -> dict:
     script_sha256 = hashlib.sha256(SCRIPT.read_bytes()).hexdigest()
     parameters = {
@@ -118,7 +153,7 @@ def template(version: str, sha256: str) -> dict:
         "UpstreamHeadersSecretArn": {
             "Type": "String",
             "Default": "",
-            "Description": "Optional: a secret with headers added to every request to your site (Name: value per line)",
+            "Description": "Optional: the full ARN of a secret with headers added to every request to your site (Name: value per line)",
             "AllowedPattern": SECRET_ARN,
         },
         "SecretsKmsKeyArn": {
@@ -189,7 +224,7 @@ def template(version: str, sha256: str) -> dict:
     secrets = [
         ref("KeySecret"),
         ref("OriginSecret"),
-        if_("HasUpstreamHeaders", sub("${UpstreamHeadersSecretArn}*"), NO),
+        if_("HasUpstreamHeaders", ref("UpstreamHeadersSecretArn"), NO),
     ]
     group_arn = sub("arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*")
     resources = {
@@ -309,8 +344,6 @@ def template(version: str, sha256: str) -> dict:
                         {"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}
                     ],
                 },
-                # Run Command (the attach script runs the install check through it) and Session Manager
-                "ManagedPolicyArns": [sub("arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore")],
                 "Policies": [
                     {
                         "PolicyName": "gate",
@@ -318,6 +351,11 @@ def template(version: str, sha256: str) -> dict:
                             "Version": "2012-10-17",
                             "Statement": [
                                 {"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": secrets},
+                                # Run Command (the attach script runs the install check through it) and Session
+                                # Manager, and State Manager, patching and inventory where the account uses them:
+                                # AmazonSSMManagedInstanceCore's actions without GetParameter(s), which read every SSM
+                                # parameter in the account (other applications' secrets among them).
+                                {"Effect": "Allow", "Action": SSM_AGENT, "Resource": "*"},
                                 if_(
                                     "HasKmsKey",
                                     {
@@ -571,7 +609,7 @@ def render(version: str, sha256: str) -> str:
         if not sha256
         else f"# The AWS install's template for stilebase-gate {version} (deploy/aws/README.md).\n"
     )
-    return head + yaml.safe_dump(template(version, sha256), sort_keys=False, width=120)
+    return head + yaml.dump(template(version, sha256), Dumper=NoAliases, sort_keys=False, width=120)
 
 
 def cargo_version() -> str:

@@ -67,7 +67,7 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          pip install --quiet pyyaml==6.0.3 cfn-lint==1.38.0
+          pip install --quiet pyyaml==6.0.4 cfn-lint==1.63.0
           python3 deploy/aws/cloudformation/build.py --check
           cfn-lint deploy/aws/cloudformation/gate.yaml
       - run: deploy/aws/test/attach/run.sh
@@ -170,7 +170,7 @@ jobs:
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
-          pip install --quiet pyyaml==6.0.3
+          pip install --quiet pyyaml==6.0.4
           sha=$(cut -d' ' -f1 "dist/stilebase-gate-$VERSION-linux-aarch64.sha256")
           python3 source/deploy/aws/cloudformation/build.py --version "$VERSION" --sha256 "$sha" \
             --out "dist/stilebase-gate-$VERSION-aws.yaml"

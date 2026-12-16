@@ -56,8 +56,8 @@ Parameters:
   UpstreamHeadersSecretArn:
     Type: String
     Default: ''
-    Description: 'Optional: a secret with headers added to every request to your site (Name: value per line)'
-    AllowedPattern: ^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$
+    Description: 'Optional: the full ARN of a secret with headers added to every request to your site (Name: value per line)'
+    AllowedPattern: ^$|arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$
   SecretsKmsKeyArn:
     Type: String
     Default: ''
@@ -184,8 +184,7 @@ Resources:
           ToPort: 80
           CidrIp:
             Ref: SecondaryVpcCidr
-        - &id001
-          Ref: AWS::NoValue
+        - Ref: AWS::NoValue
   GateSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -267,8 +266,6 @@ Resources:
           Principal:
             Service: ec2.amazonaws.com
           Action: sts:AssumeRole
-      ManagedPolicyArns:
-      - Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
       Policies:
       - PolicyName: gate
         PolicyDocument:
@@ -281,8 +278,34 @@ Resources:
             - Ref: OriginSecret
             - Fn::If:
               - HasUpstreamHeaders
-              - Fn::Sub: ${UpstreamHeadersSecretArn}*
-              - *id001
+              - Ref: UpstreamHeadersSecretArn
+              - Ref: AWS::NoValue
+          - Effect: Allow
+            Action:
+            - ssm:UpdateInstanceInformation
+            - ssm:ListInstanceAssociations
+            - ssm:UpdateInstanceAssociationStatus
+            - ssm:DescribeAssociation
+            - ssm:GetDeployablePatchSnapshotForInstance
+            - ssm:GetDocument
+            - ssm:DescribeDocument
+            - ssm:GetManifest
+            - ssm:ListAssociations
+            - ssm:PutInventory
+            - ssm:PutComplianceItems
+            - ssm:PutConfigurePackageResult
+            - ssm:UpdateAssociationStatus
+            - ec2messages:AcknowledgeMessage
+            - ec2messages:DeleteMessage
+            - ec2messages:FailMessage
+            - ec2messages:GetEndpoint
+            - ec2messages:GetMessages
+            - ec2messages:SendReply
+            - ssmmessages:CreateControlChannel
+            - ssmmessages:CreateDataChannel
+            - ssmmessages:OpenControlChannel
+            - ssmmessages:OpenDataChannel
+            Resource: '*'
           - Fn::If:
             - HasKmsKey
             - Effect: Allow
@@ -293,7 +316,7 @@ Resources:
                 StringEquals:
                   kms:ViaService:
                     Fn::Sub: secretsmanager.${AWS::Region}.amazonaws.com
-            - *id001
+            - Ref: AWS::NoValue
           - Effect: Allow
             Action:
             - autoscaling:CompleteLifecycleAction

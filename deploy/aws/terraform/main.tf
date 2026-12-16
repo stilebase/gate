@@ -19,12 +19,8 @@ locals {
   gate_version = "0.1.3"
   namespace    = "Stilebase/Gate"
   image_id     = var.image_id != "" ? var.image_id : nonsensitive(data.aws_ssm_parameter.image[0].value)
-  # the owner's secret as given, with or without Secrets Manager's random suffix
-  secrets = compact([
-    var.key_secret_arn == "" ? local.key_secret_arn : "${var.key_secret_arn}*",
-    aws_secretsmanager_secret.origin.arn,
-    var.upstream_headers_secret_arn == "" ? "" : "${var.upstream_headers_secret_arn}*",
-  ])
+  # each secret by its full ARN: the gates may read those only
+  secrets = compact([local.key_secret_arn, aws_secretsmanager_secret.origin.arn, var.upstream_headers_secret_arn])
   # every range of the VPC (subnets may be in a secondary one)
   vpc_cidrs      = [for association in data.aws_vpc.gates.cidr_block_associations : association.cidr_block]
   key_secret_arn = var.key_secret_arn != "" ? var.key_secret_arn : aws_secretsmanager_secret.key[0].arn
@@ -186,12 +182,6 @@ resource "aws_iam_role" "gates" {
   })
 }
 
-# Run Command (the attach script runs the install check through it) and Session Manager
-resource "aws_iam_role_policy_attachment" "ssm" {
-  role       = aws_iam_role.gates.name
-  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
-}
-
 resource "aws_iam_role_policy" "gates" {
   name = "gate"
   role = aws_iam_role.gates.id
@@ -199,6 +189,38 @@ resource "aws_iam_role_policy" "gates" {
     Version = "2012-10-17"
     Statement = concat([
       { Effect = "Allow", Action = "secretsmanager:GetSecretValue", Resource = local.secrets },
+      # Run Command (the attach script runs the install check through it), Session Manager, and State Manager, patching
+      # and inventory where the account uses them: AmazonSSMManagedInstanceCore's actions without GetParameter(s),
+      # which read every SSM parameter in the account.
+      {
+        Effect = "Allow"
+        Action = [
+          "ssm:UpdateInstanceInformation",
+          "ssm:ListInstanceAssociations",
+          "ssm:UpdateInstanceAssociationStatus",
+          "ssm:DescribeAssociation",
+          "ssm:GetDeployablePatchSnapshotForInstance",
+          "ssm:GetDocument",
+          "ssm:DescribeDocument",
+          "ssm:GetManifest",
+          "ssm:ListAssociations",
+          "ssm:PutInventory",
+          "ssm:PutComplianceItems",
+          "ssm:PutConfigurePackageResult",
+          "ssm:UpdateAssociationStatus",
+          "ec2messages:AcknowledgeMessage",
+          "ec2messages:DeleteMessage",
+          "ec2messages:FailMessage",
+          "ec2messages:GetEndpoint",
+          "ec2messages:GetMessages",
+          "ec2messages:SendReply",
+          "ssmmessages:CreateControlChannel",
+          "ssmmessages:CreateDataChannel",
+          "ssmmessages:OpenControlChannel",
+          "ssmmessages:OpenDataChannel",
+        ]
+        Resource = "*"
+      },
       {
         Effect = "Allow"
         Action = [

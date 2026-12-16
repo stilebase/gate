@@ -18,9 +18,13 @@ variable "gate_sha256" {
 }
 
 variable "key_secret_arn" {
-  description = "Optional: a Secrets Manager secret you made, holding your Stilebase key (recommended: it outlives this module's resources). Empty: the module makes one for you to fill."
+  description = "Optional: the full ARN of a Secrets Manager secret you made, holding your Stilebase key (recommended: it outlives this module's resources). Empty: the module makes one for you to fill."
   type        = string
   default     = ""
+  validation {
+    condition     = var.key_secret_arn == "" || can(regex("^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$", var.key_secret_arn))
+    error_message = "The secret's full ARN, ending in Secrets Manager's six-character suffix (…:secret:name-AbCdEf)."
+  }
 }
 
 variable "upstream" {
@@ -51,9 +55,13 @@ variable "upstream_tls_name" {
 }
 
 variable "upstream_headers_secret_arn" {
-  description = "Optional: a secret with headers added to every request to your site (Name: value per line)"
+  description = "Optional: the full ARN of a secret with headers added to every request to your site (Name: value per line)"
   type        = string
   default     = ""
+  validation {
+    condition     = var.upstream_headers_secret_arn == "" || can(regex("^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$", var.upstream_headers_secret_arn))
+    error_message = "The secret's full ARN, ending in Secrets Manager's six-character suffix (…:secret:name-AbCdEf)."
+  }
 }
 
 variable "secrets_kms_key_arns" {
