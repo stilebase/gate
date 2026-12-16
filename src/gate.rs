@@ -310,6 +310,9 @@ struct Holding {
     /// The last enroll call started, and whether one is out.
     enroll_at: Option<Instant>,
     enrolling: bool,
+    /// The last enroll call got a usable answer (false until one does): a host without a site then is Stilebase's
+    /// answer (waiting for the owner's yes), not a decision missing.
+    enroll_answered: bool,
     /// The process's first enroll call: when it started, and its end.
     first_enroll: Option<(Instant, watch::Receiver<bool>)>,
     /// Hosts seen while there's no primary, least recently seen first.
@@ -1061,6 +1064,7 @@ impl Gate {
             return; // another key since: this answer is about a key the gate no longer holds
         }
         h.enrolling = false;
+        h.enroll_answered = !failed;
         if refused_key {
             h.refused = true;
         } else if answer.is_some() {
@@ -1197,17 +1201,17 @@ impl Gate {
             }
         }
         // the key changed while this request waited: it passes rather than be decided by another key's site
-        let site = {
+        let (site, answered) = {
             let h = self.holding();
             if h.generation != generation {
                 return PASS;
             }
-            h.lane_of(holder)
+            (h.lane_of(holder), h.enroll_answered)
         };
         let Some(site) = site else {
-            // no site because Stilebase hasn't been reached (an install key's enroll unanswered): undecided; one it
-            // answered (a host waiting for the owner's yes) isn't
-            if *self.reach.lock().unwrap_or_else(|e| e.into_inner()) != Reach::Ok {
+            // no site because the install key's enroll got no usable answer (none yet, unreachable, an error, the
+            // key refused): undecided; one Stilebase answered (a host waiting for the owner's yes) isn't
+            if !answered {
                 crate::health::undecided();
             }
             return PASS;
