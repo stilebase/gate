@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+install -d -m 755 /etc/stilebase-gate
+cat >/etc/stilebase-gate/stack.env <<'SETTINGS'
+GATE_VERSION=${gate_version}
+GATE_SHA256=${gate_sha256}
+AWS_REGION=${region}
+LAUNCH_HOOK=gate-launch
+TERMINATE_HOOK=gate-terminate
+METRICS_NAMESPACE=${namespace}
+KEY_SECRET_ARN=${key_secret_arn}
+ORIGIN_SECRET_ARN=${origin_secret_arn}
+UPSTREAM=${upstream}
+UPSTREAM_HOST=${upstream_host}
+UPSTREAM_TLS_NAME=${upstream_tls_name}
+UPSTREAM_HEADERS_SECRET_ARN=${upstream_headers_secret_arn}
+DOMAIN=${domain}
+API_URL=${api_url}
+SETTINGS
+script=$(mktemp)
+curl -sSfL --retry 5 --retry-all-errors -m 60 -o "$script" \
+  https://raw.githubusercontent.com/stilebase/gate/v${gate_version}/deploy/aws/instance/gate-instance.sh
+echo "${script_sha256}  $script" | sha256sum -c -
+exec bash "$script" boot

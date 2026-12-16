@@ -1,23 +1,24 @@
 #!/bin/bash
 # The gate on an EC2 instance of the AWS install's auto scaling group (deploy/aws/README.md).
 #
-#   gate-instance.sh boot            from the instance's user data, once: take a free address from the pool, install
-#                                    the release's binary (its SHA-256 checked), write the gate's settings and its
-#                                    systemd unit, start it, and complete the launch hook once its own checks answer
+#   gate-instance.sh boot            from the instance's user data, once: install the release's binary (its SHA-256
+#                                    checked), write the gate's settings and its systemd unit, start it, and complete
+#                                    the launch hook (and signal CloudFormation) once its own checks answer
 #   gate-instance.sh report-health   every 10 s (a timer): a gate that stops answering its liveness check for a
 #                                    minute marks its instance unhealthy, so the group replaces it
 #   gate-instance.sh on-terminate    every 5 s (a timer): when the group terminates the instance, stop the gate (it
 #                                    drains), then complete the termination hook
+#   gate-instance.sh publish-metrics every 60 s (a timer): the gate's load (a share of its ceiling) and its counters,
+#                                    to CloudWatch, for scaling and alarms
 #
 # The settings come from /etc/stilebase-gate/stack.env (the stack writes it; KEY=value lines, no secrets):
 #
 #   GATE_VERSION         the release (0.2.0)
 #   GATE_SHA256          the SHA-256 of that release's binary for this instance's architecture
 #   AWS_REGION           the stack's region
-#   ASG_NAME             the auto scaling group
+#   ASG_NAME             optional: the auto scaling group (looked up from the instance otherwise)
 #   LAUNCH_HOOK          the launch lifecycle hook's name (empty: none)
 #   TERMINATE_HOOK       the termination lifecycle hook's name (empty: none)
-#   POOL                 the address pool: Elastic IP allocation ids, separated by spaces
 #   KEY_SECRET_ARN       the secret holding the site or install key (the gate reads it itself)
 #   ORIGIN_SECRET_ARN    the secret holding the origin secrets CloudFront sends ("current,next")
 #   UPSTREAM             the site: https://origin.example.com
@@ -26,6 +27,11 @@
 #   UPSTREAM_HEADERS_SECRET_ARN  optional: a secret with headers added to every request to the site
 #   DOMAIN               optional: the site's domain (with an install key)
 #   API_URL              optional: where Stilebase is
+#   CFN_STACK            optional: the CloudFormation stack to signal once the gate is up (or the boot failed)
+#   CFN_RESOURCE         with CFN_STACK: the group's logical id in it
+#   TARGET_GROUP_ARN     optional: the load balancer's target group; CloudFormation's signal waits for it to count
+#                        the instance healthy (an update then never has a gate fewer serving)
+#   METRICS_NAMESPACE    optional: the CloudWatch namespace the metrics go to (empty: none published)
 #   RELEASES_URL         optional: where releases are downloaded from (https://github.com/stilebase/gate/releases/download)
 #   IMDS_URL             optional, for tests: the instance metadata service
 set -euo pipefail
@@ -47,7 +53,8 @@ log() { echo "stilebase-gate-instance: $*" >&2; }
 # The stack's settings, read as data (never run as shell): only the names above, each once.
 read_stack() {
   local line name value
-  local -a names=(GATE_VERSION GATE_SHA256 AWS_REGION ASG_NAME LAUNCH_HOOK TERMINATE_HOOK POOL KEY_SECRET_ARN
+  local -a names=(GATE_VERSION GATE_SHA256 AWS_REGION ASG_NAME LAUNCH_HOOK TERMINATE_HOOK CFN_STACK CFN_RESOURCE
+    METRICS_NAMESPACE TARGET_GROUP_ARN KEY_SECRET_ARN
     ORIGIN_SECRET_ARN UPSTREAM UPSTREAM_HOST UPSTREAM_TLS_NAME UPSTREAM_HEADERS_SECRET_ARN DOMAIN API_URL
     RELEASES_URL IMDS_URL)
   for name in "${names[@]}"; do printf -v "$name" '%s' ""; done
@@ -110,34 +117,56 @@ unhealthy() {
 
 # A secret, from its own region (the ARN's), as the gate reads its key.
 secret() {
-  aws secretsmanager get-secret-value --region "$(cut -d: -f4 <<<"$1")" --secret-id "$1" \
+  retried aws secretsmanager get-secret-value --region "$(cut -d: -f4 <<<"$1")" --secret-id "$1" \
     --query SecretString --output text
 }
 
 left() { echo $((DEADLINE - SECONDS)); }
 
-# A free address of the pool, never another instance's (no reassociation). One still held by an instance being
-# terminated frees up within its drain: tried again until the boot's limit.
-take_address() {
-  local allocation free pause=5
+# The group this instance is in: the stack's, or (a group the stack replaces on an update has a new name) its own.
+group_name() {
+  [ -z "$ASG_NAME" ] || { echo "$ASG_NAME"; return 0; }
+  local name
+  name=$(cat "$KEEP/group" 2>/dev/null) || name=""
+  if [ -z "$name" ]; then
+    name=$(retried aws autoscaling describe-auto-scaling-instances --instance-ids "$INSTANCE" \
+      --query 'AutoScalingInstances[0].AutoScalingGroupName' --output text) || return 1
+    [[ "$name" =~ ^[A-Za-z0-9._:/-]+$ && "$name" != None ]] || { log "not in an auto scaling group"; return 1; }
+    echo "$name" >"$KEEP/group"
+  fi
+  echo "$name"
+}
+
+# Whether the load balancer counts this instance healthy, waiting up to the boot's limit (nothing to wait for
+# without a target group).
+serving() {
+  [ -n "$TARGET_GROUP_ARN" ] || return 0
+  local state
   while :; do
-    # only the addresses free now are tried (associating is a call EC2 limits more tightly than reading)
-    # shellcheck disable=SC2086
-    free=$(aws ec2 describe-addresses --allocation-ids $POOL \
-      --query 'Addresses[?AssociationId==null].AllocationId' --output text 2>/dev/null) || free=""
-    for allocation in $free; do
-      if aws ec2 associate-address --allocation-id "$allocation" --instance-id "$INSTANCE" \
-        --no-allow-reassociation >/dev/null 2>&1; then
-        log "address $allocation taken"
-        return 0
-      fi
-    done
-    [ "$(left)" -gt "$pause" ] || break
-    sleep "$pause"
-    pause=$((pause < 20 ? pause + 5 : 20))
+    state=$(aws elbv2 describe-target-health --target-group-arn "$TARGET_GROUP_ARN" --targets "Id=$INSTANCE" \
+      --query 'TargetHealthDescriptions[0].TargetHealth.State' --output text 2>/dev/null) || state=""
+    [ "$state" != healthy ] || return 0
+    [ "$(left)" -gt 5 ] || return 1
+    sleep 5
   done
-  log "no free address in the pool"
-  return 1
+}
+
+# CloudFormation's signal for this instance: an update rolls back when new instances don't send SUCCESS.
+# Only an instance the stack is waiting for signals: while it's being created or updated, and launched from the
+# group's launch template as it is now (a gate a scale-out launched just before an update never counts for it).
+signal() { # SUCCESS
+  [ -n "$CFN_STACK" ] || return 0
+  local status mine current
+  status=$(retried aws cloudformation describe-stacks --stack-name "$CFN_STACK" \
+    --query 'Stacks[0].StackStatus' --output text) || return 1
+  case "$status" in CREATE_IN_PROGRESS | UPDATE_IN_PROGRESS) ;; *) return 0 ;; esac
+  mine=$(retried aws autoscaling describe-auto-scaling-instances --instance-ids "$INSTANCE" \
+    --query 'AutoScalingInstances[0].LaunchTemplate.Version' --output text) || return 1
+  current=$(retried aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG_NAME" \
+    --query 'AutoScalingGroups[0].LaunchTemplate.Version' --output text) || return 1
+  [ "$mine" = "$current" ] || { log "launched before the stack's change: no signal"; return 0; }
+  retried aws cloudformation signal-resource --stack-name "$CFN_STACK" --logical-resource-id "$CFN_RESOURCE" \
+    --unique-id "$INSTANCE" --status "$1" >/dev/null
 }
 
 install_binary() {
@@ -159,7 +188,8 @@ install_binary() {
     log "couldn't download $url"
     return 1
   fi
-  if [ "$(sha256sum "$tmp" | cut -d' ' -f1)" != "${GATE_SHA256,,}" ]; then
+  local want=${GATE_SHA256,,}
+  if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]] || [ "$(sha256sum "$tmp" | cut -d' ' -f1)" != "$want" ]; then
     rm -f "$tmp"
     log "the binary from $url doesn't match GATE_SHA256: not installed"
     return 1
@@ -265,9 +295,8 @@ EOF
 write_timers() {
   install -d -m 755 "$UNITS"
   local name every
-  for name in report-health on-terminate; do
-    every=10
-    [ "$name" = on-terminate ] && every=5
+  for name in report-health on-terminate publish-metrics; do
+    case "$name" in report-health) every=10 ;; on-terminate) every=5 ;; *) every=60 ;; esac
     cat >"$UNITS/stilebase-gate-$name.service" <<EOF
 [Unit]
 Description=Stilebase gate: $name
@@ -311,6 +340,8 @@ boot_ended() {
   [ -z "${BEATING:-}" ] || kill "$BEATING" 2>/dev/null || true
   [ "${BOOTED:-}" != yes ] || return 0
   [ -n "${INSTANCE:-}" ] || { log "boot failed before the instance was known: nothing can be told"; return 0; }
+  # never CloudFormation's FAILURE: one instance's failure (a throttled call) would fail the whole stack, though its
+  # replacement boots; a release that can't boot rolls back when its signals don't come
   log "boot failed: the instance is given back"
   if [ -n "$LAUNCH_HOOK" ] && [ -n "$ASG_NAME" ] && lifecycle "$LAUNCH_HOOK" ABANDON; then
     return 0
@@ -323,9 +354,12 @@ boot() {
   DEADLINE=$((SECONDS + BOOT_LIMIT))
   INSTANCE=$(retried imds instance-id) || INSTANCE=""
   trap boot_ended EXIT
-  require GATE_VERSION GATE_SHA256 AWS_REGION ASG_NAME POOL KEY_SECRET_ARN ORIGIN_SECRET_ARN UPSTREAM
   [ -n "$INSTANCE" ] || { log "the instance metadata service didn't answer"; return 1; }
   dirs
+  # the group first: a boot failing on what follows can then abandon its launch
+  ASG_NAME=$(group_name)
+  require GATE_VERSION GATE_SHA256 AWS_REGION KEY_SECRET_ARN ORIGIN_SECRET_ARN UPSTREAM
+  [ -z "$CFN_STACK" ] || require CFN_RESOURCE
   # the launch hook's heartbeat renewed while the boot lasts (an address held by a draining instance, a slow
   # download), never past its limit or the boot itself
   (while sleep 60 && kill -0 $$ 2>/dev/null && [ "$(left)" -gt 0 ]; do heartbeat "$LAUNCH_HOOK"; done) &
@@ -334,8 +368,8 @@ boot() {
   install -m 755 "$0" "$SELF"
   write_timers
   systemctl daemon-reload
-  systemctl enable --now stilebase-gate-on-terminate.timer stilebase-gate-report-health.timer
-  take_address
+  systemctl enable --now stilebase-gate-on-terminate.timer stilebase-gate-report-health.timer \
+    stilebase-gate-publish-metrics.timer
   install_binary
   ensure_user
   MEMORY=$(memory_max)
@@ -350,6 +384,13 @@ boot() {
   BOOTED=yes
   lifecycle "$LAUNCH_HOOK" CONTINUE ||
     log "the launch hook's completion failed (or its answer was lost): the hook's own default decides"
+  # the signal once the load balancer serves through the gate: an update then replaces the next gate only once this
+  # one takes its share
+  if serving; then
+    signal SUCCESS || log "CloudFormation's signal failed: if it's waiting for this gate, it rolls back"
+  else
+    log "the load balancer didn't count the gate healthy within the boot's limit: no signal (an update rolls back)"
+  fi
   log "the gate is up"
 }
 
@@ -380,6 +421,7 @@ on_terminate() {
   [ ! -e "$KEEP/terminated" ] || return 0
   [ "$(imds autoscaling/target-lifecycle-state 2>/dev/null || true)" = Terminated ] || return 0
   INSTANCE=$(imds instance-id)
+  ASG_NAME=$(group_name)
   # the reporter stands aside: a gate draining or stopped is meant to be
   touch "$STATE/terminating"
   log "the group terminates this instance: the gate drains"
@@ -393,12 +435,51 @@ on_terminate() {
   log "drained: termination continues"
 }
 
+# One value of the gate's /metrics (empty when it isn't there).
+metric() { awk -v name="$1" '$1 == name { print $2 }' <<<"$2"; }
+
+# The gate's load and counters to CloudWatch, by group: Load (its requests in flight, a share of its ceiling) for
+# scaling, and the counters' increase since the last run for alarms. Nothing while it's down (the reporter's turn).
+publish_metrics() {
+  read_stack
+  dirs
+  [ -n "$METRICS_NAMESPACE" ] && [ -e "$KEEP/launched" ] || return 0
+  local text requests ceiling undecided failures data last last_undecided="" last_failures=""
+  text=$(curl -sf -m 3 "$HEALTH/metrics") || return 0
+  requests=$(metric stilebase_gate_requests "$text")
+  ceiling=$(metric stilebase_gate_ceiling "$text")
+  undecided=$(metric stilebase_gate_undecided_total "$text")
+  failures=$(metric stilebase_gate_internal_failures_total "$text")
+  INSTANCE=$(imds instance-id)
+  ASG_NAME=$(group_name)
+  local dims="[{\"Name\":\"AutoScalingGroupName\",\"Value\":\"$ASG_NAME\"}]"
+  data=""
+  if [[ "$requests" =~ ^[0-9]+$ && "$ceiling" =~ ^[1-9][0-9]*$ ]]; then
+    data+="{\"MetricName\":\"Load\",\"Unit\":\"Percent\",\"Value\":$((requests * 100 / ceiling)),\"Dimensions\":$dims},"
+  fi
+  # the counters' increase: the first run (or after a restart, counting from 0 again) sends what's there
+  read -r last_undecided last_failures 2>/dev/null <"$STATE/counters" || true
+  for last in undecided:"${last_undecided:-0}" failures:"${last_failures:-0}"; do
+    local name=${last%%:*} before=${last#*:} now
+    now=${!name}
+    [[ "$now" =~ ^[0-9]+$ ]] || continue
+    [ "$now" -ge "$before" ] || before=0
+    case "$name" in undecided) name=Undecided ;; failures) name=InternalFailures ;; esac
+    data+="{\"MetricName\":\"$name\",\"Unit\":\"Count\",\"Value\":$((now - before)),\"Dimensions\":$dims},"
+  done
+  [ -n "$data" ] || return 0
+  retried aws cloudwatch put-metric-data --namespace "$METRICS_NAMESPACE" --metric-data "[${data%,}]"
+  # only once sent: an increase that couldn't be sent is sent with the next
+  echo "${undecided:-0} ${failures:-0}" >"$STATE/counters"
+}
+
 case "${1:-}" in
   boot) boot ;;
   report-health) report_health ;;
   on-terminate) on_terminate ;;
+  publish-metrics) publish_metrics ;;
   *)
-    echo "usage: $0 boot|report-health|on-terminate" >&2
+    echo "usage: $0 boot|report-health|on-terminate|publish-metrics" >&2
     exit 2
     ;;
 esac

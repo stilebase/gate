@@ -25,9 +25,11 @@ stack() { # sha [extra line]
 GATE_VERSION=9.9.9
 GATE_SHA256=$1
 AWS_REGION=eu-west-1
-ASG_NAME=gate-asg
 TERMINATE_HOOK=gate-terminate
-POOL=${POOL:-eipalloc-busy eipalloc-free}
+CFN_STACK=gate-stack
+CFN_RESOURCE=Gates
+METRICS_NAMESPACE=Stilebase/Gate
+TARGET_GROUP_ARN=arn:aws:elasticloadbalancing:eu-west-1:111122223333:targetgroup/gate/0123456789abcdef
 LAUNCH_HOOK=${LAUNCH_HOOK-gate-launch}
 KEY_SECRET_ARN=arn:aws:secretsmanager:eu-west-1:111122223333:secret:gate-key-AbCdEf
 ORIGIN_SECRET_ARN=arn:aws:secretsmanager:us-east-1:111122223333:secret:gate-origin-AbCdEf
@@ -38,6 +40,8 @@ IMDS_URL=http://127.0.0.1:8099
 ${2:-}
 STACK
   : >/work/calls.log
+  # each case a new instance: no group remembered from the last
+  rm -f /var/lib/stilebase-gate/group
 }
 
 echo "== a setting with a character it can't have"
@@ -53,6 +57,22 @@ stack "$(printf '0%.0s' {1..64})"
 $SCRIPT boot 2>/work/out.txt && fail "booted a binary that doesn't match" || pass "refused"
 expect "... not installed" "$([ -e /usr/local/bin/stilebase-gate ] && echo yes || echo no)" "no"
 expect "... the launch abandoned" "$(calls 'complete-lifecycle-action.*gate-launch.*ABANDON')" "1"
+expect "... in the group looked up" "$(calls 'complete-lifecycle-action --auto-scaling-group-name gate-asg .*ABANDON')" "1"
+expect "... its termination handled all the same: the timers enabled first" \
+  "$(calls 'enable --now stilebase-gate-on-terminate.timer')" "1"
+expect "... never CloudFormation's FAILURE (its replacement may boot)" "$(calls 'signal-resource')" "0"
+
+echo "== no SHA-256 given"
+stack ""
+$SCRIPT boot 2>/work/out.txt && fail "booted without a SHA-256" || pass "refused"
+expect "... said" "$(grep -c "GATE_SHA256 is missing" /work/out.txt)" "1"
+
+echo "== a secret read throttled once"
+stack "$sha"
+echo 1 >/work/fail-secret
+$SCRIPT boot 2>/work/out.txt && pass "read again: booted" || fail "a throttled read: $(cat /work/out.txt)"
+systemctl stop stilebase-gate.service
+rm -f /var/lib/stilebase-gate/launched /etc/stilebase-gate/gate.env /work/fail-secret
 
 echo "== a secret that can't be read"
 stack "$sha" "UPSTREAM_HEADERS_SECRET_ARN=arn:aws:secretsmanager:eu-west-1:111122223333:secret:headers-unreadable"
@@ -60,19 +80,19 @@ $SCRIPT boot 2>/dev/null && fail "booted without the upstream headers" || pass "
 expect "... the launch abandoned" "$(calls 'gate-launch.*ABANDON')" "1"
 expect "... no settings written" "$([ -e /etc/stilebase-gate/gate.env ] && echo written || echo none)" "none"
 
-echo "== no free address within the boot's limit"
-POOL=eipalloc-busy stack "$sha"
-start=$SECONDS
-BOOT_LIMIT=8 $SCRIPT boot 2>/dev/null && fail "booted without an address" || pass "no address: no boot"
-expect "... within the limit" "$((SECONDS - start < 20))" "1"
-expect "... the launch abandoned" "$(calls 'gate-launch.*ABANDON')" "1"
-expect "... its termination handled: the timers enabled before the address was looked for" \
-  "$(grep -n -e 'enable --now stilebase-gate-on-terminate.timer' -e associate-address /work/calls.log | head -1 | grep -c timer)" "1"
+echo "== not in an auto scaling group"
+stack "$sha"
+touch /work/no-group
+$SCRIPT boot 2>/work/out.txt && fail "booted outside a group" || pass "no group: no boot"
+expect "... said" "$(grep -c "not in an auto scaling group" /work/out.txt)" "1"
+expect "... reported unhealthy (no group to abandon the launch in)" "$(calls 'set-instance-health.*Unhealthy')" "1"
+expect "... never CloudFormation's FAILURE" "$(calls 'signal-resource')" "0"
+rm -f /work/no-group
 
 echo "== a setting missing"
-stack "$sha" "POOL="
-sed -i '/^POOL=/d' /etc/stilebase-gate/stack.env
-$SCRIPT boot 2>/dev/null && fail "booted without a pool" || pass "no pool: no boot"
+stack "$sha"
+sed -i '/^KEY_SECRET_ARN=/d' /etc/stilebase-gate/stack.env
+$SCRIPT boot 2>/dev/null && fail "booted without the key's secret" || pass "no key secret: no boot"
 expect "... the launch abandoned" "$(calls 'gate-launch.*ABANDON')" "1"
 
 echo "== a failed boot without a launch hook"
@@ -95,6 +115,29 @@ $SCRIPT boot 2>/work/out.txt && fail "three secrets: booted" || pass "three secr
 expect "... said why" "$(grep -c "one or two secrets" /work/out.txt)" "1"
 rm -f /work/origin-secret
 
+echo "== the load balancer never counts the gate healthy"
+stack "$sha"
+echo unhealthy >/work/target-health
+BOOT_LIMIT=40 $SCRIPT boot 2>/work/out.txt && pass "the gate is up all the same" || fail "boot: $(cat /work/out.txt)"
+expect "... no signal: an update rolls back" "$(calls signal-resource)" "0"
+expect "... said" "$(grep -c "didn't count the gate healthy" /work/out.txt)" "1"
+rm -f /work/target-health /var/lib/stilebase-gate/launched /etc/stilebase-gate/gate.env
+systemctl stop stilebase-gate.service
+
+echo "== a gate the stack isn't waiting for"
+stack "$sha"
+echo 6 >/work/instance-version
+$SCRIPT boot 2>/work/out.txt && pass "launched before the update: up" || fail "boot: $(cat /work/out.txt)"
+expect "... no signal" "$(calls signal-resource)" "0"
+rm -f /work/instance-version /var/lib/stilebase-gate/launched /etc/stilebase-gate/gate.env
+systemctl stop stilebase-gate.service
+stack "$sha"
+echo UPDATE_COMPLETE >/work/stack-status
+$SCRIPT boot 2>/dev/null && pass "a scale-out, no update: up" || fail "a scale-out"
+expect "... no signal" "$(calls signal-resource)" "0"
+rm -f /work/stack-status /var/lib/stilebase-gate/launched /etc/stilebase-gate/gate.env
+systemctl stop stilebase-gate.service
+
 echo "== the launch hook's answer lost"
 stack "$sha"
 echo 3 >/work/fail-complete
@@ -109,12 +152,13 @@ echo "== boot"
 stack "$sha" "DOMAIN=shop.example.com
 UPSTREAM_HEADERS_SECRET_ARN=arn:aws:secretsmanager:eu-west-1:111122223333:secret:gate-headers-AbCdEf"
 if $SCRIPT boot 2>/work/out.txt; then pass "booted"; else fail "boot: $(cat /work/out.txt)"; fi
-expect "the busy address left, the free one taken" \
-  "$(grep associate-address /work/calls.log | grep -o 'eipalloc-[a-z]*' | tr '\n' ' ')" "eipalloc-free "
-expect "... never taken from another instance" "$(grep associate-address /work/calls.log | grep -vc -- --no-allow-reassociation)" "0"
 expect "the binary installed" "$(sha256sum /usr/local/bin/stilebase-gate | cut -d' ' -f1)" "$sha"
 expect "the gate answers its checks" "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/healthz)" "200"
-expect "the launch completed" "$(calls 'complete-lifecycle-action.*gate-launch.*CONTINUE')" "1"
+expect "the launch completed" "$(calls 'complete-lifecycle-action --auto-scaling-group-name gate-asg .*gate-launch.*CONTINUE')" "1"
+expect "CloudFormation signalled" "$(calls 'signal-resource.*--status SUCCESS') $(calls 'signal-resource.*FAILURE')" "1 0"
+expect "... once the load balancer counted the gate healthy" \
+  "$(grep -e describe-target-health -e signal-resource /work/calls.log | cut -d' ' -f1,2 | tr '\n' '|')" \
+  "elbv2 describe-target-health|cloudformation signal-resource|"
 env=/etc/stilebase-gate/gate.env
 expect "each secret read in its own region" "$(grep -c 'get-secret-value --region us-east-1 .*gate-origin' /work/calls.log) $(grep -c 'get-secret-value --region eu-west-1 .*gate-headers' /work/calls.log)" "1 1"
 expect "the upstream headers in their file, for the gate only" \
@@ -130,12 +174,29 @@ expect "the unit: three quarters of the memory" "$(grep -c "^MemoryMax=$memory$"
 expect "... the open files raised by the gate to what that holds" "$(grep -c '^LimitNOFILE=1024:524288$' $unit)" "1"
 expect "... the stop long enough for the drain" "$(grep -c '^TimeoutStopSec=165$' $unit)" "1"
 expect "... a quarter of it for held paid answers" "$(grep -c "^STILEBASE_HOLD_BUDGET_BYTES=$((memory / 4))$" $env)" "1"
-expect "the timers written" "$(find /etc/systemd/system -name 'stilebase-gate-*.timer' | wc -l)" "2"
+expect "the timers written" "$(find /etc/systemd/system -name 'stilebase-gate-*.timer' | wc -l)" "3"
 expect "the script kept for them" "$(sha256sum <$SCRIPT)" "$(sha256sum </usr/local/sbin/stilebase-gate-instance)"
 
 out=$(SYSTEMD_LOG_LEVEL=warning /usr/bin/systemd-analyze verify /etc/systemd/system/stilebase-gate*.service \
   /etc/systemd/system/stilebase-gate*.timer 2>&1)
 expect "systemd accepts the units" "$out" ""
+
+echo "== the metrics"
+: >/work/calls.log
+touch /work/fail-metrics
+/usr/local/sbin/stilebase-gate-instance publish-metrics 2>/dev/null && fail "a failed send, unsaid" || pass "a failed send: said"
+expect "... tried 3 times" "$(calls put-metric-data)" "3"
+expect "... its increase kept for the next" "$([ -e /run/stilebase-gate/counters ] && echo advanced || echo kept)" "kept"
+rm -f /work/fail-metrics
+: >/work/calls.log
+/usr/local/sbin/stilebase-gate-instance publish-metrics 2>/work/out.txt || fail "publish-metrics: $(cat /work/out.txt)"
+sent=$(grep 'put-metric-data' /work/calls.log)
+expect "to the stack's namespace, by group" "$(grep -c -- '--namespace Stilebase/Gate .*"Value":"gate-asg"' <<<"$sent")" "1"
+expect "... the load, a share of the ceiling, and both counters" \
+  "$(grep -o '"MetricName":"[A-Za-z]*"' <<<"$sent" | tr '\n' ' ')" \
+  '"MetricName":"Load" "MetricName":"Undecided" "MetricName":"InternalFailures" '
+/usr/local/sbin/stilebase-gate-instance publish-metrics 2>/dev/null
+expect "... the counters' increase each time" "$(grep put-metric-data /work/calls.log | tail -1 | grep -o '"MetricName":"Undecided","Unit":"Count","Value":0')" '"MetricName":"Undecided","Unit":"Count","Value":0'
 
 echo "== the health reporter, after a reboot (what /run held is gone)"
 rm -rf /run/stilebase-gate

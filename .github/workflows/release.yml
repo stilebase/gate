@@ -59,9 +59,29 @@ jobs:
       - run: docker build -t stilebase-gate .
       - run: ci/setups/run.sh
 
+  # the AWS install's templates as CI checks them (deploy/aws)
+  aws:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: |
+          pip install --quiet pyyaml==6.0.3 cfn-lint==1.38.0
+          python3 deploy/aws/cloudformation/build.py --check
+          cfn-lint deploy/aws/cloudformation/gate.yaml
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_wrapper: false
+      - working-directory: deploy/aws/terraform
+        run: |
+          terraform fmt -check -diff
+          terraform init -backend=false -input=false
+          terraform validate
+
   # Each architecture built natively (no emulation): the image pushed by digest, the binary from the same build.
   build:
-    needs: [check, setups]
+    needs: [check, setups, aws]
     strategy:
       matrix:
         include:
@@ -141,6 +161,18 @@ jobs:
           pattern: binary-*
           path: dist
           merge-multiple: true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: source
+      - name: The AWS install's template, pinned to this release's binary (before anything is published)
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          pip install --quiet pyyaml==6.0.3
+          sha=$(cut -d' ' -f1 "dist/stilebase-gate-$VERSION-linux-aarch64.sha256")
+          python3 source/deploy/aws/cloudformation/build.py --version "$VERSION" --sha256 "$sha" \
+            --out "dist/stilebase-gate-$VERSION-aws.yaml"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:

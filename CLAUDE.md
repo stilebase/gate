@@ -18,8 +18,10 @@ customers. The gate talks only to Stilebase's public API.
 - `Dockerfile`: the image, `FROM scratch`, a static (musl) binary.
 - `examples/`: nginx and Caddy in front of the gate, as the install page shows them. `ci/setups/run.sh` tests them
   against the real image (CI's `setups` job); a change to one is a change to what owners run.
-- `deploy/aws/`: the AWS install (CloudFront in front, an auto scaling group of gates). `instance/gate-instance.sh`
-  runs the gate on each instance; its test is `deploy/aws/instance/test/run.sh` (CI's `aws-instance` job).
+- `deploy/aws/`: the AWS install (CloudFront in front, an auto scaling group of gates; `deploy/aws/README.md`).
+  `instance/gate-instance.sh` runs the gate on each instance (its test: `deploy/aws/instance/test/run.sh`);
+  `cloudformation/gate.yaml` is written by `cloudformation/build.py` (never edited by hand; each release publishes
+  its own, pinned to its binary); `terraform/` is the same as a module. CI's `aws-instance` job checks all three.
 - `.github/workflows/release.yml`: a release, on a tag `v<version>` (`.claude/rules/development-workflow.md`).
 
 ## Build & test
