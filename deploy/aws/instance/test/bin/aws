@@ -3,8 +3,13 @@
 echo "$*" >>/work/calls.log
 case "$1 $2" in
   "autoscaling describe-auto-scaling-instances")
-    if [ -e /work/no-group ]; then echo None; else echo gate-asg; fi ;;
+    if [[ "$*" == *LaunchTemplate.Version* ]]; then
+      cat /work/instance-version 2>/dev/null || echo 7
+    elif [ -e /work/no-group ]; then echo None; else echo gate-asg; fi ;;
   "cloudformation signal-resource") ;;
+  "cloudformation describe-stacks")
+    cat /work/stack-status 2>/dev/null || echo UPDATE_IN_PROGRESS ;;
+  "autoscaling describe-auto-scaling-groups") echo 7 ;;
   "cloudwatch put-metric-data")
     if [ -e /work/fail-metrics ]; then
       echo "Throttling" >&2

@@ -21,7 +21,7 @@ locals {
   image_id     = var.image_id != "" ? var.image_id : nonsensitive(data.aws_ssm_parameter.image[0].value)
   # the owner's secret as given, with or without Secrets Manager's random suffix
   secrets = compact([
-    local.key_secret_arn,
+    var.key_secret_arn == "" ? local.key_secret_arn : "${var.key_secret_arn}*",
     aws_secretsmanager_secret.origin.arn,
     var.upstream_headers_secret_arn == "" ? "" : "${var.upstream_headers_secret_arn}*",
   ])
@@ -197,7 +197,7 @@ resource "aws_iam_role_policy" "gates" {
   role = aws_iam_role.gates.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       { Effect = "Allow", Action = "secretsmanager:GetSecretValue", Resource = local.secrets },
       {
         Effect = "Allow"
@@ -208,14 +208,23 @@ resource "aws_iam_role_policy" "gates" {
         ]
         Resource = "arn:${data.aws_partition.current.partition}:autoscaling:${data.aws_region.current.region}:*:autoScalingGroup:*:autoScalingGroupName/${local.group}"
       },
-      { Effect = "Allow", Action = "autoscaling:DescribeAutoScalingInstances", Resource = "*" },
+      {
+        Effect   = "Allow"
+        Action   = ["autoscaling:DescribeAutoScalingInstances", "autoscaling:DescribeAutoScalingGroups"]
+        Resource = "*"
+      },
       {
         Effect    = "Allow"
         Action    = "cloudwatch:PutMetricData"
         Resource  = "*"
         Condition = { StringEquals = { "cloudwatch:namespace" = local.namespace } }
       },
-    ]
+      ], length(var.secrets_kms_key_arns) == 0 ? [] : [{
+        Effect    = "Allow"
+        Action    = "kms:Decrypt"
+        Resource  = var.secrets_kms_key_arns
+        Condition = { StringEquals = { "kms:ViaService" = "secretsmanager.${data.aws_region.current.region}.amazonaws.com" } }
+    }])
   })
 }
 

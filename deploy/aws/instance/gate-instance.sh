@@ -152,8 +152,19 @@ serving() {
 }
 
 # CloudFormation's signal for this instance: an update rolls back when new instances don't send SUCCESS.
+# Only an instance the stack is waiting for signals: while it's being created or updated, and launched from the
+# group's launch template as it is now (a gate a scale-out launched just before an update never counts for it).
 signal() { # SUCCESS
   [ -n "$CFN_STACK" ] || return 0
+  local status mine current
+  status=$(retried aws cloudformation describe-stacks --stack-name "$CFN_STACK" \
+    --query 'Stacks[0].StackStatus' --output text) || return 1
+  case "$status" in CREATE_IN_PROGRESS | UPDATE_IN_PROGRESS) ;; *) return 0 ;; esac
+  mine=$(retried aws autoscaling describe-auto-scaling-instances --instance-ids "$INSTANCE" \
+    --query 'AutoScalingInstances[0].LaunchTemplate.Version' --output text) || return 1
+  current=$(retried aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG_NAME" \
+    --query 'AutoScalingGroups[0].LaunchTemplate.Version' --output text) || return 1
+  [ "$mine" = "$current" ] || { log "launched before the stack's change: no signal"; return 0; }
   retried aws cloudformation signal-resource --stack-name "$CFN_STACK" --logical-resource-id "$CFN_RESOURCE" \
     --unique-id "$INSTANCE" --status "$1" >/dev/null
 }
@@ -376,7 +387,7 @@ boot() {
   # the signal once the load balancer serves through the gate: an update then replaces the next gate only once this
   # one takes its share
   if serving; then
-    signal SUCCESS || log "CloudFormation's signal failed: its update waits, then rolls back"
+    signal SUCCESS || log "CloudFormation's signal failed: if it's waiting for this gate, it rolls back"
   else
     log "the load balancer didn't count the gate healthy within the boot's limit: no signal (an update rolls back)"
   fi

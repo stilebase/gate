@@ -121,6 +121,12 @@ def template(version: str, sha256: str) -> dict:
             "Description": "Optional: a secret with headers added to every request to your site (Name: value per line)",
             "AllowedPattern": SECRET_ARN,
         },
+        "SecretsKmsKeyArn": {
+            "Type": "String",
+            "Default": "",
+            "Description": "Optional: the KMS key your upstream headers secret is encrypted with, when it isn't AWS's own",
+            "AllowedPattern": r"^$|^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$",
+        },
         "ApiUrl": {
             "Type": "String",
             "Default": "",
@@ -165,6 +171,7 @@ def template(version: str, sha256: str) -> dict:
     }
     conditions = {
         "HasUpstreamHeaders": {"Fn::Not": [{"Fn::Equals": [ref("UpstreamHeadersSecretArn"), ""]}]},
+        "HasKmsKey": {"Fn::Not": [{"Fn::Equals": [ref("SecretsKmsKeyArn"), ""]}]},
         "HasSecondaryCidr": {"Fn::Not": [{"Fn::Equals": [ref("SecondaryVpcCidr"), ""]}]},
     }
     rules = {
@@ -311,6 +318,20 @@ def template(version: str, sha256: str) -> dict:
                             "Version": "2012-10-17",
                             "Statement": [
                                 {"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": secrets},
+                                if_(
+                                    "HasKmsKey",
+                                    {
+                                        "Effect": "Allow",
+                                        "Action": "kms:Decrypt",
+                                        "Resource": ref("SecretsKmsKeyArn"),
+                                        "Condition": {
+                                            "StringEquals": {
+                                                "kms:ViaService": sub("secretsmanager.${AWS::Region}.amazonaws.com")
+                                            }
+                                        },
+                                    },
+                                    NO,
+                                ),
                                 {
                                     "Effect": "Allow",
                                     "Action": [
@@ -328,13 +349,14 @@ def template(version: str, sha256: str) -> dict:
                                     "Effect": "Allow",
                                     "Action": [
                                         "autoscaling:DescribeAutoScalingInstances",
+                                        "autoscaling:DescribeAutoScalingGroups",
                                         "elasticloadbalancing:DescribeTargetHealth",
                                     ],
                                     "Resource": "*",
                                 },
                                 {
                                     "Effect": "Allow",
-                                    "Action": "cloudformation:SignalResource",
+                                    "Action": ["cloudformation:SignalResource", "cloudformation:DescribeStacks"],
                                     "Resource": ref("AWS::StackId"),
                                 },
                                 {
@@ -371,7 +393,7 @@ def template(version: str, sha256: str) -> dict:
             "CreationPolicy": {"ResourceSignal": {"Count": ref("MinSize"), "Timeout": "PT15M"}},
             # an update (a new release's template, another size) replaces the gates one at a time in the same group,
             # each new gate signalling once the load balancer serves through it; a gate that doesn't within 15 minutes
-            # rolls the update back. Scaling waits meanwhile (only the update's gates signal), and with more gates
+            # rolls the update back. Scaling waits meanwhile (only gates launched from the new template signal), and with more gates
             # than MinSize, each is stopped before its replacement starts: one gate fewer at a time (CloudFormation
             # keeps only MinInstancesInService): update at a quiet time.
             "UpdatePolicy": {
@@ -523,7 +545,7 @@ def template(version: str, sha256: str) -> dict:
         "Metadata": {
             "AWS::CloudFormation::Interface": {
                 "ParameterGroups": [
-                    {"Label": {"default": "Your site"}, "Parameters": ["Upstream", "Domain", "UpstreamHost", "UpstreamTlsName", "UpstreamHeadersSecretArn"]},
+                    {"Label": {"default": "Your site"}, "Parameters": ["Upstream", "Domain", "UpstreamHost", "UpstreamTlsName", "UpstreamHeadersSecretArn", "SecretsKmsKeyArn"]},
                     {"Label": {"default": "Network"}, "Parameters": ["VpcId", "VpcCidr", "SubnetIds", "SecondaryVpcCidr"]},
                     {"Label": {"default": "Size"}, "Parameters": ["InstanceType", "MinSize", "MaxSize"]},
                     {"Label": {"default": "Leave as they are"}, "Parameters": ["ApiUrl", "ImageId"]},

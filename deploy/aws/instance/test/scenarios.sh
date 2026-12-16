@@ -124,6 +124,20 @@ expect "... said" "$(grep -c "didn't count the gate healthy" /work/out.txt)" "1"
 rm -f /work/target-health /var/lib/stilebase-gate/launched /etc/stilebase-gate/gate.env
 systemctl stop stilebase-gate.service
 
+echo "== a gate the stack isn't waiting for"
+stack "$sha"
+echo 6 >/work/instance-version
+$SCRIPT boot 2>/work/out.txt && pass "launched before the update: up" || fail "boot: $(cat /work/out.txt)"
+expect "... no signal" "$(calls signal-resource)" "0"
+rm -f /work/instance-version /var/lib/stilebase-gate/launched /etc/stilebase-gate/gate.env
+systemctl stop stilebase-gate.service
+stack "$sha"
+echo UPDATE_COMPLETE >/work/stack-status
+$SCRIPT boot 2>/dev/null && pass "a scale-out, no update: up" || fail "a scale-out"
+expect "... no signal" "$(calls signal-resource)" "0"
+rm -f /work/stack-status /var/lib/stilebase-gate/launched /etc/stilebase-gate/gate.env
+systemctl stop stilebase-gate.service
+
 echo "== the launch hook's answer lost"
 stack "$sha"
 echo 3 >/work/fail-complete

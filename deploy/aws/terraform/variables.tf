@@ -56,6 +56,12 @@ variable "upstream_headers_secret_arn" {
   default     = ""
 }
 
+variable "secrets_kms_key_arns" {
+  description = "Optional: the KMS keys your own secrets (key_secret_arn, upstream_headers_secret_arn) are encrypted with, when not AWS's own"
+  type        = list(string)
+  default     = []
+}
+
 variable "api_url" {
   description = "Leave empty (Stilebase's own)"
   type        = string
