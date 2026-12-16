@@ -31,7 +31,8 @@ INSTANCE_TYPES = [
     if not (family != "t4g" and size in ("small",))
 ]
 HOST = r"^$|^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$"
-SECRET_ARN = r"^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$"
+# a secret's full ARN, with Secrets Manager's six-character suffix: the gates may read that secret only
+SECRET_ARN = r"^$|arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$"
 
 
 def ref(name: str) -> dict:
@@ -152,7 +153,7 @@ def template(version: str, sha256: str) -> dict:
         "UpstreamHeadersSecretArn": {
             "Type": "String",
             "Default": "",
-            "Description": "Optional: a secret with headers added to every request to your site (Name: value per line)",
+            "Description": "Optional: the full ARN of a secret with headers added to every request to your site (Name: value per line)",
             "AllowedPattern": SECRET_ARN,
         },
         "SecretsKmsKeyArn": {
@@ -223,7 +224,7 @@ def template(version: str, sha256: str) -> dict:
     secrets = [
         ref("KeySecret"),
         ref("OriginSecret"),
-        if_("HasUpstreamHeaders", sub("${UpstreamHeadersSecretArn}*"), NO),
+        if_("HasUpstreamHeaders", ref("UpstreamHeadersSecretArn"), NO),
     ]
     group_arn = sub("arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*")
     resources = {

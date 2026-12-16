@@ -56,8 +56,8 @@ Parameters:
   UpstreamHeadersSecretArn:
     Type: String
     Default: ''
-    Description: 'Optional: a secret with headers added to every request to your site (Name: value per line)'
-    AllowedPattern: ^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$
+    Description: 'Optional: the full ARN of a secret with headers added to every request to your site (Name: value per line)'
+    AllowedPattern: ^$|arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$
   SecretsKmsKeyArn:
     Type: String
     Default: ''
@@ -278,7 +278,7 @@ Resources:
             - Ref: OriginSecret
             - Fn::If:
               - HasUpstreamHeaders
-              - Fn::Sub: ${UpstreamHeadersSecretArn}*
+              - Ref: UpstreamHeadersSecretArn
               - Ref: AWS::NoValue
           - Effect: Allow
             Action:

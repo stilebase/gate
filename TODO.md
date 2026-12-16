@@ -15,6 +15,10 @@ Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, Cl
   connection timeout, before deciding on `503` (which would also send the gates' own paid `503`s to the origin).
 - `attach.sh` end to end: an install key enrolling through the distribution, the fingerprints of what the gates
   started with, `--skip`, detach.
+- The gates' role keeps the SSM agent's reads of documents and associations on `*` (State Manager and patching use
+  them): another team's values passed as association parameters or written into a Command document are readable from
+  a gate. Try the agent on the trial with `ListAssociations`/`DescribeAssociation`/`GetDocument` scoped, or left out
+  where the account doesn't use State Manager; it waits as the far smaller exposure the parameters' was.
 
 ## Still to build (each in its own pull request)
 

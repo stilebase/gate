@@ -19,12 +19,8 @@ locals {
   gate_version = "0.1.3"
   namespace    = "Stilebase/Gate"
   image_id     = var.image_id != "" ? var.image_id : nonsensitive(data.aws_ssm_parameter.image[0].value)
-  # the owner's secret as given, with or without Secrets Manager's random suffix
-  secrets = compact([
-    var.key_secret_arn == "" ? local.key_secret_arn : "${var.key_secret_arn}*",
-    aws_secretsmanager_secret.origin.arn,
-    var.upstream_headers_secret_arn == "" ? "" : "${var.upstream_headers_secret_arn}*",
-  ])
+  # each secret by its full ARN: the gates may read those only
+  secrets = compact([local.key_secret_arn, aws_secretsmanager_secret.origin.arn, var.upstream_headers_secret_arn])
   # every range of the VPC (subnets may be in a secondary one)
   vpc_cidrs      = [for association in data.aws_vpc.gates.cidr_block_associations : association.cidr_block]
   key_secret_arn = var.key_secret_arn != "" ? var.key_secret_arn : aws_secretsmanager_secret.key[0].arn
