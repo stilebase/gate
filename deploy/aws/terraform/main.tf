@@ -16,7 +16,7 @@ data "aws_ssm_parameter" "image" {
 locals {
   # the module's own release: its instance script is checked against the module's copy, so the two go together
   # (upgrade by taking the module at the new release's tag)
-  gate_version = "0.2.0-rc.1"
+  gate_version = "0.2.0-rc.2"
   namespace    = "Stilebase/Gate"
   image_id     = var.image_id != "" ? var.image_id : nonsensitive(data.aws_ssm_parameter.image[0].value)
   # each secret by its full ARN: the gates may read those only
