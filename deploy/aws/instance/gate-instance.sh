@@ -153,14 +153,16 @@ serving() {
 
 # CloudFormation's signal for this instance: an update rolls back when new instances don't send SUCCESS, or one sends
 # FAILURE.
-# Only an instance the stack is waiting for signals: while it's being created or updated, and launched from the
+# Only an instance the stack is waiting for signals: while it's being created, updated or rolled back, and launched from the
 # group's launch template as it is now (a gate a scale-out launched just before an update never counts for it).
 signal() { # SUCCESS or FAILURE
   [ -n "$CFN_STACK" ] || return 0
   local status mine current
   status=$(retried aws cloudformation describe-stacks --stack-name "$CFN_STACK" \
     --query 'Stacks[0].StackStatus' --output text) || return 1
-  case "$status" in CREATE_IN_PROGRESS | UPDATE_IN_PROGRESS) ;; *) return 0 ;; esac
+  # a rollback replaces the gates with the old template's the same way, waiting for their SUCCESS (never a FAILURE:
+  # a rollback that fails leaves the stack stuck)
+  case "$status:$1" in CREATE_IN_PROGRESS:* | UPDATE_IN_PROGRESS:* | UPDATE_ROLLBACK_IN_PROGRESS:SUCCESS) ;; *) return 0 ;; esac
   mine=$(retried aws autoscaling describe-auto-scaling-instances --instance-ids "$INSTANCE" \
     --query 'AutoScalingInstances[0].LaunchTemplate.Version' --output text) || return 1
   current=$(retried aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG_NAME" \

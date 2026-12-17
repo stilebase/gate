@@ -310,7 +310,7 @@ Resources:
   LoadBalancerFromCloudFront:
     Type: AWS::EC2::SecurityGroupIngress
     Properties:
-      Description: CloudFront's VPC origin
+      Description: CloudFront VPC origin (CloudFront-VPCOrigins-Service-SG)
       GroupId:
         Fn::GetAtt:
         - LoadBalancerSecurityGroup
@@ -463,7 +463,7 @@ Resources:
               script=$(mktemp)
               curl -sSfL --retry 5 --retry-all-errors -m 60 -o "$script" \
                 https://raw.githubusercontent.com/stilebase/gate/v0.2.0-rc.1/deploy/aws/instance/gate-instance.sh
-              echo "792949bf25054510e71ee75bf0db807fb502cf0b235f5e1a7cf952ae08c90485  $script" | sha256sum -c -
+              echo "4e48b5f31e30ada430219a71919528064116e74be494b4f95309b7b7331c3f72  $script" | sha256sum -c -
               exec bash "$script" boot
         TagSpecifications:
         - ResourceType: instance

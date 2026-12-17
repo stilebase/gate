@@ -144,6 +144,16 @@ $SCRIPT boot 2>/dev/null && pass "a scale-out, no update: up" || fail "a scale-o
 expect "... no signal" "$(calls signal-resource)" "0"
 rm -f /work/stack-status /var/lib/stilebase-gate/launched /etc/stilebase-gate/gate.env
 systemctl stop stilebase-gate.service
+stack "$sha"
+echo UPDATE_ROLLBACK_IN_PROGRESS >/work/stack-status
+$SCRIPT boot 2>/dev/null && pass "a rollback's gate: up" || fail "a rollback's gate"
+expect "... SUCCESS: the rollback waits for it too" "$(calls 'signal-resource.*--status SUCCESS')" "1"
+rm -f /var/lib/stilebase-gate/launched /etc/stilebase-gate/gate.env
+systemctl stop stilebase-gate.service
+stack "$(printf '0%.0s' {1..64})"
+$SCRIPT boot 2>/dev/null && fail "a rollback's gate that can't match booted" || pass "a rollback's gate that can't match: refused"
+expect "... never FAILURE (a rollback that fails is stuck)" "$(calls 'signal-resource')" "0"
+rm -f /work/stack-status
 
 echo "== the launch hook's answer lost"
 stack "$sha"

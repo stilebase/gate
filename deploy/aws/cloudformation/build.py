@@ -413,7 +413,7 @@ def template(version: str, sha256: str) -> dict:
         "LoadBalancerFromCloudFront": {
             "Type": "AWS::EC2::SecurityGroupIngress",
             "Properties": {
-                "Description": "CloudFront's VPC origin",
+                "Description": "CloudFront VPC origin (CloudFront-VPCOrigins-Service-SG)",
                 "GroupId": att("LoadBalancerSecurityGroup", "GroupId"),
                 "IpProtocol": "tcp",
                 "FromPort": 80,

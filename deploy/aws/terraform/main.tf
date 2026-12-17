@@ -178,7 +178,7 @@ data "aws_security_group" "cloudfront" {
 
 resource "aws_vpc_security_group_ingress_rule" "load_balancer_from_cloudfront" {
   security_group_id            = aws_security_group.load_balancer.id
-  description                  = "CloudFront's VPC origin"
+  description                  = "CloudFront VPC origin (CloudFront-VPCOrigins-Service-SG)"
   ip_protocol                  = "tcp"
   from_port                    = 80
   to_port                      = 80

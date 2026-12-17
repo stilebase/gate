@@ -158,10 +158,33 @@ def terraform_checks() -> None:
     check(len(ways_in) == 1, "module: no other rule added to a group")
 
 
+# EC2 refuses a security group's or a rule's description with any other character (an apostrophe, say): the stack or
+# the apply fails
+EC2_TEXT = re.compile(r"^[a-zA-Z0-9 ._\-:/()#,@\[\]+=&;{}!$*]*$")
+
+
+def description_checks() -> None:
+    template = yaml.load((ROOT / "deploy/aws/cloudformation/gate.yaml").read_text(), Loader=CfnLoader)
+    texts = []
+    for resource in template["Resources"].values():
+        if resource.get("Type", "").startswith("AWS::EC2::SecurityGroup"):
+            props = resource.get("Properties", {})
+            texts += [props.get("GroupDescription"), props.get("Description")]
+            for rule in props.get("SecurityGroupIngress", []) + props.get("SecurityGroupEgress", []):
+                texts.append(rule.get("Description"))
+    texts = [t for t in texts if isinstance(t, str)]
+    check(bool(texts) and all(EC2_TEXT.match(t) for t in texts), f"template: security group descriptions EC2 takes {texts}")
+    main = (ROOT / "deploy/aws/terraform/main.tf").read_text()
+    blocks = re.findall(r'resource "aws_(?:security_group|vpc_security_group_\w+_rule)" "\w+" \{.*?\n\}', main, re.S)
+    found = [d for b in blocks for d in re.findall(r'description\s*=\s*"([^"]*)"', b)]
+    check(bool(found) and all(EC2_TEXT.match(t) for t in found), f"module: security group descriptions EC2 takes {found}")
+
+
 code = template_checks()
 if code:
     function_checks(code)
 terraform_checks()
+description_checks()
 if failures:
     print(f"{len(failures)} check(s) failed")
     sys.exit(1)
