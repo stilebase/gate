@@ -35,6 +35,41 @@ HOST = r"^$|^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$"
 SECRET_ARN = r"^$|arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$"
 
 
+# The custom resource CloudFrontGroup's code: the VPC's CloudFront-VPCOrigins-Service-SG, waited for (CloudFront makes it
+# with the VPC origin), within the function's 15 minutes.
+CLOUDFRONT_GROUP_FUNCTION = """import time
+import boto3
+import cfnresponse
+
+NAME = "CloudFront-VPCOrigins-Service-SG"
+
+
+def handler(event, context):
+    if event["RequestType"] == "Delete":
+        cfnresponse.send(event, context, cfnresponse.SUCCESS, {}, event.get("PhysicalResourceId"))
+        return
+    vpc = event.get("ResourceProperties", {}).get("VpcId", "")
+    reason = f"{NAME} didn't appear in {vpc}: CloudFront makes it with the VPC's first VPC origin"
+    # an error is tried again until the time is up (a role just made, a throttle): the stack hears back either way,
+    # or it waits an hour
+    while context.get_remaining_time_in_millis() > 30000:
+        try:
+            found = boto3.client("ec2").describe_security_groups(
+                Filters=[{"Name": "vpc-id", "Values": [vpc]}, {"Name": "group-name", "Values": [NAME]}]
+            )["SecurityGroups"]
+        except Exception as error:
+            print(f"looking for {NAME}: {error}")
+            reason = f"looking for {NAME} failed: {error}"[:250]
+            found = []
+        if found:
+            group = found[0]["GroupId"]
+            cfnresponse.send(event, context, cfnresponse.SUCCESS, {"GroupId": group}, group)
+            return
+        time.sleep(15)
+    cfnresponse.send(event, context, cfnresponse.FAILED, {}, event.get("PhysicalResourceId", "none"), reason=reason)
+"""
+
+
 def ref(name: str) -> dict:
     return {"Ref": name}
 
@@ -124,6 +159,15 @@ class NoAliases(yaml.SafeDumper):
         return True
 
 
+def _text(dumper: yaml.SafeDumper, value: str) -> yaml.ScalarNode:
+    """Several lines (the function's code) as a block, readable in the template."""
+    style = "|" if "\n" in value and not value.endswith(" ") else None
+    return dumper.represent_scalar("tag:yaml.org,2002:str", value, style=style)
+
+
+NoAliases.add_representer(str, _text)
+
+
 def template(version: str, sha256: str) -> dict:
     script_sha256 = hashlib.sha256(SCRIPT.read_bytes()).hexdigest()
     parameters = {
@@ -169,17 +213,6 @@ def template(version: str, sha256: str) -> dict:
             "AllowedPattern": r"^$|^https://[A-Za-z0-9.-]+$",
         },
         "VpcId": {"Type": "AWS::EC2::VPC::Id", "Description": "The VPC the gates run in"},
-        "VpcCidr": {
-            "Type": "String",
-            "Description": "The VPC's address range (CloudFront's VPC origin reaches the load balancer from it)",
-            "AllowedPattern": r"^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$",
-        },
-        "SecondaryVpcCidr": {
-            "Type": "String",
-            "Default": "",
-            "Description": "Optional: the VPC's second address range, when the subnets are in it",
-            "AllowedPattern": r"^$|^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$",
-        },
         "SubnetIds": {
             "Type": "List<AWS::EC2::Subnet::Id>",
             "Description": "Private subnets in two zones or more, reaching the internet through a NAT gateway "
@@ -207,7 +240,6 @@ def template(version: str, sha256: str) -> dict:
     conditions = {
         "HasUpstreamHeaders": {"Fn::Not": [{"Fn::Equals": [ref("UpstreamHeadersSecretArn"), ""]}]},
         "HasKmsKey": {"Fn::Not": [{"Fn::Equals": [ref("SecretsKmsKeyArn"), ""]}]},
-        "HasSecondaryCidr": {"Fn::Not": [{"Fn::Equals": [ref("SecondaryVpcCidr"), ""]}]},
     }
     rules = {
         # an update replaces gates one at a time, keeping MinSize in service: below MaxSize
@@ -254,15 +286,8 @@ def template(version: str, sha256: str) -> dict:
             "Type": "AWS::EC2::SecurityGroup",
             "Properties": {
                 "GroupDescription": "Stilebase gates load balancer - CloudFront VPC origin only",
+                # its one way in, LoadBalancerFromCloudFront: from the security group CloudFront makes for VPC origins
                 "VpcId": ref("VpcId"),
-                "SecurityGroupIngress": [
-                    {"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "CidrIp": ref("VpcCidr")},
-                    if_(
-                        "HasSecondaryCidr",
-                        {"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "CidrIp": ref("SecondaryVpcCidr")},
-                        NO,
-                    ),
-                ],
             },
         },
         "GateSecurityGroup": {
@@ -333,6 +358,67 @@ def template(version: str, sha256: str) -> dict:
                     "HTTPSPort": 443,
                     "OriginProtocolPolicy": "http-only",
                 }
+            },
+        },
+        # CloudFront reaches a VPC origin from a security group of its own in the VPC
+        # (CloudFront-VPCOrigins-Service-SG), made with the VPC's first VPC origin: never from the VPC's address range.
+        # A template can't name a group made outside it, so a function finds it once the VPC origin exists.
+        "CloudFrontGroupRole": {
+            "Type": "AWS::IAM::Role",
+            "Properties": {
+                "AssumeRolePolicyDocument": {
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}
+                    ],
+                },
+                "Policies": [
+                    {
+                        "PolicyName": "find-cloudfront-group",
+                        "PolicyDocument": {
+                            "Version": "2012-10-17",
+                            "Statement": [
+                                {"Effect": "Allow", "Action": "ec2:DescribeSecurityGroups", "Resource": "*"},
+                                {
+                                    "Effect": "Allow",
+                                    "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
+                                    "Resource": sub(
+                                        "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-*"
+                                    ),
+                                },
+                            ],
+                        },
+                    }
+                ],
+            },
+        },
+        "CloudFrontGroupFunction": {
+            "Type": "AWS::Lambda::Function",
+            "Properties": {
+                "Description": "Finds the security group CloudFront reaches VPC origins from (runs at stack changes only)",
+                "Runtime": "python3.13",
+                "Architectures": ["arm64"],
+                "Handler": "index.handler",
+                "MemorySize": 128,
+                "Timeout": 900,
+                "Role": att("CloudFrontGroupRole", "Arn"),
+                "Code": {"ZipFile": CLOUDFRONT_GROUP_FUNCTION},
+            },
+        },
+        "CloudFrontGroup": {
+            "Type": "Custom::CloudFrontVpcOriginGroup",
+            "DependsOn": "VpcOrigin",
+            "Properties": {"ServiceToken": att("CloudFrontGroupFunction", "Arn"), "VpcId": ref("VpcId")},
+        },
+        "LoadBalancerFromCloudFront": {
+            "Type": "AWS::EC2::SecurityGroupIngress",
+            "Properties": {
+                "Description": "CloudFront VPC origin (CloudFront-VPCOrigins-Service-SG)",
+                "GroupId": att("LoadBalancerSecurityGroup", "GroupId"),
+                "IpProtocol": "tcp",
+                "FromPort": 80,
+                "ToPort": 80,
+                "SourceSecurityGroupId": att("CloudFrontGroup", "GroupId"),
             },
         },
         "Role": {
@@ -588,7 +674,7 @@ def template(version: str, sha256: str) -> dict:
             "AWS::CloudFormation::Interface": {
                 "ParameterGroups": [
                     {"Label": {"default": "Your site"}, "Parameters": ["Upstream", "Domain", "UpstreamHost", "UpstreamTlsName", "UpstreamHeadersSecretArn", "SecretsKmsKeyArn"]},
-                    {"Label": {"default": "Network"}, "Parameters": ["VpcId", "VpcCidr", "SubnetIds", "SecondaryVpcCidr"]},
+                    {"Label": {"default": "Network"}, "Parameters": ["VpcId", "SubnetIds"]},
                     {"Label": {"default": "Size"}, "Parameters": ["InstanceType", "MinSize", "MaxSize"]},
                     {"Label": {"default": "Leave as they are"}, "Parameters": ["ApiUrl", "ImageId"]},
                 ]

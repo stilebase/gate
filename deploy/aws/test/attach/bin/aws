@@ -31,9 +31,28 @@ case "$1 $2" in
     [ "$(arg --if-match "$@")" = "$(jq -r .ETag "$T/distribution.json")" ] || { echo "PreconditionFailed" >&2; exit 254; }
     if [ -e "$T/refuse-update" ]; then cat "$T/refuse-update" >&2; exit 254; fi
     file=$(arg --distribution-config "$@")
+    # CloudFront refuses an error answer without each of its fields (ResponsePagePath and ResponseCode empty when
+    # unused), or a quantity that isn't the list's length: "The specified list of custom error responses does not
+    # exist or is not valid"
+    jq -e '(.CustomErrorResponses // {Quantity: 0}) as $e | ($e.Quantity == ($e.Items // [] | length))
+        and all($e.Items[]?; has("ErrorCode") and has("ResponsePagePath") and has("ResponseCode")
+          and has("ErrorCachingMinTTL"))' "${file#file://}" >/dev/null ||
+      { echo "An error occurred (IllegalUpdate) when calling the UpdateDistribution operation: The specified list of custom error responses does not exist or is not valid." >&2; exit 254; }
     cp "${file#file://}" "$T/updated.json"
     jq -n --slurpfile c "$T/updated.json" '{ETag: "E2", Distribution: {DistributionConfig: $c[0]}}' ;;
   "cloudfront wait") ;;
+  # the gates' load balancer and its security groups: by default letting in CloudFront's VPC origin group on 80;
+  # $T/lb-* files change that
+  "elbv2 describe-load-balancers")
+    [ ! -e "$T/lb-unreadable" ] || { echo "AccessDenied" >&2; exit 254; }
+    printf 'vpc-1\t%s\n' "$(cat "$T/lb-groups" 2>/dev/null || echo sg-lb)" ;;
+  "ec2 describe-security-groups")
+    if [[ "$*" == *group-name,Values=CloudFront-VPCOrigins-Service-SG* ]]; then
+      [ -e "$T/lb-no-cloudfront-group" ] && echo None || echo sg-cloudfront
+    else
+      cat "$T/lb-rules.json" 2>/dev/null ||
+        echo '{"SecurityGroups": [{"GroupId": "sg-lb", "IpPermissions": [{"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "UserIdGroupPairs": [{"GroupId": "sg-cloudfront"}], "IpRanges": []}]}]}'
+    fi ;;
   "cloudformation describe-stacks")
     [ -e "$T/stack.json" ] || { echo "Stack does not exist" >&2; exit 254; }
     cat "$T/stack.json" ;;

@@ -60,7 +60,14 @@ expect "... the launch abandoned" "$(calls 'complete-lifecycle-action.*gate-laun
 expect "... in the group looked up" "$(calls 'complete-lifecycle-action --auto-scaling-group-name gate-asg .*ABANDON')" "1"
 expect "... its termination handled all the same: the timers enabled first" \
   "$(calls 'enable --now stilebase-gate-on-terminate.timer')" "1"
-expect "... never CloudFormation's FAILURE (its replacement may boot)" "$(calls 'signal-resource')" "0"
+expect "... CloudFormation's FAILURE: every replacement would fail too, so the update rolls back at once" \
+  "$(calls 'signal-resource.*--unique-id i-0123456789abcdef0 --status FAILURE')" "1"
+expect "... said why" "$(grep -c "doesn't match the stack's checksum: every new gate would fail" /work/out.txt)" "1"
+stack "$(printf '0%.0s' {1..64})"
+echo UPDATE_COMPLETE >/work/stack-status
+$SCRIPT boot 2>/dev/null && fail "booted a binary that doesn't match" || pass "the same on a scale-out (no update)"
+expect "... no signal: nothing waits for one" "$(calls 'signal-resource')" "0"
+rm -f /work/stack-status
 
 echo "== no SHA-256 given"
 stack ""
@@ -137,6 +144,16 @@ $SCRIPT boot 2>/dev/null && pass "a scale-out, no update: up" || fail "a scale-o
 expect "... no signal" "$(calls signal-resource)" "0"
 rm -f /work/stack-status /var/lib/stilebase-gate/launched /etc/stilebase-gate/gate.env
 systemctl stop stilebase-gate.service
+stack "$sha"
+echo UPDATE_ROLLBACK_IN_PROGRESS >/work/stack-status
+$SCRIPT boot 2>/dev/null && pass "a rollback's gate: up" || fail "a rollback's gate"
+expect "... SUCCESS: the rollback waits for it too" "$(calls 'signal-resource.*--status SUCCESS')" "1"
+rm -f /var/lib/stilebase-gate/launched /etc/stilebase-gate/gate.env
+systemctl stop stilebase-gate.service
+stack "$(printf '0%.0s' {1..64})"
+$SCRIPT boot 2>/dev/null && fail "a rollback's gate that can't match booted" || pass "a rollback's gate that can't match: refused"
+expect "... never FAILURE (a rollback that fails is stuck)" "$(calls 'signal-resource')" "0"
+rm -f /work/stack-status
 
 echo "== the launch hook's answer lost"
 stack "$sha"

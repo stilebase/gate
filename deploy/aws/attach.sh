@@ -147,21 +147,44 @@ jq -n '$ARGS.positional' --args ${SKIP[@]+"${SKIP[@]}"} >"$WORK/skip.json"
 # values never leave it), so the script can compare them with what CloudFront will send.
 # shellcheck disable=SC2016 # run on the gate
 LOADED='e=/etc/stilebase-gate; sed -n "s/^STILEBASE_ORIGIN_SECRETS=//p" $e/gate.env | tr "," "\n" | while IFS= read -r v; do [ -z "$v" ] || echo "loaded origin secret: $(printf %s "$v" | sha256sum | cut -c1-64)"; done; [ ! -r $e/upstream-headers ] || while IFS= read -r l; do case "$l" in *:*) n=$(printf %s "${l%%:*}" | tr -d " \t" | tr A-Z a-z); case "$n" in ""|"#"*) ;; *) echo "loaded header: $n $(printf %s "${l#*:}" | sed "s/^[[:space:]]*//; s/[[:space:]]*\$//" | sha256sum | cut -c1-64)" ;; esac ;; esac; done <$e/upstream-headers'
+# A gate with an install key reaches Stilebase with its first request (SPEC section 11): after the distribution sends
+# its requests to the gates, one HEAD for its domain before the check, so it finds the gate enrolled or enrolling, never
+# "Stilebase not reached yet" on an install no visitor has reached. Never before: Stilebase would start proving the
+# domain while the distribution still sends it to the site, and its first tries would fail (and then wait). It reaches
+# the site like any visitor's HEAD. Without STILEBASE_DOMAIN (an install key takes the first request's host), it goes
+# to --check-url's host or the distribution's first alternate domain name ($h, set before it).
+WARM='d=$(sed -n "s/^STILEBASE_DOMAIN=//p" /etc/stilebase-gate/gate.env | cut -d, -f1); [ -n "$d" ] || d=$h; [ -z "$d" ] || curl -s -o /dev/null -m 10 -I -A "stilebase-attach (the install check)" -H "Host: $d" http://127.0.0.1:8080/ || true'
+# Before the change, the gate's check may find an install key's gate not reached Stilebase yet (it asks with its first
+# request, which only the change brings): whether the gate can reach Stilebase's API at all is asked here instead, a
+# plain HTTPS request that enrolls nothing. Any answer will do.
+REACH='u=$(sed -n "s/^STILEBASE_API_URL=//p" /etc/stilebase-gate/gate.env); u=${u:-https://stilebase.com}; if [ "$(curl -s -o /dev/null -m 10 -w "%{http_code}" "$u/" 2>/dev/null)" != 000 ]; then echo "ok:   Stilebase'"'"'s API answers the gate ($u)"; else echo "fail: Stilebase'"'"'s API can'"'"'t be reached from the gate ($u): it needs outbound HTTPS"; fi'
 sha256() { # stdin's SHA-256, in hex
   if command -v sha256sum >/dev/null; then sha256sum; elif command -v shasum >/dev/null; then shasum -a 256; else openssl dgst -sha256 -r; fi |
     cut -c1-64
 }
 # 0: passed; 2: only an install key waiting for its site (Stilebase proves it through your distribution: only once
-# the gates are attached); 1: anything else
+# the gates are attached), Stilebase maybe not reached yet (the gate asks it with its first request); 1: anything else
+
+warm_host() { # the host for the HEAD when the gate has no STILEBASE_DOMAIN
+  if [ -n "$CHECK_URL" ]; then
+    local h=${CHECK_URL#https://}
+    h=${h%%/*}
+    echo "${h%%:*}"
+  else
+    jq -r '.Aliases.Items[0] // ""' "$WORK/config.json"
+  fi
+}
 
 gate_check() {
-  local what=$1 url=${2:-} instance command status
+  local what=$1 url=${2:-} warm=${3:-} instance command status
   instance=$(regional autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$GROUP" \
     --query 'AutoScalingGroups[0].Instances[?LifecycleState==`InService`] | [0].InstanceId' --output text) || instance=""
   [[ "$instance" =~ ^i-[0-9a-f]+$ ]] || { say "no gate in service in $GROUP to run the check on"; return 1; }
-  jq -n --arg url "$url" --arg loaded "$LOADED" '{commands: [$loaded,
+  jq -n --arg url "$url" --arg loaded "$LOADED" --arg warm "${warm:+$WARM}" --arg reach "$REACH" \
+    --arg host "$(warm_host)" '{commands: ([$loaded]
+    + (if $warm == "" then [$reach] else ["h=" + ($host | @sh) + "; " + $warm] end) + [
     "systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/stilebase-gate/gate.env /usr/local/bin/stilebase-gate check"
-    + (if $url == "" then "" else " " + ($url | @sh) end)]}' >"$WORK/command.json"
+    + (if $url == "" then "" else " " + ($url | @sh) end)])}' >"$WORK/command.json"
   command=$(regional ssm send-command --instance-ids "$instance" --document-name AWS-RunShellScript \
     --comment "stilebase-gate check" --parameters "file://$WORK/command.json" --query Command.CommandId --output text) ||
     { say "couldn't run the check on $instance (Systems Manager)"; return 1; }
@@ -186,7 +209,7 @@ gate_check() {
   [ "$status" != Success ] || return 0
   if jq -e '[.StandardOutputContent | split("\n")[] | select(startswith("fail:"))]
       | any(test("^fail: +the install key is waiting for its site"))
-        and all(test("^fail: +(the install key is waiting for its site|not connected yet)"))' \
+        and all(test("^fail: +(the install key is waiting for its site|not connected yet|Stilebase not reached yet)"))' \
     "$WORK/check.json" >/dev/null; then
     return 2
   fi
@@ -334,6 +357,32 @@ loaded "loaded header: " >"$WORK/loaded-headers"
 # --- what the distribution has that the gates can't work with
 
 problems=() notes=()
+# CloudFront reaches a VPC origin only from the security group it makes in the VPC (CloudFront-VPCOrigins-Service-SG),
+# never from the VPC's address range (found on a real distribution, December 16, 2026): the gates' load balancer must
+# let that group in, or every request through the gates fails
+cloudfront_reaches_gates() {
+  local groups vpc cloudfront
+  regional elbv2 describe-load-balancers --query "LoadBalancers[?DNSName=='$LB_DNS'] | [0].[VpcId, join(',', SecurityGroups || \`[]\`)]" \
+    --output text >"$WORK/lb.txt" 2>/dev/null || return 2
+  read -r vpc groups <"$WORK/lb.txt"
+  [[ "$vpc" =~ ^vpc- ]] || return 2
+  cloudfront=$(regional ec2 describe-security-groups --filters "Name=vpc-id,Values=$vpc" \
+    "Name=group-name,Values=CloudFront-VPCOrigins-Service-SG" --query 'SecurityGroups[0].GroupId' --output text 2>/dev/null) ||
+    return 2
+  [[ "$cloudfront" =~ ^sg- ]] || return 1
+  [ -n "$groups" ] && [ "$groups" != None ] || return 1
+  regional ec2 describe-security-groups --group-ids ${groups//,/ } --output json >"$WORK/lb-groups.json" 2>/dev/null || return 2
+  jq -e --arg cf "$cloudfront" 'any(.SecurityGroups[].IpPermissions[]; (.IpProtocol == "-1" or
+      ((.FromPort // 0) <= 80 and (.ToPort // 65535) >= 80)) and any(.UserIdGroupPairs[]?; .GroupId == $cf))' \
+    "$WORK/lb-groups.json" >/dev/null
+}
+reach=0
+cloudfront_reaches_gates || reach=$?
+case $reach in
+  0) ;;
+  1) problems+=("the gates' load balancer doesn't let CloudFront in (from the security group CloudFront-VPCOrigins-Service-SG, on port 80): every request through the gates would fail; update the stack (or the module) to this release's") ;;
+  *) notes+=("couldn't read the gates' load balancer and its security groups (elbv2 and ec2 describe calls): whether CloudFront can reach the gates is unchecked") ;;
+esac
 grep -q -x -F "$(sha256 <"$WORK/secret")" "$WORK/loaded-secrets" ||
   problems+=("the gates didn't start with the origin secret's current value (they read it when they start): replace them (aws autoscaling start-instance-refresh --auto-scaling-group-name $GROUP), wait for it to finish, then run this again")
 while IFS=$'\t' read -r code page response; do
@@ -549,13 +598,16 @@ jq --slurpfile origin "$WORK/origin.json" --slurpfile group "$WORK/group.json" -
   # the gates answer each request on its own (a block, a retry, a failure reaching your origin): no error cached
   def uncached($code): if any(.CustomErrorResponses.Items[]?; .ErrorCode == $code)
       then .CustomErrorResponses.Items |= map(if .ErrorCode == $code then .ErrorCachingMinTTL = 0 else . end)
-      else .CustomErrorResponses.Items = ((.CustomErrorResponses.Items // []) + [{ErrorCode: $code, ErrorCachingMinTTL: 0}]) end;
-  .Origins.Items = ([.Origins.Items[] | select(.Id != $g)] + $origin) | .Origins.Quantity = (.Origins.Items | length)
+      else .CustomErrorResponses.Items = ((.CustomErrorResponses.Items // []) + [{ErrorCode: $code, ResponsePagePath: "", ResponseCode: "", ErrorCachingMinTTL: 0}]) end;
+  # an entry already there replaced where it is: CloudFront keeps the order, so an attached distribution compares the
+  # same and its check runs without a question (found on a real distribution, December 17, 2026)
+  def put($id; $new): if any(.[]; .Id == $id) then map(if .Id == $id then $new[] else . end) else . + $new end;
+  .Origins.Items |= put($g; $origin) | .Origins.Quantity = (.Origins.Items | length)
   | .DefaultCacheBehavior |= gate
   | if .CacheBehaviors.Items then .CacheBehaviors.Items |= map(gate) else . end
   | ([.DefaultCacheBehavior.TargetOriginId] + [.CacheBehaviors.Items[]?.TargetOriginId]) as $targets
-  | .OriginGroups.Items = ([.OriginGroups.Items[]? | select(.Id != $gid)]
-      + (if ($targets | index($gid)) then $group else [] end))
+  | .OriginGroups.Items = ((.OriginGroups.Items // [])
+      | if ($targets | index($gid)) then put($gid; $group) else map(select(.Id != $gid)) end)
   | .OriginGroups.Quantity = (.OriginGroups.Items | length)
   | if .OriginGroups.Quantity == 0 then del(.OriginGroups.Items) else . end
   | reduce ($errors | splits(" ") | tonumber) as $code (.; uncached($code))
@@ -591,12 +643,12 @@ say "waiting for CloudFront to deploy the distribution…"
 aws cloudfront wait distribution-deployed --id "$DISTRIBUTION" ||
   die "CloudFront didn't finish deploying: run this again later to check ($UNDO)"
 if [ "$PRECHECK" = 2 ]; then # the key first: until Stilebase proves the site, every request passes
-  gate_check "the gates' check" || case $? in
+  gate_check "the gates' check" "" warm || case $? in
     2) die "the install key still waits for its site: Stilebase proves it within a few minutes (approve the site in Stilebase if it asks), then run this again to check; or $UNDO" ;;
     *) die "the gates' check failed (above): fix it, or $UNDO" ;;
   esac
 fi
-gate_check "the install check" "$CHECK_URL" || case $? in
+gate_check "the install check" "$CHECK_URL" warm || case $? in
   2) die "the install key still waits for its site: Stilebase proves it within a few minutes (approve the site in Stilebase if it asks), then run this again to check; or $UNDO" ;;
   *) die "the install check failed (above): fix it, or $UNDO" ;;
 esac

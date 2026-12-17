@@ -151,15 +151,18 @@ serving() {
   done
 }
 
-# CloudFormation's signal for this instance: an update rolls back when new instances don't send SUCCESS.
-# Only an instance the stack is waiting for signals: while it's being created or updated, and launched from the
+# CloudFormation's signal for this instance: an update rolls back when new instances don't send SUCCESS, or one sends
+# FAILURE.
+# Only an instance the stack is waiting for signals: while it's being created, updated or rolled back, and launched from the
 # group's launch template as it is now (a gate a scale-out launched just before an update never counts for it).
-signal() { # SUCCESS
+signal() { # SUCCESS or FAILURE
   [ -n "$CFN_STACK" ] || return 0
   local status mine current
   status=$(retried aws cloudformation describe-stacks --stack-name "$CFN_STACK" \
     --query 'Stacks[0].StackStatus' --output text) || return 1
-  case "$status" in CREATE_IN_PROGRESS | UPDATE_IN_PROGRESS) ;; *) return 0 ;; esac
+  # a rollback replaces the gates with the old template's the same way, waiting for their SUCCESS (never a FAILURE:
+  # a rollback that fails leaves the stack stuck)
+  case "$status:$1" in CREATE_IN_PROGRESS:* | UPDATE_IN_PROGRESS:* | UPDATE_ROLLBACK_IN_PROGRESS:SUCCESS) ;; *) return 0 ;; esac
   mine=$(retried aws autoscaling describe-auto-scaling-instances --instance-ids "$INSTANCE" \
     --query 'AutoScalingInstances[0].LaunchTemplate.Version' --output text) || return 1
   current=$(retried aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG_NAME" \
@@ -192,6 +195,7 @@ install_binary() {
   if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]] || [ "$(sha256sum "$tmp" | cut -d' ' -f1)" != "$want" ]; then
     rm -f "$tmp"
     log "the binary from $url doesn't match GATE_SHA256: not installed"
+    FATAL="the release's binary doesn't match the stack's checksum"
     return 1
   fi
   chmod 755 "$tmp"
@@ -340,8 +344,14 @@ boot_ended() {
   [ -z "${BEATING:-}" ] || kill "$BEATING" 2>/dev/null || true
   [ "${BOOTED:-}" != yes ] || return 0
   [ -n "${INSTANCE:-}" ] || { log "boot failed before the instance was known: nothing can be told"; return 0; }
-  # never CloudFormation's FAILURE: one instance's failure (a throttled call) would fail the whole stack, though its
-  # replacement boots; a release that can't boot rolls back when its signals don't come
+  # CloudFormation's FAILURE only for a failure every replacement repeats (a binary that can't match the release's
+  # checksum): the update rolls back at once, not after the group has tried new instances for up to an hour (found
+  # on a real update, December 16, 2026). Never for one that may pass on another instance (a throttled call): its
+  # replacement may boot, and one FAILURE fails the whole update.
+  if [ -n "${FATAL:-}" ]; then
+    log "$FATAL: every new gate would fail the same way, so the update is told to roll back"
+    signal FAILURE || log "CloudFormation's FAILURE couldn't be sent: the update rolls back when its signals don't come"
+  fi
   log "boot failed: the instance is given back"
   if [ -n "$LAUNCH_HOOK" ] && [ -n "$ASG_NAME" ] && lifecycle "$LAUNCH_HOOK" ABANDON; then
     return 0

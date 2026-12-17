@@ -31,7 +31,11 @@ Two ways to install the same resources:
   (`instance/`, its own README). Its size is yours: the instance type, the fewest gates (2 or more: with one, writes
   would have no way around it) and the most.
 - An **internal network load balancer** in front of them, and a **CloudFront VPC origin** for it: nothing on the
-  internet reaches the gates directly.
+  internet reaches the gates directly. The load balancer lets in only the security group CloudFront makes in your VPC
+  with its first VPC origin (`CloudFront-VPCOrigins-Service-SG`): CloudFront reaches a VPC origin from it, never from
+  the VPC's address range. The stack finds that group with a small function run when the stack changes (Lambda,
+  `CloudFrontGroupFunction`); the module reads it once the VPC origin exists (a first `apply` that stops on it,
+  because CloudFront hadn't made it yet, goes through when run again).
 - Two **secrets**: your key's (blank: put yours in), and the origin secret CloudFront sends the gates
   (`X-Stilebase-Origin`), generated.
 - **Scaling**: more gates when their CPU passes 80%, or their requests in flight pass 60% of what their memory holds.
@@ -159,11 +163,28 @@ Two ways to install the same resources:
 
 - **CloudFormation:** update the stack with the new release's template (or new sizes), at a quiet time. The gates are
   replaced one at a time; each new gate signals once the load balancer serves through it, and one that doesn't within
-  15 minutes rolls the update back. Scaling waits meanwhile, and with more gates running than the fewest, each old one
+  15 minutes rolls the update back. A release whose binary can't match the template's checksum rolls back at once;
+  other boots that keep failing are retried with new gates, so an update still running after 20 minutes is stuck:
+  cancel it (`aws cloudformation cancel-update-stack --stack-name <stack>`): the old gates serve throughout (from
+  0.2.0-rc.1, once CloudFront's rule is back: below), and the
+  rollback replaces the new ones with the old release's. Rolling back to 0.2.0-rc.1, whose gates don't signal during a
+  rollback, that takes 15 minutes a gate and may end in `UPDATE_ROLLBACK_FAILED`: then
+  `aws cloudformation continue-update-rollback --stack-name <stack> --resources-to-skip Gates`. Scaling waits meanwhile, and with more gates running than the fewest, each old one
   stops before its replacement starts: one gate fewer at a time. To roll back on the alarms too, give the update the stack's
   `RollbackAlarms` output as rollback triggers (`--rollback-configuration`); never the `Undecided` alarm, which a
   Stilebase outage would set off.
-- **Terraform:** take the module at the new release's tag (and its `gate_sha256`). A new launch template replaces a
+- **From 0.2.0-rc.1:** a rule letting CloudFront's group into the load balancer's that you added by hand clashes with
+  the one the new release makes (the update or `apply` fails: the rule already exists). Remove it just before the update
+  (`aws ec2 revoke-security-group-ingress --group-id <the load balancer's group> --protocol tcp --port 80
+  --source-group <CloudFront-VPCOrigins-Service-SG's id>`): until the new rule is made, a few minutes later, requests
+  through the gates fail over to your origin where the behavior has one, and fail where it hasn't. If the update is
+  cancelled or rolls back to 0.2.0-rc.1, that rule is gone with it: add it back at once (`aws ec2
+  authorize-security-group-ingress --group-id <the load balancer's group> --protocol tcp --port 80 --source-group
+  <CloudFront-VPCOrigins-Service-SG's id>`).
+- **Terraform:** take the module at the new release's tag (and its `gate_sha256`). From 0.2.0-rc.1 only: the load
+  balancer's group keeps that release's rule for the VPC's address range (Terraform leaves a rule it no longer
+  declares), so remove it once: `aws ec2 revoke-security-group-ingress --group-id <the load balancer's group>
+  --protocol tcp --port 80 --cidr <the VPC's range>`. A new launch template replaces a
   third of the gates at a time, new ones first, each counted healthy after 5 minutes, and rolls back on the alarms.
 - **A new origin secret:** the gates read it when they start. Put it in the stack's origin secret before the old
   one (`new,old`: the gates take both), replace the gates (`aws autoscaling start-instance-refresh
