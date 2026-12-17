@@ -151,6 +151,8 @@ jobs:
     permissions:
       contents: write
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -174,6 +176,11 @@ jobs:
           sha=$(cut -d' ' -f1 "dist/stilebase-gate-$VERSION-linux-aarch64.sha256")
           python3 source/deploy/aws/cloudformation/build.py --version "$VERSION" --sha256 "$sha" \
             --out "dist/stilebase-gate-$VERSION-aws.yaml"
+      # provenance for the template too: whoever hosts it (a Launch Stack button needs it on S3) checks it was built
+      # here, from this tag (gh attestation verify), not only that it matches the release's file
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/stilebase-gate-*-aws.yaml
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
