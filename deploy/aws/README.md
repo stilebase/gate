@@ -15,7 +15,9 @@ Two ways to install the same resources:
 - **CloudFormation:** each release's own template, `stilebase-gate-<version>-aws.yaml` on its release page, pinned to
   that release's binary and its SHA-256. (`cloudformation/gate.yaml` here is its source: never deploy it.) From
   0.2.0 its build provenance is attested: `gh attestation verify stilebase-gate-<version>-aws.yaml --repo
-  stilebase/gate` shows it was built by this repository's release workflow, wherever you got it from.
+  stilebase/gate --signer-workflow stilebase/gate/.github/workflows/release.yml --source-ref refs/tags/v<version>`
+  shows that file was built by this repository's release workflow from that release's tag, wherever you got it from.
+  It covers the file you checked: to deploy exactly that file, create the stack from it (upload it), not from a link.
 - **Terraform:** the module in `terraform/`, at the release's tag:
   `source = "git::https://github.com/stilebase/gate.git//deploy/aws/terraform?ref=v<version>"`, with `gate_sha256`
   the release's arm64 SHA-256 (on its release page): every gate checks its download against it.
