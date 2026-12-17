@@ -138,7 +138,21 @@ expect "the gates checked first, without a URL" "$(calls 'ssm send-command') $(j
 expect "... before the change" "$(grep -n -e 'ssm send-command' -e 'update-distribution --id' "$T/calls.log" | cut -d' ' -f2 | tr '\n' ' ')" \
   "send-command update-distribution "
 expect "... sending nothing to the site first (the distribution still sends it the requests)" \
-  "$(jq -r '.commands | length' "$T/command-1.json") $(grep -c curl "$T/command-1.json")" "2 0"
+  "$(jq -r '.commands | length' "$T/command-1.json") $(jq -r '.commands[1]' "$T/command-1.json" | grep -c -- ' -I ')" "3 0"
+# whether the gate can reach Stilebase's API at all, asked instead (a new install key's gate hasn't asked it yet)
+reach_dir=$(mktemp -d) && mkdir -p "$reach_dir/etc" "$reach_dir/bin"
+reach=$(jq -r '.commands[1]' "$T/command-1.json" | sed "s#/etc/stilebase-gate#$reach_dir/etc#g")
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"%s/curl-args"\nprintf 404\n' "$reach_dir" >"$reach_dir/bin/curl" && chmod +x "$reach_dir/bin/curl"
+printf 'STILEBASE_API_URL=https://api.example\n' >"$reach_dir/etc/gate.env"
+expect "... Stilebase's API answering (any answer)" "$(PATH="$reach_dir/bin:$PATH" bash -c "$reach")" \
+  "ok:   Stilebase's API answers the gate (https://api.example)"
+expect "... asked at its root" "$(tail -1 "$reach_dir/curl-args")" "https://api.example/"
+: >"$reach_dir/etc/gate.env"
+PATH="$reach_dir/bin:$PATH" bash -c "$reach" >/dev/null
+expect "... Stilebase's own address when none is set" "$(tail -1 "$reach_dir/curl-args")" "https://stilebase.com/"
+printf '#!/bin/sh\nprintf 000\nexit 28\n' >"$reach_dir/bin/curl"
+expect "... unreachable: a failure the check doesn't take" "$(PATH="$reach_dir/bin:$PATH" bash -c "$reach" | cut -c1-5)" "fail:"
+rm -rf "$reach_dir"
 
 echo "== attached again"
 redeploy E2
@@ -499,7 +513,11 @@ expect "... for the first domain" \
 rm -f "$warm_dir/curl-args"
 printf 'STILEBASE_KEY_SECRET_ARN=x\n' >"$warm_dir/etc/gate.env"
 PATH="$warm_dir/bin:$PATH" bash -c "$warm"
-expect "... none without a domain (a site key)" "$([ -e "$warm_dir/curl-args" ] && echo sent || echo none)" "none"
+expect "... without a domain, to --check-url's host (an install key takes the first request's)" \
+  "$(grep '^Host:' "$warm_dir/curl-args" 2>/dev/null)" "Host: shop.example"
+rm -f "$warm_dir/curl-args"
+PATH="$warm_dir/bin:$PATH" bash -c "$(jq -r '.commands[1]' "$T/command-2.json" | sed "s#/etc/stilebase-gate#$warm_dir/etc#g; s#^h=[^;]*;#h='';#")"
+expect "... none without a domain or a host" "$([ -e "$warm_dir/curl-args" ] && echo sent || echo none)" "none"
 printf '#!/bin/sh\nexit 7\n' >"$warm_dir/bin/curl"
 printf 'STILEBASE_DOMAIN=shop.example\n' >"$warm_dir/etc/gate.env"
 PATH="$warm_dir/bin:$PATH" bash -c "$warm"
@@ -508,6 +526,10 @@ rm -rf "$warm_dir"
 fresh
 jq '.StandardOutputContent |= sub("ok:   Stilebase reached"; "fail: Stilebase not reached yet: wait a minute")' <<<"$WAITING" >"$T/check-result"
 attach --stack shop --site-host --yes && pass "a new install, Stilebase not asked yet: attached" || fail "$(cat "$T/out.txt")"
+fresh
+jq '.StandardOutputContent |= sub("ok:   Stilebase reached"; "fail: Stilebase not reached yet: wait a minute") + "fail: Stilebase'"'"'s API can'"'"'t be reached from the gate (https://stilebase.com): it needs outbound HTTPS\n"' <<<"$WAITING" >"$T/check-result"
+attach --stack shop --site-host --yes && fail "attached a new install that can't reach Stilebase" || pass "a new install whose gate can't reach Stilebase's API: refused"
+expect "... nothing sent" "$(calls 'update-distribution --id')" "0"
 fresh
 jq '.StandardOutputContent |= sub("ok:   Stilebase reached"; "fail: Stilebase can not be reached: the gate needs outbound HTTPS")' <<<"$WAITING" >"$T/check-result"
 attach --stack shop --site-host --yes && fail "attached gates that can't reach Stilebase" || pass "Stilebase unreachable: refused"

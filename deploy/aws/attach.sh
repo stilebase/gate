@@ -151,8 +151,13 @@ LOADED='e=/etc/stilebase-gate; sed -n "s/^STILEBASE_ORIGIN_SECRETS=//p" $e/gate.
 # its requests to the gates, one HEAD for its domain before the check, so it finds the gate enrolled or enrolling, never
 # "Stilebase not reached yet" on an install no visitor has reached. Never before: Stilebase would start proving the
 # domain while the distribution still sends it to the site, and its first tries would fail (and then wait). It reaches
-# the site like any visitor's HEAD.
-WARM='d=$(sed -n "s/^STILEBASE_DOMAIN=//p" /etc/stilebase-gate/gate.env | cut -d, -f1); [ -z "$d" ] || curl -s -o /dev/null -m 10 -I -A "stilebase-attach (the install check)" -H "Host: $d" http://127.0.0.1:8080/ || true'
+# the site like any visitor's HEAD. Without STILEBASE_DOMAIN (an install key takes the first request's host), it goes
+# to --check-url's host or the distribution's first alternate domain name ($h, set before it).
+WARM='d=$(sed -n "s/^STILEBASE_DOMAIN=//p" /etc/stilebase-gate/gate.env | cut -d, -f1); [ -n "$d" ] || d=$h; [ -z "$d" ] || curl -s -o /dev/null -m 10 -I -A "stilebase-attach (the install check)" -H "Host: $d" http://127.0.0.1:8080/ || true'
+# Before the change, the gate's check may find an install key's gate not reached Stilebase yet (it asks with its first
+# request, which only the change brings): whether the gate can reach Stilebase's API at all is asked here instead, a
+# plain HTTPS request that enrolls nothing. Any answer will do.
+REACH='u=$(sed -n "s/^STILEBASE_API_URL=//p" /etc/stilebase-gate/gate.env); u=${u:-https://stilebase.com}; if [ "$(curl -s -o /dev/null -m 10 -w "%{http_code}" "$u/" 2>/dev/null)" != 000 ]; then echo "ok:   Stilebase'"'"'s API answers the gate ($u)"; else echo "fail: Stilebase'"'"'s API can'"'"'t be reached from the gate ($u): it needs outbound HTTPS"; fi'
 sha256() { # stdin's SHA-256, in hex
   if command -v sha256sum >/dev/null; then sha256sum; elif command -v shasum >/dev/null; then shasum -a 256; else openssl dgst -sha256 -r; fi |
     cut -c1-64
@@ -160,13 +165,24 @@ sha256() { # stdin's SHA-256, in hex
 # 0: passed; 2: only an install key waiting for its site (Stilebase proves it through your distribution: only once
 # the gates are attached), Stilebase maybe not reached yet (the gate asks it with its first request); 1: anything else
 
+warm_host() { # the host for the HEAD when the gate has no STILEBASE_DOMAIN
+  if [ -n "$CHECK_URL" ]; then
+    local h=${CHECK_URL#https://}
+    h=${h%%/*}
+    echo "${h%%:*}"
+  else
+    jq -r '.Aliases.Items[0] // ""' "$WORK/config.json"
+  fi
+}
+
 gate_check() {
   local what=$1 url=${2:-} warm=${3:-} instance command status
   instance=$(regional autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$GROUP" \
     --query 'AutoScalingGroups[0].Instances[?LifecycleState==`InService`] | [0].InstanceId' --output text) || instance=""
   [[ "$instance" =~ ^i-[0-9a-f]+$ ]] || { say "no gate in service in $GROUP to run the check on"; return 1; }
-  jq -n --arg url "$url" --arg loaded "$LOADED" --arg warm "${warm:+$WARM}" '{commands: ([$loaded]
-    + (if $warm == "" then [] else [$warm] end) + [
+  jq -n --arg url "$url" --arg loaded "$LOADED" --arg warm "${warm:+$WARM}" --arg reach "$REACH" \
+    --arg host "$(warm_host)" '{commands: ([$loaded]
+    + (if $warm == "" then [$reach] else ["h=" + ($host | @sh) + "; " + $warm] end) + [
     "systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/stilebase-gate/gate.env /usr/local/bin/stilebase-gate check"
     + (if $url == "" then "" else " " + ($url | @sh) end)])}' >"$WORK/command.json"
   command=$(regional ssm send-command --instance-ids "$instance" --document-name AWS-RunShellScript \
