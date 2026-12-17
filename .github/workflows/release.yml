@@ -164,7 +164,7 @@ jobs:
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
-          pip install --quiet pyyaml==6.0.4
+          pip install --quiet --require-hashes -r source/deploy/aws/cloudformation/requirements.txt
           sha=$(cut -d' ' -f1 "dist/stilebase-gate-$VERSION-linux-aarch64.sha256")
           mkdir template
           python3 source/deploy/aws/cloudformation/build.py --version "$VERSION" --sha256 "$sha" \
@@ -177,8 +177,11 @@ jobs:
 
   # its provenance, in a job that runs nothing else: whoever hosts it (a Launch Stack button needs it on S3) checks it
   # was built by this workflow from the tag (gh attestation verify --signer-workflow ... --source-ref ...)
+  # It signs only what it checked, with the tools the runner has: one file, this version's template (its first line),
+  # text, pinned to this release's arm64 binary (the build job's SHA-256): whatever ran in the template job can't get
+  # another file signed as the release workflow.
   attest-template:
-    needs: [template]
+    needs: [check, template]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -189,9 +192,28 @@ jobs:
         with:
           name: template
           path: template
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binary-aarch64
+          path: binary
+      - name: The template is this release's, and nothing else
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          file="template/stilebase-gate-$VERSION-aws.yaml"
+          if [ "$(find template -type f | wc -l | tr -d " ")" != 1 ] || [ ! -f "$file" ]; then echo "not exactly $file"; exit 1; fi
+          grep -Iq . "$file" || { echo "$file isn't text"; exit 1; }
+          [ "$(head -1 "$file")" = "# The AWS install's template for stilebase-gate $VERSION (deploy/aws/README.md)." ] ||
+            { echo "$file doesn't start as the template for $VERSION"; exit 1; }
+          sha=$(sha256sum "binary/stilebase-gate-$VERSION-linux-aarch64" | cut -c1-64)
+          [ "$sha" = "$(cut -d' ' -f1 "binary/stilebase-gate-$VERSION-linux-aarch64.sha256")" ] || { echo "binary"; exit 1; }
+          if ! grep -q "^ *GATE_SHA256=$sha\$" "$file" || ! grep -q "^ *GATE_VERSION=$VERSION\$" "$file"; then
+            echo "$file isn't pinned to this release's binary"
+            exit 1
+          fi
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: template/stilebase-gate-*-aws.yaml
+          subject-path: template/stilebase-gate-${{ needs.check.outputs.version }}-aws.yaml
 
   publish:
     needs: [check, build, attest-template]
