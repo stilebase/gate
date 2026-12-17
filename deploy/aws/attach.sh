@@ -147,6 +147,10 @@ jq -n '$ARGS.positional' --args ${SKIP[@]+"${SKIP[@]}"} >"$WORK/skip.json"
 # values never leave it), so the script can compare them with what CloudFront will send.
 # shellcheck disable=SC2016 # run on the gate
 LOADED='e=/etc/stilebase-gate; sed -n "s/^STILEBASE_ORIGIN_SECRETS=//p" $e/gate.env | tr "," "\n" | while IFS= read -r v; do [ -z "$v" ] || echo "loaded origin secret: $(printf %s "$v" | sha256sum | cut -c1-64)"; done; [ ! -r $e/upstream-headers ] || while IFS= read -r l; do case "$l" in *:*) n=$(printf %s "${l%%:*}" | tr -d " \t" | tr A-Z a-z); case "$n" in ""|"#"*) ;; *) echo "loaded header: $n $(printf %s "${l#*:}" | sed "s/^[[:space:]]*//; s/[[:space:]]*\$//" | sha256sum | cut -c1-64)" ;; esac ;; esac; done <$e/upstream-headers'
+# A gate with an install key reaches Stilebase with its first request (SPEC section 11): on an install no visitor has
+# reached yet (the gates attached by this run, say), one HEAD for its domain first, so the check finds it enrolled or
+# enrolling, never "Stilebase not reached yet". It reaches the site like any visitor's HEAD.
+WARM='d=$(sed -n "s/^STILEBASE_DOMAIN=//p" /etc/stilebase-gate/gate.env | cut -d, -f1); [ -z "$d" ] || curl -s -o /dev/null -m 10 -I -A "stilebase-attach (the install check)" -H "Host: $d" http://127.0.0.1:8080/ || true'
 sha256() { # stdin's SHA-256, in hex
   if command -v sha256sum >/dev/null; then sha256sum; elif command -v shasum >/dev/null; then shasum -a 256; else openssl dgst -sha256 -r; fi |
     cut -c1-64
@@ -159,7 +163,7 @@ gate_check() {
   instance=$(regional autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$GROUP" \
     --query 'AutoScalingGroups[0].Instances[?LifecycleState==`InService`] | [0].InstanceId' --output text) || instance=""
   [[ "$instance" =~ ^i-[0-9a-f]+$ ]] || { say "no gate in service in $GROUP to run the check on"; return 1; }
-  jq -n --arg url "$url" --arg loaded "$LOADED" '{commands: [$loaded,
+  jq -n --arg url "$url" --arg loaded "$LOADED" --arg warm "$WARM" '{commands: [$loaded, $warm,
     "systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/stilebase-gate/gate.env /usr/local/bin/stilebase-gate check"
     + (if $url == "" then "" else " " + ($url | @sh) end)]}' >"$WORK/command.json"
   command=$(regional ssm send-command --instance-ids "$instance" --document-name AWS-RunShellScript \
@@ -334,6 +338,32 @@ loaded "loaded header: " >"$WORK/loaded-headers"
 # --- what the distribution has that the gates can't work with
 
 problems=() notes=()
+# CloudFront reaches a VPC origin only from the security group it makes in the VPC (CloudFront-VPCOrigins-Service-SG),
+# never from the VPC's address range (found on a real distribution, December 16, 2026): the gates' load balancer must
+# let that group in, or every request through the gates fails
+cloudfront_reaches_gates() {
+  local groups vpc cloudfront
+  regional elbv2 describe-load-balancers --query "LoadBalancers[?DNSName=='$LB_DNS'] | [0].[VpcId, join(',', SecurityGroups || \`[]\`)]" \
+    --output text >"$WORK/lb.txt" 2>/dev/null || return 2
+  read -r vpc groups <"$WORK/lb.txt"
+  [[ "$vpc" =~ ^vpc- ]] || return 2
+  cloudfront=$(regional ec2 describe-security-groups --filters "Name=vpc-id,Values=$vpc" \
+    "Name=group-name,Values=CloudFront-VPCOrigins-Service-SG" --query 'SecurityGroups[0].GroupId' --output text 2>/dev/null) ||
+    return 2
+  [[ "$cloudfront" =~ ^sg- ]] || return 1
+  [ -n "$groups" ] && [ "$groups" != None ] || return 1
+  regional ec2 describe-security-groups --group-ids ${groups//,/ } --output json >"$WORK/lb-groups.json" 2>/dev/null || return 2
+  jq -e --arg cf "$cloudfront" 'any(.SecurityGroups[].IpPermissions[]; (.IpProtocol == "-1" or
+      ((.FromPort // 0) <= 80 and (.ToPort // 65535) >= 80)) and any(.UserIdGroupPairs[]?; .GroupId == $cf))' \
+    "$WORK/lb-groups.json" >/dev/null
+}
+reach=0
+cloudfront_reaches_gates || reach=$?
+case $reach in
+  0) ;;
+  1) problems+=("the gates' load balancer doesn't let CloudFront in (from the security group CloudFront-VPCOrigins-Service-SG, on port 80): every request through the gates would fail; update the stack (or the module) to this release's") ;;
+  *) notes+=("couldn't read the gates' load balancer and its security groups (elbv2 and ec2 describe calls): whether CloudFront can reach the gates is unchecked") ;;
+esac
 grep -q -x -F "$(sha256 <"$WORK/secret")" "$WORK/loaded-secrets" ||
   problems+=("the gates didn't start with the origin secret's current value (they read it when they start): replace them (aws autoscaling start-instance-refresh --auto-scaling-group-name $GROUP), wait for it to finish, then run this again")
 while IFS=$'\t' read -r code page response; do
@@ -549,13 +579,16 @@ jq --slurpfile origin "$WORK/origin.json" --slurpfile group "$WORK/group.json" -
   # the gates answer each request on its own (a block, a retry, a failure reaching your origin): no error cached
   def uncached($code): if any(.CustomErrorResponses.Items[]?; .ErrorCode == $code)
       then .CustomErrorResponses.Items |= map(if .ErrorCode == $code then .ErrorCachingMinTTL = 0 else . end)
-      else .CustomErrorResponses.Items = ((.CustomErrorResponses.Items // []) + [{ErrorCode: $code, ErrorCachingMinTTL: 0}]) end;
-  .Origins.Items = ([.Origins.Items[] | select(.Id != $g)] + $origin) | .Origins.Quantity = (.Origins.Items | length)
+      else .CustomErrorResponses.Items = ((.CustomErrorResponses.Items // []) + [{ErrorCode: $code, ResponsePagePath: "", ResponseCode: "", ErrorCachingMinTTL: 0}]) end;
+  # an entry already there replaced where it is: CloudFront keeps the order, so an attached distribution compares the
+  # same and its check runs without a question (found on a real distribution, December 17, 2026)
+  def put($id; $new): if any(.[]; .Id == $id) then map(if .Id == $id then $new[] else . end) else . + $new end;
+  .Origins.Items |= put($g; $origin) | .Origins.Quantity = (.Origins.Items | length)
   | .DefaultCacheBehavior |= gate
   | if .CacheBehaviors.Items then .CacheBehaviors.Items |= map(gate) else . end
   | ([.DefaultCacheBehavior.TargetOriginId] + [.CacheBehaviors.Items[]?.TargetOriginId]) as $targets
-  | .OriginGroups.Items = ([.OriginGroups.Items[]? | select(.Id != $gid)]
-      + (if ($targets | index($gid)) then $group else [] end))
+  | .OriginGroups.Items = ((.OriginGroups.Items // [])
+      | if ($targets | index($gid)) then put($gid; $group) else map(select(.Id != $gid)) end)
   | .OriginGroups.Quantity = (.OriginGroups.Items | length)
   | if .OriginGroups.Quantity == 0 then del(.OriginGroups.Items) else . end
   | reduce ($errors | splits(" ") | tonumber) as $code (.; uncached($code))

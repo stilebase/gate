@@ -59,7 +59,7 @@ behavior() { # path target methods...
 
 # a distribution: the default behavior (every method) and /blog/* (GET, HEAD) on the site's origin, /assets/* on S3
 fresh() {
-  rm -f "$T"/*.json "$T/refuse-update" "$T/calls.log" "$T/instance" "$T/check-pending" "$T/tag" "$T"/check-*
+  rm -f "$T"/*.json "$T/refuse-update" "$T/calls.log" "$T/instance" "$T/check-pending" "$T/tag" "$T"/check-* "$T"/lb-*
   : >"$T/calls.log"
   printf '%s,next-secret-value-0123456789abcdefABCDEF\n' "$SECRET" >"$T/origin-secret"
   printf 'sbk_0123456789abcdef_secret\n' >"$T/key-secret"
@@ -124,7 +124,7 @@ expect "/assets/* (another origin) untouched" "$(new '.CacheBehaviors.Items[1] |
   "assets 658327ea-f89d-4fab-a63d-7e88639e58f6 -"
 expect "no error cached, the 404 page kept" \
   "$(new '.CustomErrorResponses | [.Quantity, (.Items[] | "\(.ErrorCode):\(.ErrorCachingMinTTL):\(.ResponsePagePath // "-")")] | join(" ")')" \
-  "7 404:0:/404.html 400:0:- 403:0:- 500:0:- 502:0:- 503:0:- 504:0:-"
+  "7 404:0:/404.html 400:0: 403:0: 500:0: 502:0: 503:0: 504:0:"
 expect "the rest of the distribution untouched" \
   "$(jq -n --slurpfile a "$T/distribution.json" --slurpfile b "$T/updated.json" 'def rest: del(.Origins, .OriginGroups, .DefaultCacheBehavior, .CacheBehaviors, .CustomErrorResponses);
     ($a[0].DistributionConfig | rest) == ($b[0] | rest)')" "true"
@@ -133,15 +133,42 @@ expect "the secret never shown" "$(grep -c "$SECRET" "$T/out.txt" || true)" "0"
 expect "the earlier config saved" "$(jq -r '.DefaultCacheBehavior.TargetOriginId' "$(saved)" 2>/dev/null)" "site"
 expect "... readable only by its owner" "$(ls -l "$(saved)" | cut -c1-10)" "-rw-------"
 expect "... without the origins' secrets" "$(grep -c "owners-own-origin-secret" "$(saved)" || true)" "0"
-expect "the gates checked first, without a URL" "$(calls 'ssm send-command') $(jq -r '.commands[1]' "$T/command-1.json" | sed 's/.* //')" \
+expect "the gates checked first, without a URL" "$(calls 'ssm send-command') $(jq -r '.commands[-1]' "$T/command-1.json" | sed 's/.* //')" \
   "1 check"
 expect "... before the change" "$(grep -n -e 'ssm send-command' -e 'update-distribution --id' "$T/calls.log" | cut -d' ' -f2 | tr '\n' ' ')" \
   "send-command update-distribution "
+# the gate reaches Stilebase with its first request: before the check, one HEAD for its domain (an install no visitor
+# reached yet otherwise reads "Stilebase not reached yet": found on a real install, December 16, 2026)
+warm_dir=$(mktemp -d) && mkdir -p "$warm_dir/etc" "$warm_dir/bin"
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"%s/curl-args"\n' "$warm_dir" >"$warm_dir/bin/curl" && chmod +x "$warm_dir/bin/curl"
+warm=$(jq -r '.commands[1]' "$T/command-1.json" | sed "s#/etc/stilebase-gate#$warm_dir/etc#g")
+printf 'STILEBASE_KEY_SECRET_ARN=x\nSTILEBASE_DOMAIN=shop.example,www.shop.example\n' >"$warm_dir/etc/gate.env"
+PATH="$warm_dir/bin:$PATH" bash -c "$warm"
+expect "... one HEAD for the first domain, before the check" \
+  "$(tr '\n' ' ' <"$warm_dir/curl-args" 2>/dev/null)" \
+  "-s -o /dev/null -m 10 -I -A stilebase-attach (the install check) -H Host: shop.example http://127.0.0.1:8080/ "
+rm -f "$warm_dir/curl-args"
+printf 'STILEBASE_KEY_SECRET_ARN=x\n' >"$warm_dir/etc/gate.env"
+PATH="$warm_dir/bin:$PATH" bash -c "$warm"
+expect "... none without a domain (a site key)" "$([ -e "$warm_dir/curl-args" ] && echo sent || echo none)" "none"
+printf '#!/bin/sh\nexit 7\n' >"$warm_dir/bin/curl"
+printf 'STILEBASE_DOMAIN=shop.example\n' >"$warm_dir/etc/gate.env"
+PATH="$warm_dir/bin:$PATH" bash -c "$warm"
+expect "... a failed HEAD never stops the check" "$?" "0"
+rm -rf "$warm_dir"
 
 echo "== attached again"
 redeploy E2
 attach --stack shop --site-host --yes && pass "a second run" || fail "again: $(cat "$T/out.txt")"
 expect "... nothing to change" "$(calls 'update-distribution --id') $(grep -c "already attached" "$T/out.txt")" "0 1"
+# CloudFront keeps the origins in its own order: the gates' origin first, then attached again without --yes and with
+# --check-url, nothing to change, the check runs (found on a real distribution, December 17, 2026)
+change '.Origins.Items |= ([.[] | select(.Id == "stilebase-gate-site")] + [.[] | select(.Id != "stilebase-gate-site")])'
+: >"$T/calls.log"
+attach --stack shop --site-host --check-url https://shop.example/blog/a-priced-page && pass "the gates' origin elsewhere in the list: taken without a question" ||
+  fail "$(cat "$T/out.txt")"
+expect "... nothing to change, the check run with its URL" \
+  "$(calls 'update-distribution --id') $(grep -c "already attached" "$T/out.txt") $(grep -c "the install check, on" "$T/out.txt")" "0 1 1"
 
 echo "== a new origin secret"
 printf 'next-secret-value-0123456789abcdefABCDEF\n' >"$T/origin-secret"
@@ -171,17 +198,53 @@ redeploy E6
 run_attach --detach --distribution E2ABCDEF123 --origin site-failover --yes && pass "an origin named like a group, detached" || fail "$(cat "$T/out.txt")"
 expect "... never touches another origin's gates" "$(calls 'update-distribution --id')" "0"
 
+echo "== CloudFront can't reach the gates"
+# CloudFront reaches a VPC origin only from its own security group in the VPC, never the VPC's address range: found on
+# a real distribution, December 16, 2026
+fresh
+attach --stack shop --site-host --yes && pass "the load balancer lets CloudFront's group in: attached" || fail "$(cat "$T/out.txt")"
+expect "... the stack's load balancer looked up" "$(calls "elbv2 describe-load-balancers .*shop-nlb-123.elb.eu-west-1.amazonaws.com")" "1"
+expect "... CloudFront's group looked for in its VPC" \
+  "$(calls 'ec2 describe-security-groups --filters Name=vpc-id,Values=vpc-1 Name=group-name,Values=CloudFront-VPCOrigins-Service-SG')" "1"
+fresh
+echo '{"SecurityGroups": [{"GroupId": "sg-lb", "IpPermissions": [{"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "UserIdGroupPairs": [], "IpRanges": [{"CidrIp": "10.0.0.0/16"}]}]}]}' >"$T/lb-rules.json"
+attach --stack shop --site-host --yes && fail "attached gates CloudFront can't reach" || pass "only the VPC's address range let in: refused"
+expect "... said" "$(grep -c "doesn't let CloudFront in" "$T/out.txt")" "1"
+expect "... nothing sent" "$(calls 'update-distribution --id')" "0"
+fresh
+echo '{"SecurityGroups": [{"GroupId": "sg-lb", "IpPermissions": [{"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "UserIdGroupPairs": [{"GroupId": "sg-cloudfront"}]}]}]}' >"$T/lb-rules.json"
+attach --stack shop --site-host --yes && fail "attached with CloudFront let in on another port" || pass "CloudFront's group on another port: refused"
+fresh
+touch "$T/lb-no-cloudfront-group"
+attach --stack shop --site-host --yes && fail "attached with no CloudFront group in the VPC" || pass "no CloudFront group in the VPC: refused"
+fresh
+echo "sg-other,sg-lb" >"$T/lb-groups"
+echo '{"SecurityGroups": [{"GroupId": "sg-other", "IpPermissions": []}, {"GroupId": "sg-lb", "IpPermissions": [{"IpProtocol": "-1", "UserIdGroupPairs": [{"GroupId": "sg-cloudfront"}]}]}]}' >"$T/lb-rules.json"
+attach --stack shop --site-host --yes && pass "every port, from one of two groups: attached" || fail "$(cat "$T/out.txt")"
+fresh
+touch "$T/lb-unreadable"
+attach --stack shop --site-host --yes && pass "the load balancer unreadable: attached all the same" || fail "$(cat "$T/out.txt")"
+expect "... said it's unchecked" "$(grep -c "whether CloudFront can reach the gates is unchecked" "$T/out.txt")" "1"
+
 echo "== what the gates can't work with"
 fresh
-change '.CustomErrorResponses.Items += [{ErrorCode: 403, ResponsePagePath: "/denied.html", ResponseCode: "403"}]'
+change '.CustomErrorResponses.Items += [{ErrorCode: 403, ResponsePagePath: "/denied.html", ResponseCode: "403", ErrorCachingMinTTL: 10}]'
 attach --stack shop --site-host --yes && fail "attached over a 403 page" || pass "a custom 403 page: refused"
 expect "... said" "$(grep -c "custom error response for 403" "$T/out.txt")" "1"
 expect "... nothing sent" "$(calls 'update-distribution --id')" "0"
 
 fresh
-change '.CustomErrorResponses.Items += [{ErrorCode: 503, ErrorCachingMinTTL: 300}]'
+change '.CustomErrorResponses.Items += [{ErrorCode: 503, ResponsePagePath: "", ResponseCode: "", ErrorCachingMinTTL: 300}]'
 attach --stack shop --site-host --yes && pass "a cached 503 (no page): taken" || fail "$(cat "$T/out.txt")"
 expect "... cached no more" "$(new '.CustomErrorResponses.Items[] | select(.ErrorCode == 503) | .ErrorCachingMinTTL')" "0"
+
+# CloudFront refuses an error answer without its empty page and code (a distribution without error answers gets them
+# from attach): found on a real distribution, December 16, 2026
+fresh
+change 'del(.CustomErrorResponses.Items) | .CustomErrorResponses.Quantity = 0'
+attach --stack shop --site-host --yes && pass "a distribution without error answers: taken" || fail "$(cat "$T/out.txt")"
+expect "... each with every field CloudFront asks for" \
+  "$(new '[.CustomErrorResponses.Items[] | select(has("ResponsePagePath") and has("ResponseCode") and .ResponsePagePath == "" and .ResponseCode == "")] | length')" "7"
 
 fresh
 change '.CacheBehaviors.Items[0] |= (del(.CachePolicyId) + {ForwardedValues: {QueryString: false}, MinTTL: 0})'
@@ -403,7 +466,7 @@ echo '{"Status": "Success", "StandardOutputContent": "ok: the key\nok: a 402 for
 echo 3 >"$T/check-pending"
 attach --stack shop --site-host --yes --check-url "https://shop.example/blog/a-priced-page?x=1" && pass "attached and checked" || fail "$(cat "$T/out.txt")"
 expect "... on a gate in service, before and after" "$(calls 'send-command --instance-ids i-0123456789abcdef0')" "2"
-expect "... the URL, quoted" "$(jq -r '.commands[1]' "$T/command-2.json" | grep -o "check '.*'")" "check 'https://shop.example/blog/a-priced-page?x=1'"
+expect "... the URL, quoted" "$(jq -r '.commands[-1]' "$T/command-2.json" | grep -o "check '.*'")" "check 'https://shop.example/blog/a-priced-page?x=1'"
 expect "... waited while it ran" "$(calls get-command-invocation)" "5"
 expect "... its result shown" "$(grep -c "a 402 for StilebaseCheck" "$T/out.txt")" "1"
 

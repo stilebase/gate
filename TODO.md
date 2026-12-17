@@ -8,13 +8,18 @@ What's known and not yet done, each with why it waits. Review findings that aren
 Released: `v0.1.1` (`v0.1.0` before it; the release workflow first ran on `v0.1.0-rc.1`; the image is public on `ghcr.io/stilebase/gate`).
 Left: the install guide for each setup (Docker, Compose, Kubernetes, systemd, CloudFront).
 
-**The AWS install, on a real distribution** (a test account, before the CloudFront install is offered):
-- Failover when no gate can be reached. A review read AWS's documentation as failing over on a failure to *connect*
-  only when `503` is a failover code; an earlier trial on CloudFront failed over with `[502, 504]` for a stopped gate
-  and a dropped connection. Try again with the gates' instances terminated, the load balancer's targets gone, and a
-  connection timeout, before deciding on `503` (which would also send the gates' own paid `503`s to the origin).
-- `attach.sh` end to end: an install key enrolling through the distribution, the fingerprints of what the gates
-  started with, `--skip`, detach.
+**The AWS install, from its first trial on a real distribution** (December 16, 2026: failover when no gate can be
+reached works with `[502, 504]`, the gates' instances stopped; `attach.sh` end to end, an install key enrolling through
+the distribution, `--skip`, detach):
+- CloudFront waits 60 s for a gate's answer: a hung gate holds its visitor that long before the `504` (the gate's own
+  budgets are 25 s). Waits: a paid answer is held and settled before it goes out, so a shorter wait needs the longest
+  paid answer measured first.
+- `--detach` leaves the behaviors' caching off: the earlier policies are in the file attach saved, which detach could
+  read back. Waits: that file leaves out the origins' secret header values, so restoring from it needs care.
+- `--skip` isn't remembered: a later run without it sends that path through the gates. Waits: it needs a place to
+  keep the choice (a tag on the distribution, say).
+- The gates' check says an install key is waiting, not when the gate asks Stilebase again (up to 10 minutes after a
+  "waiting" answer). Waits: a line in the check, small.
 - The gates' role keeps the SSM agent's reads of documents and associations on `*` (State Manager and patching use
   them): another team's values passed as association parameters or written into a Command document are readable from
   a gate. Try the agent on the trial with `ListAssociations`/`DescribeAssociation`/`GetDocument` scoped, or left out

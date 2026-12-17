@@ -21,7 +21,7 @@ locals {
   image_id     = var.image_id != "" ? var.image_id : nonsensitive(data.aws_ssm_parameter.image[0].value)
   # each secret by its full ARN: the gates may read those only
   secrets = compact([local.key_secret_arn, aws_secretsmanager_secret.origin.arn, var.upstream_headers_secret_arn])
-  # every range of the VPC (subnets may be in a secondary one)
+  # every range of the VPC (subnets may be in a secondary one): the load balancer reaches the gates in them
   vpc_cidrs      = [for association in data.aws_vpc.gates.cidr_block_associations : association.cidr_block]
   key_secret_arn = var.key_secret_arn != "" ? var.key_secret_arn : aws_secretsmanager_secret.key[0].arn
   # the group's name is fixed, so the alarms (which name it) and its own instance refresh (which names them) meet
@@ -71,12 +71,7 @@ resource "aws_security_group" "load_balancer" {
   description = "Stilebase gates load balancer - CloudFront VPC origin only"
   vpc_id      = var.vpc_id
   tags        = var.tags
-  ingress {
-    protocol    = "tcp"
-    from_port   = 80
-    to_port     = 80
-    cidr_blocks = local.vpc_cidrs
-  }
+  # its one way in: aws_vpc_security_group_ingress_rule.load_balancer_from_cloudfront
   egress {
     protocol    = "-1"
     from_port   = 0
@@ -171,6 +166,24 @@ resource "aws_cloudfront_vpc_origin" "gates" {
   }
   tags       = var.tags
   depends_on = [aws_lb_listener.gates]
+}
+
+# CloudFront reaches a VPC origin from a security group of its own in the VPC (CloudFront-VPCOrigins-Service-SG), made
+# with the VPC's first VPC origin: never from the VPC's address range. Read once the VPC origin exists.
+data "aws_security_group" "cloudfront" {
+  vpc_id     = var.vpc_id
+  name       = "CloudFront-VPCOrigins-Service-SG"
+  depends_on = [aws_cloudfront_vpc_origin.gates]
+}
+
+resource "aws_vpc_security_group_ingress_rule" "load_balancer_from_cloudfront" {
+  security_group_id            = aws_security_group.load_balancer.id
+  description                  = "CloudFront's VPC origin"
+  ip_protocol                  = "tcp"
+  from_port                    = 80
+  to_port                      = 80
+  referenced_security_group_id = data.aws_security_group.cloudfront.id
+  tags                         = var.tags
 }
 
 resource "aws_iam_role" "gates" {

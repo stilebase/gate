@@ -31,7 +31,11 @@ Two ways to install the same resources:
   (`instance/`, its own README). Its size is yours: the instance type, the fewest gates (2 or more: with one, writes
   would have no way around it) and the most.
 - An **internal network load balancer** in front of them, and a **CloudFront VPC origin** for it: nothing on the
-  internet reaches the gates directly.
+  internet reaches the gates directly. The load balancer lets in only the security group CloudFront makes in your VPC
+  with its first VPC origin (`CloudFront-VPCOrigins-Service-SG`): CloudFront reaches a VPC origin from it, never from
+  the VPC's address range. The stack finds that group with a small function run when the stack changes (Lambda,
+  `CloudFrontGroupFunction`); the module reads it once the VPC origin exists (a first `apply` that stops on it,
+  because CloudFront hadn't made it yet, goes through when run again).
 - Two **secrets**: your key's (blank: put yours in), and the origin secret CloudFront sends the gates
   (`X-Stilebase-Origin`), generated.
 - **Scaling**: more gates when their CPU passes 80%, or their requests in flight pass 60% of what their memory holds.
@@ -159,7 +163,10 @@ Two ways to install the same resources:
 
 - **CloudFormation:** update the stack with the new release's template (or new sizes), at a quiet time. The gates are
   replaced one at a time; each new gate signals once the load balancer serves through it, and one that doesn't within
-  15 minutes rolls the update back. Scaling waits meanwhile, and with more gates running than the fewest, each old one
+  15 minutes rolls the update back. A release whose binary can't match the template's checksum rolls back at once;
+  other boots that keep failing are retried with new gates, so an update still running after 20 minutes is stuck:
+  cancel it (`aws cloudformation cancel-update-stack --stack-name <stack>`), which rolls back within a minute, while
+  the old gates serve throughout. Scaling waits meanwhile, and with more gates running than the fewest, each old one
   stops before its replacement starts: one gate fewer at a time. To roll back on the alarms too, give the update the stack's
   `RollbackAlarms` output as rollback triggers (`--rollback-configuration`); never the `Undecided` alarm, which a
   Stilebase outage would set off.
