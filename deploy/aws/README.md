@@ -165,7 +165,8 @@ Two ways to install the same resources:
   replaced one at a time; each new gate signals once the load balancer serves through it, and one that doesn't within
   15 minutes rolls the update back. A release whose binary can't match the template's checksum rolls back at once;
   other boots that keep failing are retried with new gates, so an update still running after 20 minutes is stuck:
-  cancel it (`aws cloudformation cancel-update-stack --stack-name <stack>`): the old gates serve throughout, and the
+  cancel it (`aws cloudformation cancel-update-stack --stack-name <stack>`): the old gates serve throughout (from
+  0.2.0-rc.1, once CloudFront's rule is back: below), and the
   rollback replaces the new ones with the old release's. Rolling back to 0.2.0-rc.1, whose gates don't signal during a
   rollback, that takes 15 minutes a gate and may end in `UPDATE_ROLLBACK_FAILED`: then
   `aws cloudformation continue-update-rollback --stack-name <stack> --resources-to-skip Gates`. Scaling waits meanwhile, and with more gates running than the fewest, each old one
@@ -176,7 +177,10 @@ Two ways to install the same resources:
   the one the new release makes (the update or `apply` fails: the rule already exists). Remove it just before the update
   (`aws ec2 revoke-security-group-ingress --group-id <the load balancer's group> --protocol tcp --port 80
   --source-group <CloudFront-VPCOrigins-Service-SG's id>`): until the new rule is made, a few minutes later, requests
-  through the gates fail over to your origin where the behavior has one, and fail where it hasn't.
+  through the gates fail over to your origin where the behavior has one, and fail where it hasn't. If the update is
+  cancelled or rolls back to 0.2.0-rc.1, that rule is gone with it: add it back at once (`aws ec2
+  authorize-security-group-ingress --group-id <the load balancer's group> --protocol tcp --port 80 --source-group
+  <CloudFront-VPCOrigins-Service-SG's id>`).
 - **Terraform:** take the module at the new release's tag (and its `gate_sha256`). From 0.2.0-rc.1 only: the load
   balancer's group keeps that release's rule for the VPC's address range (Terraform leaves a rule it no longer
   declares), so remove it once: `aws ec2 revoke-security-group-ingress --group-id <the load balancer's group>
