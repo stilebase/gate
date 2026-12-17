@@ -137,25 +137,8 @@ expect "the gates checked first, without a URL" "$(calls 'ssm send-command') $(j
   "1 check"
 expect "... before the change" "$(grep -n -e 'ssm send-command' -e 'update-distribution --id' "$T/calls.log" | cut -d' ' -f2 | tr '\n' ' ')" \
   "send-command update-distribution "
-# the gate reaches Stilebase with its first request: before the check, one HEAD for its domain (an install no visitor
-# reached yet otherwise reads "Stilebase not reached yet": found on a real install, December 16, 2026)
-warm_dir=$(mktemp -d) && mkdir -p "$warm_dir/etc" "$warm_dir/bin"
-printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"%s/curl-args"\n' "$warm_dir" >"$warm_dir/bin/curl" && chmod +x "$warm_dir/bin/curl"
-warm=$(jq -r '.commands[1]' "$T/command-1.json" | sed "s#/etc/stilebase-gate#$warm_dir/etc#g")
-printf 'STILEBASE_KEY_SECRET_ARN=x\nSTILEBASE_DOMAIN=shop.example,www.shop.example\n' >"$warm_dir/etc/gate.env"
-PATH="$warm_dir/bin:$PATH" bash -c "$warm"
-expect "... one HEAD for the first domain, before the check" \
-  "$(tr '\n' ' ' <"$warm_dir/curl-args" 2>/dev/null)" \
-  "-s -o /dev/null -m 10 -I -A stilebase-attach (the install check) -H Host: shop.example http://127.0.0.1:8080/ "
-rm -f "$warm_dir/curl-args"
-printf 'STILEBASE_KEY_SECRET_ARN=x\n' >"$warm_dir/etc/gate.env"
-PATH="$warm_dir/bin:$PATH" bash -c "$warm"
-expect "... none without a domain (a site key)" "$([ -e "$warm_dir/curl-args" ] && echo sent || echo none)" "none"
-printf '#!/bin/sh\nexit 7\n' >"$warm_dir/bin/curl"
-printf 'STILEBASE_DOMAIN=shop.example\n' >"$warm_dir/etc/gate.env"
-PATH="$warm_dir/bin:$PATH" bash -c "$warm"
-expect "... a failed HEAD never stops the check" "$?" "0"
-rm -rf "$warm_dir"
+expect "... sending nothing to the site first (the distribution still sends it the requests)" \
+  "$(jq -r '.commands | length' "$T/command-1.json") $(grep -c curl "$T/command-1.json")" "2 0"
 
 echo "== attached again"
 redeploy E2
@@ -501,6 +484,33 @@ echo "$WAITING" >"$T/check-result-1"
 echo "$WAITING" | jq '.Status = "Success" | .StandardOutputContent = "ok:   the key\n"' >"$T/check-result"
 attach --stack shop --site-host --yes --check-url "https://shop.example/p" && pass "waiting, then proven: checked" || fail "$(cat "$T/out.txt")"
 expect "... the gates' check, then the install check" "$(calls 'ssm send-command')" "3"
+# the gate reaches Stilebase with its first request: once the distribution sends requests to the gates, one HEAD for
+# its domain before each check (an install no visitor reached yet otherwise reads "Stilebase not reached yet": found on
+# a real install, December 16, 2026)
+expect "... a HEAD first in each check after the change" "$(grep -c curl "$T/command-2.json") $(grep -c curl "$T/command-3.json")" "1 1"
+warm_dir=$(mktemp -d) && mkdir -p "$warm_dir/etc" "$warm_dir/bin"
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"%s/curl-args"\n' "$warm_dir" >"$warm_dir/bin/curl" && chmod +x "$warm_dir/bin/curl"
+warm=$(jq -r '.commands[1]' "$T/command-2.json" | sed "s#/etc/stilebase-gate#$warm_dir/etc#g")
+printf 'STILEBASE_KEY_SECRET_ARN=x\nSTILEBASE_DOMAIN=shop.example,www.shop.example\n' >"$warm_dir/etc/gate.env"
+PATH="$warm_dir/bin:$PATH" bash -c "$warm"
+expect "... for the first domain" \
+  "$(tr '\n' ' ' <"$warm_dir/curl-args" 2>/dev/null)" \
+  "-s -o /dev/null -m 10 -I -A stilebase-attach (the install check) -H Host: shop.example http://127.0.0.1:8080/ "
+rm -f "$warm_dir/curl-args"
+printf 'STILEBASE_KEY_SECRET_ARN=x\n' >"$warm_dir/etc/gate.env"
+PATH="$warm_dir/bin:$PATH" bash -c "$warm"
+expect "... none without a domain (a site key)" "$([ -e "$warm_dir/curl-args" ] && echo sent || echo none)" "none"
+printf '#!/bin/sh\nexit 7\n' >"$warm_dir/bin/curl"
+printf 'STILEBASE_DOMAIN=shop.example\n' >"$warm_dir/etc/gate.env"
+PATH="$warm_dir/bin:$PATH" bash -c "$warm"
+expect "... a failed HEAD never stops the check" "$?" "0"
+rm -rf "$warm_dir"
+fresh
+jq '.StandardOutputContent |= sub("ok:   Stilebase reached"; "fail: Stilebase not reached yet: wait a minute")' <<<"$WAITING" >"$T/check-result"
+attach --stack shop --site-host --yes && pass "a new install, Stilebase not asked yet: attached" || fail "$(cat "$T/out.txt")"
+fresh
+jq '.StandardOutputContent |= sub("ok:   Stilebase reached"; "fail: Stilebase can not be reached: the gate needs outbound HTTPS")' <<<"$WAITING" >"$T/check-result"
+attach --stack shop --site-host --yes && fail "attached gates that can't reach Stilebase" || pass "Stilebase unreachable: refused"
 fresh
 echo '{"Status": "Failed", "StandardOutputContent": "ok:   the key\nfail: not connected yet: the gate has not loaded\n", "StandardErrorContent": ""}' >"$T/check-result"
 attach --stack shop --site-host --yes && fail "a site key not connected, attached" || pass "not connected, with no install key waiting: refused"

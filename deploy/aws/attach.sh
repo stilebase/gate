@@ -147,25 +147,28 @@ jq -n '$ARGS.positional' --args ${SKIP[@]+"${SKIP[@]}"} >"$WORK/skip.json"
 # values never leave it), so the script can compare them with what CloudFront will send.
 # shellcheck disable=SC2016 # run on the gate
 LOADED='e=/etc/stilebase-gate; sed -n "s/^STILEBASE_ORIGIN_SECRETS=//p" $e/gate.env | tr "," "\n" | while IFS= read -r v; do [ -z "$v" ] || echo "loaded origin secret: $(printf %s "$v" | sha256sum | cut -c1-64)"; done; [ ! -r $e/upstream-headers ] || while IFS= read -r l; do case "$l" in *:*) n=$(printf %s "${l%%:*}" | tr -d " \t" | tr A-Z a-z); case "$n" in ""|"#"*) ;; *) echo "loaded header: $n $(printf %s "${l#*:}" | sed "s/^[[:space:]]*//; s/[[:space:]]*\$//" | sha256sum | cut -c1-64)" ;; esac ;; esac; done <$e/upstream-headers'
-# A gate with an install key reaches Stilebase with its first request (SPEC section 11): on an install no visitor has
-# reached yet (the gates attached by this run, say), one HEAD for its domain first, so the check finds it enrolled or
-# enrolling, never "Stilebase not reached yet". It reaches the site like any visitor's HEAD.
+# A gate with an install key reaches Stilebase with its first request (SPEC section 11): after the distribution sends
+# its requests to the gates, one HEAD for its domain before the check, so it finds the gate enrolled or enrolling, never
+# "Stilebase not reached yet" on an install no visitor has reached. Never before: Stilebase would start proving the
+# domain while the distribution still sends it to the site, and its first tries would fail (and then wait). It reaches
+# the site like any visitor's HEAD.
 WARM='d=$(sed -n "s/^STILEBASE_DOMAIN=//p" /etc/stilebase-gate/gate.env | cut -d, -f1); [ -z "$d" ] || curl -s -o /dev/null -m 10 -I -A "stilebase-attach (the install check)" -H "Host: $d" http://127.0.0.1:8080/ || true'
 sha256() { # stdin's SHA-256, in hex
   if command -v sha256sum >/dev/null; then sha256sum; elif command -v shasum >/dev/null; then shasum -a 256; else openssl dgst -sha256 -r; fi |
     cut -c1-64
 }
 # 0: passed; 2: only an install key waiting for its site (Stilebase proves it through your distribution: only once
-# the gates are attached); 1: anything else
+# the gates are attached), Stilebase maybe not reached yet (the gate asks it with its first request); 1: anything else
 
 gate_check() {
-  local what=$1 url=${2:-} instance command status
+  local what=$1 url=${2:-} warm=${3:-} instance command status
   instance=$(regional autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$GROUP" \
     --query 'AutoScalingGroups[0].Instances[?LifecycleState==`InService`] | [0].InstanceId' --output text) || instance=""
   [[ "$instance" =~ ^i-[0-9a-f]+$ ]] || { say "no gate in service in $GROUP to run the check on"; return 1; }
-  jq -n --arg url "$url" --arg loaded "$LOADED" --arg warm "$WARM" '{commands: [$loaded, $warm,
+  jq -n --arg url "$url" --arg loaded "$LOADED" --arg warm "${warm:+$WARM}" '{commands: ([$loaded]
+    + (if $warm == "" then [] else [$warm] end) + [
     "systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/stilebase-gate/gate.env /usr/local/bin/stilebase-gate check"
-    + (if $url == "" then "" else " " + ($url | @sh) end)]}' >"$WORK/command.json"
+    + (if $url == "" then "" else " " + ($url | @sh) end)])}' >"$WORK/command.json"
   command=$(regional ssm send-command --instance-ids "$instance" --document-name AWS-RunShellScript \
     --comment "stilebase-gate check" --parameters "file://$WORK/command.json" --query Command.CommandId --output text) ||
     { say "couldn't run the check on $instance (Systems Manager)"; return 1; }
@@ -190,7 +193,7 @@ gate_check() {
   [ "$status" != Success ] || return 0
   if jq -e '[.StandardOutputContent | split("\n")[] | select(startswith("fail:"))]
       | any(test("^fail: +the install key is waiting for its site"))
-        and all(test("^fail: +(the install key is waiting for its site|not connected yet)"))' \
+        and all(test("^fail: +(the install key is waiting for its site|not connected yet|Stilebase not reached yet)"))' \
     "$WORK/check.json" >/dev/null; then
     return 2
   fi
@@ -624,12 +627,12 @@ say "waiting for CloudFront to deploy the distribution…"
 aws cloudfront wait distribution-deployed --id "$DISTRIBUTION" ||
   die "CloudFront didn't finish deploying: run this again later to check ($UNDO)"
 if [ "$PRECHECK" = 2 ]; then # the key first: until Stilebase proves the site, every request passes
-  gate_check "the gates' check" || case $? in
+  gate_check "the gates' check" "" warm || case $? in
     2) die "the install key still waits for its site: Stilebase proves it within a few minutes (approve the site in Stilebase if it asks), then run this again to check; or $UNDO" ;;
     *) die "the gates' check failed (above): fix it, or $UNDO" ;;
   esac
 fi
-gate_check "the install check" "$CHECK_URL" || case $? in
+gate_check "the install check" "$CHECK_URL" warm || case $? in
   2) die "the install key still waits for its site: Stilebase proves it within a few minutes (approve the site in Stilebase if it asks), then run this again to check; or $UNDO" ;;
   *) die "the install check failed (above): fix it, or $UNDO" ;;
 esac

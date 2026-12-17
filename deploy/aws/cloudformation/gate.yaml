@@ -278,21 +278,24 @@ Resources:
               if event["RequestType"] == "Delete":
                   cfnresponse.send(event, context, cfnresponse.SUCCESS, {}, event.get("PhysicalResourceId"))
                   return
-              try:
-                  ec2 = boto3.client("ec2")
-                  vpc = event["ResourceProperties"]["VpcId"]
-                  while context.get_remaining_time_in_millis() > 30000:
-                      found = ec2.describe_security_groups(
+              vpc = event.get("ResourceProperties", {}).get("VpcId", "")
+              reason = f"{NAME} didn't appear in {vpc}: CloudFront makes it with the VPC's first VPC origin"
+              # an error is tried again until the time is up (a role just made, a throttle): the stack hears back either way,
+              # or it waits an hour
+              while context.get_remaining_time_in_millis() > 30000:
+                  try:
+                      found = boto3.client("ec2").describe_security_groups(
                           Filters=[{"Name": "vpc-id", "Values": [vpc]}, {"Name": "group-name", "Values": [NAME]}]
                       )["SecurityGroups"]
-                      if found:
-                          group = found[0]["GroupId"]
-                          cfnresponse.send(event, context, cfnresponse.SUCCESS, {"GroupId": group}, group)
-                          return
-                      time.sleep(15)
-                  reason = f"{NAME} didn't appear in {vpc}: CloudFront makes it with the VPC's first VPC origin"
-              except Exception as error:  # the stack must hear back, or it waits an hour
-                  reason = f"looking for {NAME} failed: {error}"[:250]
+                  except Exception as error:
+                      print(f"looking for {NAME}: {error}")
+                      reason = f"looking for {NAME} failed: {error}"[:250]
+                      found = []
+                  if found:
+                      group = found[0]["GroupId"]
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {"GroupId": group}, group)
+                      return
+                  time.sleep(15)
               cfnresponse.send(event, context, cfnresponse.FAILED, {}, event.get("PhysicalResourceId", "none"), reason=reason)
   CloudFrontGroup:
     Type: Custom::CloudFrontVpcOriginGroup
@@ -460,7 +463,7 @@ Resources:
               script=$(mktemp)
               curl -sSfL --retry 5 --retry-all-errors -m 60 -o "$script" \
                 https://raw.githubusercontent.com/stilebase/gate/v0.2.0-rc.1/deploy/aws/instance/gate-instance.sh
-              echo "3fd5103d42a1ba3840fa2cee9853fff802e1872f5d1873286a460e9a0f845895  $script" | sha256sum -c -
+              echo "792949bf25054510e71ee75bf0db807fb502cf0b235f5e1a7cf952ae08c90485  $script" | sha256sum -c -
               exec bash "$script" boot
         TagSpecifications:
         - ResourceType: instance

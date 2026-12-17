@@ -122,10 +122,12 @@ def function_checks(code: str) -> None:
         len(sent) == 1 and sent[0][0] == "FAILED" and "didn't appear" in (sent[0][3] or ""),
         "function: answers FAILED, saying why, before its time runs out",
     )
-    sent = run(code, create, RuntimeError("AccessDenied"), [600000])
+    sent = run(code, create, [RuntimeError("UnauthorizedOperation"), [{"GroupId": "sg-cf"}]], [600000, 600000])
+    check(sent == [("SUCCESS", {"GroupId": "sg-cf"}, "sg-cf", None)], "function: an error is tried again (a role just made)")
+    sent = run(code, create, [RuntimeError("AccessDenied"), RuntimeError("AccessDenied")], [600000, 600000, 20000])
     check(
         len(sent) == 1 and sent[0][0] == "FAILED" and "AccessDenied" in (sent[0][3] or ""),
-        "function: an error answers FAILED (never leaves the stack waiting)",
+        "function: an error that lasts answers FAILED when the time is up, saying it (never leaves the stack waiting)",
     )
     delete = {"RequestType": "Delete", "PhysicalResourceId": "sg-cf", "ResourceProperties": {"VpcId": "vpc-1"}}
     sent = run(code, delete, RuntimeError("never asked"), [600000])

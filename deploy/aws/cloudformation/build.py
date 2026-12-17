@@ -48,21 +48,24 @@ def handler(event, context):
     if event["RequestType"] == "Delete":
         cfnresponse.send(event, context, cfnresponse.SUCCESS, {}, event.get("PhysicalResourceId"))
         return
-    try:
-        ec2 = boto3.client("ec2")
-        vpc = event["ResourceProperties"]["VpcId"]
-        while context.get_remaining_time_in_millis() > 30000:
-            found = ec2.describe_security_groups(
+    vpc = event.get("ResourceProperties", {}).get("VpcId", "")
+    reason = f"{NAME} didn't appear in {vpc}: CloudFront makes it with the VPC's first VPC origin"
+    # an error is tried again until the time is up (a role just made, a throttle): the stack hears back either way,
+    # or it waits an hour
+    while context.get_remaining_time_in_millis() > 30000:
+        try:
+            found = boto3.client("ec2").describe_security_groups(
                 Filters=[{"Name": "vpc-id", "Values": [vpc]}, {"Name": "group-name", "Values": [NAME]}]
             )["SecurityGroups"]
-            if found:
-                group = found[0]["GroupId"]
-                cfnresponse.send(event, context, cfnresponse.SUCCESS, {"GroupId": group}, group)
-                return
-            time.sleep(15)
-        reason = f"{NAME} didn't appear in {vpc}: CloudFront makes it with the VPC's first VPC origin"
-    except Exception as error:  # the stack must hear back, or it waits an hour
-        reason = f"looking for {NAME} failed: {error}"[:250]
+        except Exception as error:
+            print(f"looking for {NAME}: {error}")
+            reason = f"looking for {NAME} failed: {error}"[:250]
+            found = []
+        if found:
+            group = found[0]["GroupId"]
+            cfnresponse.send(event, context, cfnresponse.SUCCESS, {"GroupId": group}, group)
+            return
+        time.sleep(15)
     cfnresponse.send(event, context, cfnresponse.FAILED, {}, event.get("PhysicalResourceId", "none"), reason=reason)
 """
 

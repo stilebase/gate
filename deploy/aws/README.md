@@ -170,7 +170,10 @@ Two ways to install the same resources:
   stops before its replacement starts: one gate fewer at a time. To roll back on the alarms too, give the update the stack's
   `RollbackAlarms` output as rollback triggers (`--rollback-configuration`); never the `Undecided` alarm, which a
   Stilebase outage would set off.
-- **Terraform:** take the module at the new release's tag (and its `gate_sha256`). A new launch template replaces a
+- **Terraform:** take the module at the new release's tag (and its `gate_sha256`). From 0.2.0-rc.1 only: the load
+  balancer's group keeps that release's rule for the VPC's address range (Terraform leaves a rule it no longer
+  declares), so remove it once: `aws ec2 revoke-security-group-ingress --group-id <the load balancer's group>
+  --protocol tcp --port 80 --cidr <the VPC's range>`. A new launch template replaces a
   third of the gates at a time, new ones first, each counted healthy after 5 minutes, and rolls back on the alarms.
 - **A new origin secret:** the gates read it when they start. Put it in the stack's origin secret before the old
   one (`new,old`: the gates take both), replace the gates (`aws autoscaling start-instance-refresh
