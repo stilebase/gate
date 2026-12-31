@@ -1,15 +1,22 @@
 # stilebase-gate
 
-[Stilebase](https://stilebase.com)'s gate as a reverse proxy: put it in front of any site, whatever it's written in,
-without changing its code. Every request goes to Stilebase's gate API, as with every Stilebase gate
-([`spec/SPEC.md`](spec/SPEC.md)). People reach the site as before. AI agents can be counted, asked to pay per request
-with x402 (USDC on Base), or blocked, as the site's owner chooses in Stilebase.
+[Stilebase](https://stilebase.com) lets people's AI assistants buy from websites, with the person approving every order (in
+early access). It also shows owners which AI agents visit, lets them decide what each may do, and gives their site its
+own agent that answers others.
 
-**Status: being built. Not released.** Until the first release, use the
+**The gate** is the open-source part that connects a site to Stilebase. This one is a reverse proxy: put it in front of
+any site, whatever it's written in, without changing its code. It asks Stilebase about each request and does what the
+answer says ([`spec/SPEC.md`](spec/SPEC.md)). People reach the site as before.
+
+Asking agents to pay per request, in the open [x402](https://x402.org) format (USDC on Base), is one of the owner's
+options. It's off for new sites, which only watch.
+
+**Released:** the image is `ghcr.io/stilebase/gate`, and the binaries are on the
+[releases page](https://github.com/stilebase/gate/releases). To connect from inside your app instead, use
 [`@stilebase/sdk`](https://www.npmjs.com/package/@stilebase/sdk) or
-[`stilebase-sdk`](https://pypi.org/project/stilebase-sdk/) packages.
+[`stilebase-sdk`](https://pypi.org/project/stilebase-sdk/).
 
-## How it will run
+## How it runs
 
 ```
 visitor ─► (your CDN / load balancer / nginx) ─► stilebase-gate ─► your site
