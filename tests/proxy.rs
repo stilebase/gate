@@ -471,6 +471,43 @@ async fn remembered_passes_and_skipped_paths_ask_nothing() {
     assert_eq!(api.calls("/decide").len(), 1);
 }
 
+#[tokio::test]
+async fn a_request_naming_another_page_is_always_asked_about() {
+    let site = site().await;
+    let api = stilebase(
+        json!({"action": "pass", "remember": {"seconds": 60}}),
+        json!({}),
+    )
+    .await;
+    let gate = gate(KEY, &api.url(), &site.url()).await;
+    let agent = ("user-agent", "Mozilla/5.0 Chrome/131");
+    get(gate, "/listings/2", &[agent]).await; // remembered
+    assert_eq!(api.calls("/decide").len(), 1);
+    for (asked, name) in ["x-original-url", "x-rewrite-url", "x_original_url"]
+        .iter()
+        .enumerate()
+    {
+        let other = (*name, "/listings/9");
+        get(gate, "/listings/2", &[agent, other]).await;
+        get(gate, "/static/site.css", &[agent, other]).await;
+        assert_eq!(api.calls("/decide").len(), 1 + 2 * (asked + 1));
+    }
+    // a proxy naming the very address changes nothing
+    get(
+        gate,
+        "/listings/2",
+        &[agent, ("x-original-url", "/listings/2")],
+    )
+    .await;
+    get(
+        gate,
+        "/static/site.css",
+        &[("x-original-url", "/static/site.css")],
+    )
+    .await;
+    assert_eq!(api.calls("/decide").len(), 7);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_site_that_took_the_request_is_503_never_sent_around() {
     let site = Fake::start(|_| {

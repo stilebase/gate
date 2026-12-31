@@ -1225,7 +1225,10 @@ impl Gate {
             return PASS;
         }
         let paying = request.payment().is_some();
+        // asked about every time: which page the site serves isn't known here
+        let named = request.names_another_page();
         if !paying
+            && !named
             && skipped(
                 &request.path,
                 &settings.skip_prefixes,
@@ -1236,8 +1239,9 @@ impl Gate {
         }
         let key = remember_key(request, &settings.remember_by);
         // a remembered answer is one visitor's: without their address, one person's pass would be everyone's
-        let rememberable = parse_ip(request.ip.as_deref()).is_some()
-            || !settings.remember_by.iter().any(|n| n == "client_ip");
+        let rememberable = !named
+            && (parse_ip(request.ip.as_deref()).is_some()
+                || !settings.remember_by.iter().any(|n| n == "client_ip"));
         let budget = Duration::from_millis(if paying {
             settings.settle_timeout_ms
         } else {
@@ -1247,6 +1251,7 @@ impl Gate {
         let collector = request.header(COLLECT_HEADER).is_some();
         let alike = !paying
             && !collector
+            && !named
             && parse_ip(request.ip.as_deref()).is_some()
             && (method == "GET" || method == "HEAD");
         let shared_key = format!("{method} {key}");
