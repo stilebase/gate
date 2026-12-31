@@ -120,11 +120,17 @@ with `", "` in order (a proxy such as HAProxy adds its own line after the visito
 A request passes without asking when its path matches `skip_paths`. The path is matched **as the site's router will
 read it**, so a paid page can't be reached by dressing it up as a file:
 
-1. Take the path without the query (`?…`) and fragment (`#…`), exactly as received: **no decoding**.
+1. Take the path without the query (`?…`), exactly as received: **no decoding**. A raw `#` anywhere: **don't skip**.
 2. If it contains `%` (any percent-encoding), `;` (matrix parameters, which some servers strip before routing), `\`,
    `..` or a control character, **don't skip**: a router may read it as another page.
 3. Lowercase it. It's skipped when it starts with one of `prefixes`, or its last segment ends with one of
    `extensions` and is longer than the extension (`/.css` isn't skipped).
+
+**A header naming another page.** Some servers take the page from `X-Original-URL` or `X-Rewrite-URL` instead of the
+address. A request with either (names compared lowercase, every character but letters and digits read as `-`), whose
+value isn't exactly the path and query asked for, is **always asked about**: never skipped, never answered from a
+remembered pass, its pass never remembered, and its decision never shared with another request (section 6). All the
+request's headers count, also those past what `decide` is sent.
 
 Owners are told that agents read skipped paths without paying, and can remove an extension a route of theirs
 answers with content (a framework that renders `/articles/1.js` as a page, say).

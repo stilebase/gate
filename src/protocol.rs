@@ -203,6 +203,20 @@ impl GateRequest {
             .find(|v| !js_trim(v).is_empty())
     }
 
+    /// Whether a header names a page other than the address asked for (section 5): Stilebase decides. Some servers take
+    /// the page from these headers, `X_Original_URL` and `X.Original.URL` being the same name to them.
+    pub fn names_another_page(&self) -> bool {
+        let path = self.rooted_path();
+        self.headers.iter().any(|(name, value)| {
+            let name: String = name
+                .to_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            (name == "x-original-url" || name == "x-rewrite-url") && *value != path
+        })
+    }
+
     fn rooted_path(&self) -> String {
         if self.path.starts_with('/') {
             self.path.clone()
@@ -215,8 +229,10 @@ impl GateRequest {
 /// Whether a path is passed without asking (section 5): matched as received, never decoded, and never when it holds
 /// anything a router might read as another page.
 pub fn skipped(path: &str, prefixes: &[String], extensions: &[String]) -> bool {
-    let raw = path.split('#').next().unwrap_or("");
-    let raw = raw.split('?').next().unwrap_or("");
+    if path.contains('#') {
+        return false; // no client sends one, and servers differ on what follows it
+    }
+    let raw = path.split('?').next().unwrap_or("");
     if FORBIDDEN.iter().any(|t| raw.contains(t))
         || raw.chars().any(|c| (c as u32) < 32 || c as u32 == 127)
     {

@@ -528,8 +528,8 @@
       },
       {
         "path": "/premium/article.css#frag",
-        "skip": true,
-        "why": "the fragment isn't part of the path"
+        "skip": false,
+        "why": "a raw #: no client sends one, and servers differ on what follows it"
       },
       {
         "path": "/a%2fb.css",
