@@ -44,6 +44,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Caddy asked every 0.2 s until it has answered 402 for 5 s in a row. The second gate is listed but not started yet, and
+# until Caddy's checks take it out (4 s at most after Caddy starts) reads sent to it go around: a first 402 only says
+# that one request reached the gate that runs.
+caddy_settled() {
+  local asked=0
+  for _ in $(seq 1 150); do
+    if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8002/pay-ready)" = 402 ]; then
+      asked=$((asked + 1))
+      [ "$asked" -ge 25 ] && return 0
+    else
+      asked=0
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
 # a gate (re)started with: memory, open-files limit
 gate_runs=0
 gate() {
@@ -58,7 +75,8 @@ gate() {
   for _ in $(seq 1 60); do
     if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8001/pay-ready)" = 402 ] &&
       [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8002/pay-ready)" = 402 ]; then
-      return 0
+      caddy_settled && return 0
+      break
     fi
     sleep 1
   done
