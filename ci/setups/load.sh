@@ -154,7 +154,7 @@ load --target nginx:80 --concurrency 32 --seconds 30 --tag an >out/added-nginx.j
 load --target caddy:80 --concurrency 32 --seconds 30 --tag ac >out/added-caddy.json &
 sleep 5
 compose --profile two up -d --quiet-pull stilebase-gate-2 >/dev/null 2>&1
-sleep 12 # nginx re-resolves the name every 10 s; Caddy's checks pass within 2
+sleep 12 # nginx re-resolves the name every 10 s, or 2 s after a failed lookup; Caddy's checks pass within 2
 control "reset=1"
 sleep 8
 counts=$(curl -s http://127.0.0.1:9000/counts)
