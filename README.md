@@ -187,6 +187,9 @@ traffic, behind your load balancer, and let your platform add and remove them:
   inside the gate's own code (every panic, wherever it happens), never your site's or Stilebase's.
 - **Balance by least connections** (nginx's `least_conn`, Caddy's `lb_policy least_conn`, an ALB's "least outstanding
   requests"), not round robin, so a new gate takes its share at once.
+- **List only gates that run.** When Caddy starts (or reloads its configuration) with a gate listed that isn't up, its
+  checks need up to 4 s to take it out, and the reads it sends there meanwhile go around the gate: your visitors get
+  their pages, and Stilebase isn't asked about them. Start the gates before Caddy.
 - **Removing a gate:** your platform sends `SIGTERM`, and the gate drains (above, "Stopping"): its readiness check
   fails, and it keeps serving for `STILEBASE_DRAIN_IDLE_S`. Whatever sends it requests must stop within that time:
   a Kubernetes Service or a load balancer does (it takes the gate out on `SIGTERM`, or on its failed readiness

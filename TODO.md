@@ -66,6 +66,11 @@ the distribution, `--skip`, detach):
 - **nginx's pool to the gate on small hosts:** `keepalive 128` a worker was load tested with 16 workers only; with
   2 to 4 a burst opens more new connections, which past the gate's listen queue can go around it. Waits: a load case
   with `worker_processes 2`.
+- **Caddy goes around when one of several gates is down, though another could answer** (measured December 31, 2026: up to
+  4 s of about half the reads after a start with a missing gate). The example's two handlers count a gate's failed
+  checks together but each marks it down for itself, so one of them can need more checks than `health_fails`. Trying the
+  next gate first (`lb_retries`) would keep those reads on a gate. *Waits:* a try under load, with one gate and with a
+  payment (never sent twice).
 - **Per-address limits on connections:** one client can take many places. A rate limit in front is the answer for
   now.
 - **The site client's buffers:** a fast site's answer to a slow reader is buffered up to hyper's own limit (about
